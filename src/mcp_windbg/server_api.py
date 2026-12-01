@@ -80,6 +80,12 @@ class RunKdCommand(BaseModel):
     timeout_seconds: Optional[int] = Field(default=None, description="Override the command timeout (seconds).")
 
 
+class TriageThreads(BaseModel):
+    """Parameters for summarizing every thread of a user-mode (cdb) session."""
+    session_id: str = Field(description="A cdb session_id returned by open_cdb_dump or open_cdb_remote.")
+    timeout_seconds: Optional[int] = Field(default=None, description="Override the timeout (seconds) for each debugger command the triage runs.")
+
+
 class CloseCdbSession(BaseModel):
     """Parameters for closing a user-mode (cdb) session."""
     session_id: str = Field(description="The cdb session_id to close.")
@@ -189,6 +195,22 @@ async def on_list_tools(ctx, params) -> ListToolsResult:
             Optional timeout_seconds overrides the default (kernel memory reads can be slow).
             """,
             inputSchema=RunKdCommand.model_json_schema(),
+        ),
+        Tool(
+            name="triage_threads",
+            description="""
+            Summarize every thread of a user-mode session (from open_cdb_dump or open_cdb_remote)
+            in one short report, instead of reading ~*k. Shows the faulting thread's stack at the
+            exception first, collapses threads with identical stacks into one entry with a count,
+            classifies each group (idle thread pool, sleeping, waiting on a critical section or
+            SRW lock, running in your code), joins critical section owners from !locks to the
+            threads waiting for them, reports ownership cycles as deadlocks, and suggests next
+            commands. Frames in non-Windows modules are marked as your code. Use it first on a
+            dump with many threads, or on a hang. SRW lock owners are not recorded by Windows and
+            are never guessed; lock analysis needs ntdll symbols (the Microsoft symbol server).
+            On a running remote target the first command breaks in, as with run_cdb_command.
+            """,
+            inputSchema=TriageThreads.model_json_schema(),
         ),
         Tool(
             name="close_cdb_session",

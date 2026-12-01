@@ -8,6 +8,8 @@
 //                                                 critical sections, dump after 2 s
 //   thread-triage-demo.exe crash <dump-path>      a worker dereferences null
 //
+// A third argument "full" writes a full-memory dump instead of a small one.
+//
 // Either way the process also has:
 //   - 24 idle thread pool workers (a private pool with a 24-thread minimum)
 //   - 6 threads parked on an SRW lock that a seventh holds while it waits
@@ -33,9 +35,11 @@ static CRITICAL_SECTION g_ledgerLock;
 static SRWLOCK g_cacheLock = SRWLOCK_INIT;
 static HANDLE g_never;  // never signalled
 
-static const MINIDUMP_TYPE kDumpType = static_cast<MINIDUMP_TYPE>(
-    MiniDumpWithFullMemory | MiniDumpWithHandleData | MiniDumpWithThreadInfo |
-    MiniDumpWithUnloadedModules | MiniDumpWithFullMemoryInfo);
+// Small by default: stacks, module data sections (where the critical sections
+// and ntdll's lock list live), handles and thread times. "full" adds all memory.
+static MINIDUMP_TYPE g_dumpType = static_cast<MINIDUMP_TYPE>(
+    MiniDumpWithDataSegs | MiniDumpWithHandleData | MiniDumpWithThreadInfo |
+    MiniDumpWithUnloadedModules);
 
 static bool WriteDump(EXCEPTION_POINTERS* exception)
 {
@@ -48,7 +52,7 @@ static bool WriteDump(EXCEPTION_POINTERS* exception)
     info.ThreadId = GetCurrentThreadId();
     info.ExceptionPointers = exception;
     info.ClientPointers = FALSE;
-    BOOL ok = MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), file, kDumpType,
+    BOOL ok = MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), file, g_dumpType,
                                 exception ? &info : nullptr, nullptr, nullptr);
     CloseHandle(file);
     return ok == TRUE;
@@ -140,10 +144,13 @@ static void Spawn(LPTHREAD_START_ROUTINE routine)
 int wmain(int argc, wchar_t** argv)
 {
     if (argc < 3 || (wcscmp(argv[1], L"deadlock") != 0 && wcscmp(argv[1], L"crash") != 0)) {
-        fwprintf(stderr, L"usage: %s deadlock|crash <dump-path>\n", argv[0]);
+        fwprintf(stderr, L"usage: %s deadlock|crash <dump-path> [full]\n", argv[0]);
         return 2;
     }
     wcsncpy_s(g_dumpPath, argv[2], _TRUNCATE);
+    if (argc > 3 && wcscmp(argv[3], L"full") == 0) {
+        g_dumpType = static_cast<MINIDUMP_TYPE>(g_dumpType | MiniDumpWithFullMemory);
+    }
     SetUnhandledExceptionFilter(CrashHandler);
 
     InitializeCriticalSection(&g_accountsLock);
