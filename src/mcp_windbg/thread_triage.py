@@ -49,6 +49,9 @@ BATCH_SIZE = 30
 #: Groups listed in full before the rest are summarized in one line each.
 MAX_DETAILED_GROUPS = 12
 
+#: Groups below this score, with no lock facts, are listed in one line each.
+MIN_DETAILED_SCORE = 30
+
 #: Frames shown for a group's representative stack.
 MAX_SHOWN_FRAMES = 14
 
@@ -68,6 +71,14 @@ MAX_MODULE_DETAILS = 5
 _BATCH_MARKER = "@@triage_thread"
 _FRAME_MARKER = "@@triage_frame"
 _MODULE_MARKER = "@@triage_module"
+_LOCK_MARKER = "@@triage_lock"
+_CXX_MARKER = "@@triage_cxx"
+
+#: Magic value in the first parameter of an MSVC C++ exception record (e06d7363).
+_CXX_MAGIC = "19930520"
+_CXX_CODE = "e06d7363"
+#: Hits of the C++ exception magic searched for on the faulting stack.
+MAX_CXX_CANDIDATES = 4
 
 _PROMPT = re.compile(r"^\s*\d+:\d+(?::[a-z0-9]+)?>\s?", re.IGNORECASE)
 _THREAD_LINE = re.compile(
@@ -91,7 +102,15 @@ _KN_LINE = re.compile(
 )
 _SOURCE = re.compile(r"\s+\[(.+?) @ (\d+)\]\s*$")
 #: Location column `dv /v` prints before a variable: an address or a register.
-_DV_LOCATION = re.compile(r"^(?:[0-9a-f]{8}`?[0-9a-f]{8}|@\w+)\s+", re.IGNORECASE)
+_DV_LOCATION = re.compile(r"^(?:[0-9a-f]{8}`?[0-9a-f]{8}|[0-9a-f]{8}|@\w+)\s+", re.IGNORECASE)
+#: `dv` prints this in front of a variable whose value is gone (optimized away).
+_DV_UNAVAILABLE = re.compile(r"^<unavailable>\s+", re.IGNORECASE)
+_EXR_FIELD = re.compile(r"^\s*(ExceptionAddress|ExceptionCode|NumberParameters|Parameter\[(\d+)\]):\s*(\S+)(.*)$", re.IGNORECASE)
+_EXR_ACCESS = re.compile(r"Attempt(?:ed)? to (read|write|execute) (?:from|to)?\s*address\s+([0-9a-f`]+)", re.IGNORECASE)
+_EXR_SUBCODE = re.compile(r"Subcode:\s*(0x[0-9a-f]+)\s*(\S*)", re.IGNORECASE)
+_ADDRESS_STATE = re.compile(r"^\s*(State|Usage|Type|Protect):\s+(?:[0-9a-f]+\s+)?(.+?)\s*$", re.IGNORECASE)
+_LN_EXACT = re.compile(r"Exact matches:\s*$", re.IGNORECASE)
+_LN_LINE = re.compile(r"^\(([0-9a-f`]+)\)\s+(\S+)", re.IGNORECASE)
 
 #: Lines the debugger interleaves with command output that are not frames.
 _NOISE = (
@@ -132,6 +151,50 @@ class TriageInput:
     variables: Dict[str, Dict[int, List[str]]] = field(default_factory=dict)
     #: `lmvm` output per module name.
     module_details: Dict[str, List[str]] = field(default_factory=dict)
+    #: `.exr -1`: the exception record behind the last event.
+    exception_record: List[str] = field(default_factory=list)
+    #: `!address` on the address an access violation touched.
+    fault_address: List[str] = field(default_factory=list)
+    #: `ln` on each critical section address read from a waiter's stack, used
+    #: when `!locks` could not list the held sections.
+    lock_names: Dict[str, List[str]] = field(default_factory=dict)
+    #: The thrown C++ object's type names and `what()` text, when the crash is
+    #: an unhandled C++ exception.
+    cxx: Dict[str, List[str]] = field(default_factory=dict)
+    #: Pointer size of the target in bytes, from `.effmach`.
+    pointer_size: int = 8
+
+
+#: Last events that only record how the dump was taken, not a failure:
+#: a break-in (a tool, a watchdog, or the process dumping itself) and the
+#: wake that a non-invasive attach (`cdb -pv`) reports.
+_SNAPSHOT_CODES = ("80000003", "80000007")
+
+#: Fail-fast subcodes worth explaining (the rest are shown as cdb names them).
+_FAST_FAIL = {
+    "0x2": "a stack buffer overrun (/GS cookie check failed)",
+    "0x7": "abort() or std::terminate (FATAL_APP_EXIT), not a buffer overrun",
+    "0x5": "an invalid argument to a CRT function",
+    "0xa": "an invalid set of context, the stack was corrupt when an exception was raised",
+}
+
+#: Exception codes the debugger leaves without a name.
+_CODE_NAMES = {
+    "c0000374": "Heap corruption",
+    "c0000409": "Fail fast (__fastfail)",
+    "e06d7363": "C++ exception",
+}
+
+
+@dataclass
+class ExceptionRecord:
+    code: Optional[str] = None
+    address: Optional[str] = None
+    parameters: List[str] = field(default_factory=list)
+    access: Optional[str] = None           # read / write / execute
+    access_address: Optional[str] = None
+    subcode: Optional[str] = None
+    subcode_name: str = ""
 
 
 # --- Analysis result -------------------------------------------------------------
@@ -193,11 +256,17 @@ class Triage:
     module_details: Dict[str, str]
     warnings: List[str]
     next_commands: List[str]
+    #: Plain statements about the exception: what was accessed, fail-fast
+    #: reason, C++ exception type and message.
+    event_facts: List[str] = field(default_factory=list)
+    #: Critical sections read from waiters' stacks when `!locks` had nothing:
+    #: address -> (name, waiting thread indexes).
+    unverified_locks: Dict[str, Tuple[str, List[int]]] = field(default_factory=dict)
 
 
 # --- Collection ----------------------------------------------------------------
 
-def collect(session, timeout: int) -> TriageInput:
+def collect(session, timeout: int, pointer_size: int = 8) -> TriageInput:
     """Run the debugger commands the triage needs and return their raw output.
 
     Stacks are read with thread-qualified commands (``~N kn``), and the
@@ -219,10 +288,25 @@ def collect(session, timeout: int) -> TriageInput:
         stacks.extend(send(command))
 
     exception_stack: List[str] = []
-    ecxr = send(".ecxr")
-    if not any("exception context" in line.lower() for line in ecxr):
-        exception_stack = send(f"kn {STACK_DEPTH}")
-        send(".cxr")
+    exception_record: List[str] = []
+    fault_address: List[str] = []
+    cxx: Dict[str, List[str]] = {}
+    _, _, event_code = parse_last_event(last_event)
+    if event_code != "80000007":
+        if event_code and event_code not in _SNAPSHOT_CODES:
+            exception_record = send(".exr -1")
+        ecxr = send(".ecxr")
+        if not any("exception context" in line.lower() for line in ecxr):
+            exception_stack = send(f"kn {STACK_DEPTH}")
+            send(".cxr")
+    record = parse_exception_record(exception_record)
+    if exception_record:
+        if record.access_address and not _near_null(record.access_address):
+            fault_address = send(f"!address {record.access_address}")
+        if record.code == _CXX_CODE or any(
+            _function(f.name) == "_cxxthrowexception" for f in parse_frames(exception_stack)
+        ):
+            cxx = _collect_cxx(send, record, pointer_size)
 
     locks = send("!locks")
     modules = send("lmf")
@@ -230,8 +314,10 @@ def collect(session, timeout: int) -> TriageInput:
 
     # A thread entering a critical section does not say which one in its stack.
     # The section's address is the first argument of the enter routine and is
-    # usually still in its home slot, which `kv` prints; it is only trusted
-    # below when it matches a section `!locks` reported as held.
+    # usually still in its home slot, which `kv` prints. With `!locks` it is
+    # only trusted when it matches a section reported as held; without it (a
+    # minidump holds no lock list) it is named with `ln` and reported as read
+    # from the waiter's stack.
     parsed = parse_stacks(stacks)
     waiting = [i for i, frames in parsed.items() if _is_critical_section_wait([f.name for f in frames])]
     lock_waits: Dict[int, List[str]] = {}
@@ -240,11 +326,80 @@ def collect(session, timeout: int) -> TriageInput:
         command = "; ".join(f".echo {_BATCH_MARKER} {i}; ~{i} kv 8" for i in batch)
         lock_waits.update(_split_batches(send(command)))
 
+    lock_names: Dict[str, List[str]] = {}
+    sections, _ = parse_locks(locks)
+    if lock_waits and not any(s.owner_tid for s in sections):
+        addresses = sorted({a for a in (waited_section_address(v) for v in lock_waits.values()) if a})
+        if addresses:
+            command = "; ".join(f".echo {_LOCK_MARKER} {a}; ln {a}" for a in addresses)
+            lock_names = _split_markers(send(command), _LOCK_MARKER)
+
     return TriageInput(
         threads=threads, last_event=last_event, stacks=stacks,
         exception_stack=exception_stack, locks=locks, modules=modules,
-        runaway=runaway, lock_waits=lock_waits,
+        runaway=runaway, lock_waits=lock_waits, exception_record=exception_record,
+        fault_address=fault_address, lock_names=lock_names, cxx=cxx,
+        pointer_size=pointer_size,
     )
+
+
+def _collect_cxx(send, record: "ExceptionRecord", pointer_size: int) -> Dict[str, List[str]]:
+    """Type names and message of the C++ object an unhandled exception threw.
+
+    When the dump's exception is the C++ exception itself its parameters name
+    the object. More often the process died in std::terminate, and the original
+    record is still on the faulting stack above the fail-fast context: it is
+    found by the MSVC magic value in its first parameter and checked by the
+    exception code in front of it. The type names come from the throw info's
+    catchable types (image-relative on 64-bit), which live in the image, so
+    they read even from a small dump; the message lives on the heap and reads
+    only from a full one.
+    """
+    p = pointer_size
+    if record.code == _CXX_CODE and len(record.parameters) >= 3:
+        obj, throw_info = record.parameters[1], record.parameters[2]
+        base = record.parameters[3] if len(record.parameters) > 3 else "0"
+    else:
+        search = "q" if p == 8 else "d"
+        hits = [
+            line.strip().split()[0] for line in _clean(
+                send(f".ecxr; s -[1]{search} @$csp L?0x4000 {_CXX_MAGIC}; .cxr")
+            )
+            if re.fullmatch(r"(?:0x)?[0-9a-f`]+", line.strip().split()[0], re.IGNORECASE)
+        ][:MAX_CXX_CANDIDATES]
+        if not hits:
+            return {}
+        info = 4 * p if p == 8 else 0x14  # offset of ExceptionInformation[0]
+        command = "; ".join(
+            f".echo {_CXX_MARKER} {h}; .printf \"%x %p %p %p\\n\", "
+            f"dwo({h}-0x{info:x}), poi({h}+0x{p:x}), poi({h}+0x{2 * p:x}), "
+            + (f"poi({h}+0x{3 * p:x})" if p == 8 else "0")
+            for h in hits
+        )
+        found = None
+        for _, lines in _split_markers(send(command), _CXX_MARKER).items():
+            fields = lines[0].split() if lines else []
+            if len(fields) == 4 and fields[0].lower() == _CXX_CODE:
+                found = fields[1:]
+                break
+        if found is None:
+            return {}
+        obj, throw_info, base = found
+    if p == 8:
+        array = f"({base}+dwo({throw_info}+0xc))"
+        names = [f"({base}+dwo({base}+dwo({array}+0x{4 + 4 * i:x})+4)+0x10)" for i in range(4)]
+        count = f"dwo({array})"
+    else:
+        array = f"dwo({throw_info}+0xc)"
+        names = [f"(dwo(dwo({array}+0x{4 + 4 * i:x})+4)+8)" for i in range(4)]
+        count = f"dwo({array})"
+    parts = [f".echo {_CXX_MARKER} count; .printf \"%d\\n\", {count}"]
+    for i, name in enumerate(names):
+        parts.append(f".echo {_CXX_MARKER} type{i}; .if ({count} > {i}) {{ .printf \"%ma\\n\", {name} }}")
+    parts.append(f".echo {_CXX_MARKER} what; .printf \"%ma\\n\", poi({obj}+0x{p:x})")
+    out = _split_markers(send("; ".join(parts)), _CXX_MARKER)
+    out["object"] = [obj]
+    return out
 
 
 def collect_details(session, timeout: int, data: TriageInput, triage: "Triage") -> None:
@@ -299,6 +454,79 @@ def _clean(lines: Iterable[str]) -> List[str]:
         if line.strip():
             out.append(line)
     return out
+
+
+def parse_exception_record(lines: Sequence[str]) -> ExceptionRecord:
+    """The fields of ``.exr -1`` the report uses."""
+    record = ExceptionRecord()
+    for line in _clean(lines):
+        m = _EXR_FIELD.match(line)
+        if m:
+            key, index, value, _ = m.groups()
+            key = key.lower()
+            if key == "exceptioncode":
+                record.code = value.lower()
+            elif key == "exceptionaddress":
+                record.address = value.lower()
+            elif index is not None:
+                record.parameters.append(value.lower())
+            continue
+        a = _EXR_ACCESS.search(line)
+        if a:
+            record.access, record.access_address = a.group(1).lower(), a.group(2).lower()
+            continue
+        sub = _EXR_SUBCODE.search(line)
+        if sub:
+            record.subcode, record.subcode_name = sub.group(1).lower(), sub.group(2)
+    return record
+
+
+def _near_null(address: str) -> bool:
+    try:
+        return int(address.replace("`", ""), 16) < 0x10000
+    except ValueError:
+        return False
+
+
+def parse_address_state(lines: Sequence[str]) -> Dict[str, str]:
+    """State / Usage / Type / Protect from ``!address``."""
+    out = {}
+    for line in _clean(lines):
+        m = _ADDRESS_STATE.match(line)
+        if m:
+            out[m.group(1).lower()] = m.group(2).strip()
+    return out
+
+
+def waited_section_address(lines: Sequence[str]) -> Optional[str]:
+    """First argument of the critical section enter routine in ``kv`` output.
+
+    The contended path keeps it in its home slot on x64; on x86 every argument
+    is on the stack. A zero or tiny value is a stale slot and is ignored.
+    """
+    ordered = sorted(
+        (line for line in _clean(lines) if "criticalsection" in line.lower()),
+        key=lambda line: 0 if "contended" in line.lower() else 1,
+    )
+    for line in ordered:
+        args = line.split(" : ")
+        if len(args) < 3:
+            continue
+        first = args[1].split()
+        if first and not _near_null(first[0]):
+            return _norm_addr(first[0])
+    return None
+
+
+def parse_symbol_name(lines: Sequence[str]) -> Optional[str]:
+    """The symbol ``ln`` names for an exact match, or the nearest one."""
+    cleaned = _clean(lines)
+    for line in cleaned:
+        m = _LN_LINE.match(line.strip())
+        if m:
+            name = m.group(2)
+            return name[:-2] if name.endswith("+0") or name.endswith("|") else name
+    return None
 
 
 def parse_threads(lines: Sequence[str]) -> List[ThreadInfo]:
@@ -407,6 +635,10 @@ def parse_variables(lines: Sequence[str]) -> List[str]:
         if " = " not in text:
             continue
         text = _DV_LOCATION.sub("", text)
+        if _DV_UNAVAILABLE.match(text) or text.endswith("<value unavailable>"):
+            continue  # optimized away: the name alone says nothing
+        if "$" in text.partition(" = ")[0]:
+            continue  # a compiler temporary such as `<begin>$L0`
         if len(text) > MAX_VALUE_CHARS:
             text = text[:MAX_VALUE_CHARS] + " ..."
         out.append(text)
@@ -440,6 +672,9 @@ def parse_locks(lines: Sequence[str]) -> Tuple[List[CriticalSection], Optional[s
     cleaned = _clean(lines)
     for line in cleaned:
         lowered = line.lower()
+        if "unable to read memory at ntdll!rtlcriticalsectionlist" in lowered:
+            return [], ("this dump does not hold the critical section list (a minidump without "
+                        "the process's data), so `!locks` could not read lock owners")
         if "unable to resolve ntdll" in lowered or "check your symbols" in lowered:
             return [], "ntdll symbols are missing, so `!locks` could not list critical sections"
         if "no export locks found" in lowered or "is not a valid extension" in lowered:
@@ -648,7 +883,17 @@ def analyze(data: TriageInput) -> Triage:
     event_thread = by_tid.get(event_tid) if event_tid else None
     exception_detail = parse_frames(data.exception_stack)
     exception_frames = [f.name for f in exception_detail]
-    if event_thread is not None and not exception_frames and event_code in (None, "80000003"):
+    dump_writer = None
+    if event_thread is not None and event_code == "80000007":
+        # A non-invasive attach (`cdb -pv`, as dump tools do) reports a wake on
+        # whatever thread happened to be first. Nothing failed on it.
+        warnings.append(
+            "No exception in this dump: it was taken from outside while the process "
+            "ran (the last event is the debugger's wake-up). Treating it as a hang or "
+            "snapshot dump; every thread, the main one included, is ranked like the others."
+        )
+        event_thread = None
+    elif event_thread is not None and not exception_frames and event_code in (None, "80000003"):
         # A dump taken by a tool, a watchdog or the process itself records the
         # break that took it as the last event. That thread is not the problem.
         warnings.append(
@@ -658,14 +903,22 @@ def analyze(data: TriageInput) -> Triage:
         )
         dump_writer = event_thread.index
         event_thread = None
-    else:
-        dump_writer = None
+    record = parse_exception_record(data.exception_record)
+    event_facts = _event_facts(record, data, exception_detail, event_code) if event_thread is not None else []
+    if event_thread is not None and event_code in _CODE_NAMES and (
+        not event_description or event_description.lower().startswith(("unknown", "security check"))
+    ):
+        event_description = _CODE_NAMES[event_code]
 
     # Locks.
     sections, locks_error = parse_locks(data.locks)
     if locks_error:
-        warnings.append(locks_error + "; lock owners and deadlocks are not reported. "
-                        "Add the Microsoft symbol server to the symbol path.")
+        advice = (
+            "A full dump (`.dump /ma`, or Task Manager's \"Create dump file\") has it."
+            if "minidump" in locks_error else
+            "Add the Microsoft symbol server to the symbol path."
+        )
+        warnings.append(locks_error + "; lock owners and deadlocks are not reported. " + advice)
     held = {s.address: s for s in sections if s.owner_tid}
     owner_index: Dict[str, int] = {}
     for section in held.values():
@@ -678,10 +931,31 @@ def analyze(data: TriageInput) -> Triage:
         if section is not None:
             waits_for[index] = section
 
+    # Without `!locks` (a minidump), the waiters' own stacks still say which
+    # section each one is entering; only the owner is unknown.
+    unverified: Dict[str, Tuple[str, List[int]]] = {}
+    if not held:
+        for index, lines in sorted(data.lock_waits.items()):
+            address = waited_section_address(lines)
+            if address is None:
+                continue
+            name = parse_symbol_name(data.lock_names.get(address, [])) or address
+            unverified.setdefault(address, (name, []))[1].append(index)
+    if len(unverified) > 1:
+        warnings.append(
+            "Threads wait on " + str(len(unverified)) + " different critical sections at once ("
+            + ", ".join(name for name, _ in unverified.values()) + "). That fits a lock-order "
+            "deadlock, but this dump cannot show who owns them."
+        )
+
     deadlocks = _find_cycles(waits_for, owner_index)
     in_deadlock = {i for cycle in deadlocks for i in cycle}
     owners = set(owner_index.values())
+    blocking_owners = {owner_index[s.address] for s in waits_for.values() if s.address in owner_index}
     srw_waiters = any(classify(t.frames, is_user)[0] == "srw_wait" for t in threads)
+    same_stack: Dict[Tuple[str, ...], int] = {}
+    for thread in threads:
+        same_stack[tuple(thread.frames)] = same_stack.get(tuple(thread.frames), 0) + 1
 
     # Group identical stacks. The event thread always stands alone.
     groups: Dict[Tuple, Group] = {}
@@ -694,13 +968,19 @@ def analyze(data: TriageInput) -> Triage:
             score += 10
         if thread.index == dump_writer:
             state, label, score = "dump_writer", "the break that took the dump (last event)", 0
+        # An exclusive lock has one holder, so a stack many threads share is
+        # not it; nor is a loop parked in a sleep or a completion port.
         candidate_holder = (
-            srw_waiters and has_user and state in ("wait", "cv_wait", "syscall", "iocp_wait")
+            srw_waiters and has_user and state in ("wait", "cv_wait", "syscall")
+            and same_stack[tuple(thread.frames)] == 1
         )
         if candidate_holder:
             score = max(score, 45)
+        spinning_candidate = bool(unverified) and state == "running_user"
+        if spinning_candidate:
+            score = max(score, 85)
         if thread.index in owners:
-            score = max(score, 70)
+            score = max(score, 90 if thread.index in blocking_owners else 70)
         if thread.index in in_deadlock:
             score = 95
         if event_thread is not None and thread.index == event_thread.index:
@@ -721,6 +1001,11 @@ def analyze(data: TriageInput) -> Triage:
                     for n, v in data.variables.get(str(thread.index), {}).items()
                 },
             )
+            if spinning_candidate:
+                group.notes.append(
+                    "running in your code while other threads wait for a critical section "
+                    "whose owner this dump cannot show: a candidate owner"
+                )
             if candidate_holder:
                 group.notes.append(
                     "blocked with your code on the stack while other threads wait for an SRW "
@@ -730,7 +1015,7 @@ def analyze(data: TriageInput) -> Triage:
 
     ordered = sorted(groups.values(), key=lambda g: (-g.score, -len(g.threads), g.threads[0].index))
     for group in ordered:
-        _annotate(group, waits_for, held, owner_index, by_index, in_deadlock)
+        _annotate(group, waits_for, held, owner_index, by_index, in_deadlock, unverified)
 
     next_commands = _next_commands(event_thread, exception_frames, ordered, held, owner_index, waits_for)
     exception_variables = {n: parse_variables(v) for n, v in data.variables.get("exception", {}).items()}
@@ -747,7 +1032,109 @@ def analyze(data: TriageInput) -> Triage:
         exception_variables=exception_variables, groups=ordered, critical_sections=sections,
         waits_for=waits_for, deadlocks=deadlocks, user_modules=user_modules,
         module_details=module_details, warnings=warnings, next_commands=next_commands,
+        event_facts=event_facts, unverified_locks=unverified,
     )
+
+
+def _demangle_type(name: str) -> str:
+    """`.?AVruntime_error@std@@` -> `std::runtime_error`; anything odder as is."""
+    m = re.fullmatch(r"\.\?A[VU](\w+(?:@\w+)*)@@", name.strip())
+    if not m:
+        return name.strip()
+    return "::".join(reversed(m.group(1).split("@")))
+
+
+def _readable(lines: Sequence[str]) -> Optional[str]:
+    text = " ".join(line.strip() for line in lines if line.strip())
+    if not text or text.lower().startswith(("memory access error", "couldn't", "unable", "^")):
+        return None
+    if "error" in text.lower() and "memory" in text.lower():
+        return None
+    return text
+
+
+def _event_facts(record: ExceptionRecord, data: TriageInput, frames: Sequence[Frame],
+                 event_code: Optional[str] = None) -> List[str]:
+    """What the exception record and the faulting stack say, in plain words."""
+    facts: List[str] = []
+    code = record.code or event_code
+    if record.access and record.access_address:
+        address = record.access_address
+        facts.append(f"It tried to {record.access} address {address}.")
+        if record.access == "execute" and _near_null(address) or (
+            frames and frames[0].name.lower() in ("0x0", "0")
+        ):
+            facts.append("The instruction pointer is 0: a call through a null function pointer "
+                         "or a null object's virtual function. The caller is the next frame.")
+        elif _near_null(address):
+            facts.append("The address is within the first 64 KB: a null pointer dereference "
+                         "(a field at that offset from a null pointer).")
+        else:
+            wanted = _norm_addr(address)
+            for frame_number, lines in sorted(data.variables.get("exception", {}).items()):
+                for line in parse_variables(lines):
+                    name, _, value = line.partition(" = ")
+                    hexes = _HEX_ARG.findall(value) or re.findall(r"0x([0-9a-f]{8})\b", value)
+                    if any(_norm_addr(h) == wanted for h in hexes):
+                        where = next((f.name for f in frames if f.number == frame_number), "")
+                        facts.append(f"That is the value of `{name.split()[-1]}` in {where}.")
+                        break
+                else:
+                    continue
+                break
+            state = parse_address_state(data.fault_address)
+            if "state" in state:
+                kind = state["state"].split()[0].upper() if state["state"].split() else ""
+                meaning = {
+                    "MEM_FREE": "nothing is allocated there now: freed memory (use after free) or a wild pointer",
+                    "MEM_RESERVE": "reserved but not committed: freed pages, a guard region, or a wild pointer",
+                }.get(kind)
+                if meaning:
+                    facts.append(f"`!address` says {kind}: {meaning}.")
+    if code == "c0000409" and record.subcode:
+        reason = _FAST_FAIL.get(record.subcode, record.subcode_name or record.subcode)
+        facts.append(f"Fail fast code {record.subcode} {record.subcode_name}: {reason}.".replace("  ", " "))
+    if code == "c0000374":
+        where = next((f.name for f in frames if _module(f.name) not in ("ntdll", "kernelbase", "kernel32")), None)
+        facts.append(
+            "The heap found its own data damaged" + (f" during a call from {where}" if where else "")
+            + ": a double free, a write past a block, or a write to freed memory. The damage may "
+            "have been done earlier by other code; page heap (`gflags /p /enable <app>.exe /full`) "
+            "stops the program at the bad write itself."
+        )
+    if code == "c00000fd" and frames:
+        top = frames[0].name
+        run = 0
+        for frame in frames:
+            if frame.name != top:
+                break
+            run += 1
+        if run >= 3:
+            facts.append(f"The top {run} frames read are all {top}: unbounded recursion. "
+                         f"The rest of the stack is deeper than the {STACK_DEPTH} frames read.")
+    if data.cxx:
+        try:
+            count = int((data.cxx.get("count") or ["0"])[0].strip())
+        except ValueError:
+            count = 0
+        types = []
+        for i in range(min(count, 4)):
+            text = _readable(data.cxx.get(f"type{i}", []))
+            if text:
+                types.append(_demangle_type(text))
+        if types:
+            line = f"Unhandled C++ exception of type {types[0]}"
+            if len(types) > 1:
+                line += " (catchable as " + ", ".join(types[1:]) + ")"
+            what = _readable(data.cxx.get("what", [])) if any(
+                "exception" in t for t in types) else None
+            if what and len(what) > MAX_VALUE_CHARS:
+                what = what[:MAX_VALUE_CHARS] + " ..."
+            line += f', what(): "{what}"' if what else (
+                "; its message is on the heap, which this dump does not hold" if any(
+                    "exception" in t for t in types) else "")
+            facts.append(line + ".")
+    return facts
 
 
 def _find_cycles(waits_for: Dict[int, CriticalSection], owner_index: Dict[str, int]) -> List[List[int]]:
@@ -773,18 +1160,48 @@ def _find_cycles(waits_for: Dict[int, CriticalSection], owner_index: Dict[str, i
     return cycles
 
 
-def _annotate(group, waits_for, held, owner_index, by_index, in_deadlock) -> None:
+def _who(indexes: Sequence[int]) -> str:
+    return (f"thread {indexes[0]}" if len(indexes) == 1
+            else f"threads {_ranges(indexes)}")
+
+
+def _annotate(group, waits_for, held, owner_index, by_index, in_deadlock, unverified=None) -> None:
+    """Notes on lock ownership, one line per fact, threads that share it merged."""
+    facts: Dict[str, List[int]] = {}
+    order: List[str] = []
+
+    def add(text: str, index: int) -> None:
+        if text not in facts:
+            facts[text] = []
+            order.append(text)
+        facts[text].append(index)
+
     for thread in group.threads:
         owned = [s for s in held.values() if owner_index.get(s.address) == thread.index]
         for section in owned:
-            group.notes.append(f"thread {thread.index} owns critical section {section.name}")
+            add(f"owns critical section {section.name}", thread.index)
         section = waits_for.get(thread.index)
         if section is not None:
             owner = owner_index.get(section.address)
-            who = f"thread {owner}" if owner is not None else f"OS thread {section.owner_tid}, not in this process's thread list"
-            group.notes.append(f"thread {thread.index} waits for {section.name}, owned by {who}")
+            if owner is not None:
+                add(f"waits for {section.name}, owned by thread {owner}", thread.index)
+            else:
+                add(f"waits for {section.name}, owned by OS thread {section.owner_tid}, which is "
+                    f"not in this process's thread list: it exited without leaving the critical "
+                    f"section (an orphaned lock)", thread.index)
+        for name, waiters in (unverified or {}).values():
+            if thread.index in waiters:
+                add(f"waits for critical section {name} (read from its stack; this dump does "
+                    f"not record the owner)", thread.index)
         if thread.index in in_deadlock:
-            group.notes.append(f"thread {thread.index} is part of the deadlock above")
+            add("part of the deadlock above", thread.index)
+    for text in order:
+        indexes = facts[text]
+        verb_fix = text if len(indexes) == 1 else (
+            text.replace("owns ", "own ", 1).replace("waits ", "wait ", 1)
+        )
+        group.notes.append(f"{_who(indexes)} {verb_fix}" if not text.startswith("part of")
+                           else f"{_who(indexes)} {'is' if len(indexes) == 1 else 'are'} {text}")
     if group.state == "srw_wait":
         group.notes.append(
             "SRW locks do not record their owner. The holder is usually a thread that "
@@ -837,15 +1254,28 @@ def _count(n: int, noun: str) -> str:
 def _render_frames(frames: Sequence[str], is_user, limit: int = MAX_SHOWN_FRAMES,
                    detail: Sequence[Frame] = (), variables: Optional[Dict[int, List[str]]] = None,
                    indent: str = "") -> List[str]:
-    """A stack, your frames marked `>` with file:line and any variables read."""
+    """A stack, your frames marked `>` with file:line and any variables read.
+
+    A run of the same function at the same line (recursion) is shown once with
+    a count, so it does not push the rest of the stack out of view.
+    """
     lines = []
     by_name = list(detail) if len(detail) == len(frames) else []
-    for i, frame in enumerate(frames[:limit]):
+    shown = 0
+    i = 0
+    while i < len(frames) and shown < limit:
+        frame = frames[i]
+        info = by_name[i] if by_name else None
+        run = 1
+        while (i + run < len(frames) and frames[i + run] == frame
+               and (not by_name or by_name[i + run].source == (info.source if info else None))):
+            run += 1
         user = is_user(frame)
         text = frame
-        info = by_name[i] if by_name else None
         if user and info is not None and info.source:
             text += f"  ({info.source})"
+        if run >= 3:
+            text += f"  x {run} (recursion)"
         lines.append(indent + ("  > " if user else "    ") + text)
         if user and info is not None and variables and variables.get(info.number):
             values = variables[info.number]
@@ -853,13 +1283,30 @@ def _render_frames(frames: Sequence[str], is_user, limit: int = MAX_SHOWN_FRAMES
                 lines.append(indent + "        " + value)
             if len(values) > MAX_VARIABLES_PER_FRAME:
                 lines.append(indent + f"        ... {len(values) - MAX_VARIABLES_PER_FRAME} more variables")
-    if len(frames) > limit:
-        lines.append(indent + f"    ... {len(frames) - limit} more frames")
+        if run < 3:
+            run = 1
+        i += run
+        shown += 1
+    if i < len(frames):
+        lines.append(indent + f"    ... {len(frames) - i} more frames")
     return lines
 
 
 def _first_user(frames: Sequence[str], is_user) -> Optional[str]:
     return next((f for f in frames if is_user(f)), None)
+
+
+def _one_line(group: Group, is_user) -> str:
+    where = group.frames[0] if group.frames else "?"
+    source = ""
+    for i, frame in enumerate(group.frames):
+        if is_user(frame):
+            where = frame
+            if i < len(group.detail) and group.detail[i].source:
+                source = f" ({group.detail[i].source})"
+            break
+    return (f"- {len(group.threads)} x {group.label} in {where}{source} "
+            f"({_ranges(t.index for t in group.threads)})")
 
 
 def render(triage: Triage) -> str:
@@ -887,6 +1334,7 @@ def render(triage: Triage) -> str:
         t = triage.event_thread
         code = f" ({triage.event_code})" if triage.event_code else ""
         out.append(f"### Event: {triage.event_description or 'last event'}{code} on thread {t.index} (tid {t.tid})")
+        out.extend(f"- {fact}" for fact in triage.event_facts)
         if triage.exception_frames:
             out.append("Stack at the exception (`.ecxr`), with the variables of your frames:")
             out.extend(_render_frames(
@@ -909,9 +1357,13 @@ def render(triage: Triage) -> str:
         out.append("")
 
     out.append("### Threads worth a look, most suspicious first")
-    detailed = [g for g in interesting if not (triage.event_thread and g.score == 100)]
+    candidates = [g for g in interesting if not (triage.event_thread and g.score == 100)]
+    # Ordinary waits (a handle, a sleep, a completion port) with nothing tying
+    # them to a lock or the event take one line each, below.
+    detailed = [g for g in candidates if g.score >= MIN_DETAILED_SCORE or g.notes]
+    quiet = [g for g in candidates if g not in detailed]
     if not detailed:
-        out.append("None beyond the event thread: every other thread is idle.")
+        out.append("None beyond the event thread: every other thread is idle or in an ordinary wait.")
     for n, group in enumerate(detailed[:MAX_DETAILED_GROUPS], 1):
         ids = _ranges(t.index for t in group.threads)
         count = len(group.threads)
@@ -928,9 +1380,14 @@ def render(triage: Triage) -> str:
     if rest:
         out.append(f"... and {len(rest)} more groups:")
         for group in rest:
-            where = _first_user(group.frames, is_user) or (group.frames[0] if group.frames else "?")
-            out.append(f"- {len(group.threads)} x {group.label} at {where} ({_ranges(t.index for t in group.threads)})")
+            out.append(_one_line(group, is_user))
     out.append("")
+
+    if quiet:
+        out.append("### Ordinary waits, one line each")
+        for group in quiet:
+            out.append(_one_line(group, is_user))
+        out.append("")
 
     if ignorable:
         out.append("### Idle, collapsed")
@@ -954,19 +1411,47 @@ def render(triage: Triage) -> str:
     return "\n".join(out).rstrip() + "\n"
 
 
+def _machine(session, timeout: int) -> Tuple[int, bool]:
+    """(pointer size, switched to x86) after looking at the effective machine.
+
+    A 32-bit process dumped by a 64-bit tool (Task Manager, procdump, a 64-bit
+    cdb) is a WOW64 dump: in the native view every thread is stuck in the
+    64-bit syscall layer, and the 32-bit stacks only show after `.effmach x86`.
+    """
+    machine = " ".join(_clean(session.send_command(".effmach", timeout=timeout))).lower()
+    if "x86" in machine and "x64" not in machine and "amd64" not in machine:
+        return 4, False
+    if "x64" in machine or "amd64" in machine:
+        wow = _clean(session.send_command("lm m wow64cpu", timeout=timeout))
+        if any(re.match(r"^[0-9a-f`]+\s+[0-9a-f`]+\s+wow64cpu\b", line.strip(), re.IGNORECASE)
+               for line in wow):
+            session.send_command(".effmach x86", timeout=timeout)
+            return 4, True
+    return 8, False
+
+
 def triage_threads(session, timeout: int) -> str:
     """Collect, analyze and render in one call.
 
     Two passes: the first ranks the threads, the second reads variables on the
     frames the ranking picked. Line information is switched off again at the
-    end, whatever happens, since a session starts with it off.
+    end, whatever happens, since a session starts with it off, and a WOW64
+    dump goes back to its native view.
     """
+    switched = False
     try:
-        data = collect(session, timeout)
+        pointer_size, switched = _machine(session, timeout)
+        data = collect(session, timeout, pointer_size)
         collect_details(session, timeout, data, analyze(data))
     finally:
         try:
             session.send_command(".lines -d", timeout=timeout)
+            if switched:
+                session.send_command(".effmach amd64", timeout=timeout)
         except Exception:  # pragma: no cover - the triage's own error is the one to report
             pass
-    return render(analyze(data))
+    triage = analyze(data)
+    if switched:
+        triage.warnings.insert(0, "A 32-bit process in a 64-bit dump (WOW64): stacks were read "
+                                  "in the 32-bit view (`.effmach x86`), then the view was restored.")
+    return render(triage)

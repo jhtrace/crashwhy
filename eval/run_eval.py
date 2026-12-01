@@ -55,20 +55,45 @@ def main():
     dumps, builds, out_dir = (Path(a) for a in sys.argv[1:4])
     out_dir.mkdir(parents=True, exist_ok=True)
     summary = []
+    jobs = []
     for dump in sorted(dumps.glob("*.dmp")):
         arch = dump.stem.split("-")[0]
-        plans = [("sym", f"{builds / arch};{MS}")]
-        if arch == "x64" and dump.stem.endswith("-mini"):
-            plans.append(("nopdb", MS))
-        for variant, symbols in plans:
-            label = f"{dump.stem}.{variant}"
-            print(f"== {label}", flush=True)
-            try:
-                row = run(dump, symbols, label, out_dir)
-            except Exception:
-                row = {"label": label, "error": traceback.format_exc()}
-            print(json.dumps(row), flush=True)
-            summary.append(row)
+        jobs.append((dump, "sym", f"{builds / arch};{MS}", out_dir))
+    # Without the app's PDBs: cdb also finds a PDB at the path the image
+    # records, so the PDBs are moved away for these runs.
+    nopdb = [(d, "nopdb", MS, out_dir) for d in sorted(dumps.glob("x64-*-mini.dmp"))]
+    demo = builds / "demo"
+    fixtures = out_dir / "fixtures"
+    fixtures.mkdir(exist_ok=True)
+    fixture_jobs = [
+        (demo / "deadlock.dmp", "deadlock", f"{demo};{MS}"),
+        (demo / "crash.dmp", "crash", f"{demo};{MS}"),
+        (demo / "deadlock.dmp", "deadlock-no-ntdll-symbols", str(demo)),
+        (Path("src/mcp_windbg/tests/dumps/DemoCrash1.exe.7088.dmp"), "democrash1", MS),
+    ]
+
+    def one(dump, label, symbols, where):
+        print(f"== {label}", flush=True)
+        try:
+            row = run(dump, symbols, label, where)
+        except Exception:
+            row = {"label": label, "error": traceback.format_exc()}
+        print(json.dumps(row), flush=True)
+        summary.append(row)
+
+    for dump, label, symbols in fixture_jobs:
+        if dump.exists():
+            one(dump, label, symbols, fixtures)
+    for dump, variant, symbols, where in jobs:
+        one(dump, f"{dump.stem}.{variant}", symbols, where)
+    hidden = []
+    for pdb in builds.glob("*/scenarios.pdb"):
+        pdb.rename(pdb.with_suffix(".pdb.hidden"))
+        hidden.append(pdb)
+    for dump, variant, symbols, where in nopdb:
+        one(dump, f"{dump.stem}.{variant}", symbols, where)
+    for pdb in hidden:
+        pdb.with_suffix(".pdb.hidden").rename(pdb)
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
 
 
