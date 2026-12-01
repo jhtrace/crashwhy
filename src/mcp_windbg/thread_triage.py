@@ -106,9 +106,8 @@ _DV_LOCATION = re.compile(r"^(?:[0-9a-f]{8}`?[0-9a-f]{8}|[0-9a-f]{8}|@\w+)\s+", 
 #: `dv` prints this in front of a variable whose value is gone (optimized away).
 _DV_UNAVAILABLE = re.compile(r"^<unavailable>\s+", re.IGNORECASE)
 _EXR_FIELD = re.compile(r"^\s*(ExceptionAddress|ExceptionCode|NumberParameters|Parameter\[(\d+)\]):\s*(\S+)(.*)$", re.IGNORECASE)
-_EXR_ACCESS = re.compile(r"Attempt(?:ed)? to (read|write|execute) (?:from|to)?\s*address\s+([0-9a-f`]+)", re.IGNORECASE)
+_EXR_ACCESS = re.compile(r"Attempt(?:ed)? to (read|write|execute)\b.*?address\s+([0-9a-f`]+)", re.IGNORECASE)
 _EXR_SUBCODE = re.compile(r"Subcode:\s*(0x[0-9a-f]+)\s*(\S*)", re.IGNORECASE)
-_ADDRESS_STATE = re.compile(r"^\s*(State|Usage|Type|Protect):\s+(?:[0-9a-f]+\s+)?(.+?)\s*$", re.IGNORECASE)
 _LN_EXACT = re.compile(r"Exact matches:\s*$", re.IGNORECASE)
 _LN_LINE = re.compile(r"^\(([0-9a-f`]+)\)\s+(\S+)", re.IGNORECASE)
 
@@ -153,8 +152,6 @@ class TriageInput:
     module_details: Dict[str, List[str]] = field(default_factory=dict)
     #: `.exr -1`: the exception record behind the last event.
     exception_record: List[str] = field(default_factory=list)
-    #: `!address` on the address an access violation touched.
-    fault_address: List[str] = field(default_factory=list)
     #: `ln` on each critical section address read from a waiter's stack, used
     #: when `!locks` could not list the held sections.
     lock_names: Dict[str, List[str]] = field(default_factory=dict)
@@ -289,7 +286,6 @@ def collect(session, timeout: int, pointer_size: int = 8) -> TriageInput:
 
     exception_stack: List[str] = []
     exception_record: List[str] = []
-    fault_address: List[str] = []
     cxx: Dict[str, List[str]] = {}
     _, _, event_code = parse_last_event(last_event)
     if event_code != "80000007":
@@ -301,8 +297,6 @@ def collect(session, timeout: int, pointer_size: int = 8) -> TriageInput:
             send(".cxr")
     record = parse_exception_record(exception_record)
     if exception_record:
-        if record.access_address and not _near_null(record.access_address):
-            fault_address = send(f"!address {record.access_address}")
         if record.code == _CXX_CODE or any(
             _function(f.name) == "_cxxthrowexception" for f in parse_frames(exception_stack)
         ):
@@ -338,7 +332,7 @@ def collect(session, timeout: int, pointer_size: int = 8) -> TriageInput:
         threads=threads, last_event=last_event, stacks=stacks,
         exception_stack=exception_stack, locks=locks, modules=modules,
         runaway=runaway, lock_waits=lock_waits, exception_record=exception_record,
-        fault_address=fault_address, lock_names=lock_names, cxx=cxx,
+        lock_names=lock_names, cxx=cxx,
         pointer_size=pointer_size,
     )
 
@@ -365,7 +359,7 @@ def _collect_cxx(send, record: "ExceptionRecord", pointer_size: int) -> Dict[str
             line.strip().split()[0] for line in _clean(
                 send(f".ecxr; s -[1]{search} @$csp L?0x4000 {_CXX_MAGIC}; .cxr")
             )
-            if re.fullmatch(r"(?:0x)?[0-9a-f`]+", line.strip().split()[0], re.IGNORECASE)
+            if re.fullmatch(r"0x[0-9a-f`]+", line.strip().split()[0], re.IGNORECASE)
         ][:MAX_CXX_CANDIDATES]
         if not hits:
             return {}
@@ -486,16 +480,6 @@ def _near_null(address: str) -> bool:
         return int(address.replace("`", ""), 16) < 0x10000
     except ValueError:
         return False
-
-
-def parse_address_state(lines: Sequence[str]) -> Dict[str, str]:
-    """State / Usage / Type / Protect from ``!address``."""
-    out = {}
-    for line in _clean(lines):
-        m = _ADDRESS_STATE.match(line)
-        if m:
-            out[m.group(1).lower()] = m.group(2).strip()
-    return out
 
 
 def waited_section_address(lines: Sequence[str]) -> Optional[str]:
@@ -1050,6 +1034,8 @@ def _readable(lines: Sequence[str]) -> Optional[str]:
         return None
     if "error" in text.lower() and "memory" in text.lower():
         return None
+    if text.startswith("<") and text.endswith(">"):
+        return None  # `.printf %ma` could not read it, e.g. `<Win32 error 0n30>`
     return text
 
 
@@ -1074,7 +1060,7 @@ def _event_facts(record: ExceptionRecord, data: TriageInput, frames: Sequence[Fr
             for frame_number, lines in sorted(data.variables.get("exception", {}).items()):
                 for line in parse_variables(lines):
                     name, _, value = line.partition(" = ")
-                    hexes = _HEX_ARG.findall(value) or re.findall(r"0x([0-9a-f]{8})\b", value)
+                    hexes = re.findall(r"0x([0-9a-f`]+)", value, re.IGNORECASE)
                     if any(_norm_addr(h) == wanted for h in hexes):
                         where = next((f.name for f in frames if f.number == frame_number), "")
                         facts.append(f"That is the value of `{name.split()[-1]}` in {where}.")
@@ -1082,15 +1068,8 @@ def _event_facts(record: ExceptionRecord, data: TriageInput, frames: Sequence[Fr
                 else:
                     continue
                 break
-            state = parse_address_state(data.fault_address)
-            if "state" in state:
-                kind = state["state"].split()[0].upper() if state["state"].split() else ""
-                meaning = {
-                    "MEM_FREE": "nothing is allocated there now: freed memory (use after free) or a wild pointer",
-                    "MEM_RESERVE": "reserved but not committed: freed pages, a guard region, or a wild pointer",
-                }.get(kind)
-                if meaning:
-                    facts.append(f"`!address` says {kind}: {meaning}.")
+            facts.append("Nothing readable was there when it crashed: memory already freed (use "
+                         "after free), a pointer never set, or a corrupted one.")
     if code == "c0000409" and record.subcode:
         reason = _FAST_FAIL.get(record.subcode, record.subcode_name or record.subcode)
         facts.append(f"Fail fast code {record.subcode} {record.subcode_name}: {reason}.".replace("  ", " "))
@@ -1110,8 +1089,8 @@ def _event_facts(record: ExceptionRecord, data: TriageInput, frames: Sequence[Fr
                 break
             run += 1
         if run >= 3:
-            facts.append(f"The top {run} frames read are all {top}: unbounded recursion. "
-                         f"The rest of the stack is deeper than the {STACK_DEPTH} frames read.")
+            more = " The stack goes deeper than the frames read." if run == len(frames) else ""
+            facts.append(f"The top {run} frames read are all {top}: unbounded recursion.{more}")
     if data.cxx:
         try:
             count = int((data.cxx.get("count") or ["0"])[0].strip())
