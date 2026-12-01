@@ -19,7 +19,7 @@ class Recorder:
 
 r = Recorder(s)
 report = thread_triage.triage_threads(r, 600)
-after = s.send_command("~", timeout=60)[:3] + s.send_command("kc 3", timeout=60)
+after = s.send_command("~.", timeout=60) + s.send_command(".lines", timeout=60) + s.send_command(".lines", timeout=60)
 s.shutdown()
 (out_dir / f"{label}.json").write_text(json.dumps(r.calls, indent=1), encoding="utf-8")
 (out_dir / f"{label}.report.md").write_text(report + "\n\n---- session after triage\n" + "\n".join(after), encoding="utf-8")
