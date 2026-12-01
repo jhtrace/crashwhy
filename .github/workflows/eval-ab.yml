@@ -1,0 +1,127 @@
+name: eval-ab
+on:
+  push:
+    branches: [ 'eval/ab' ]
+permissions:
+  contents: write
+env:
+  MODEL: sonnet
+jobs:
+  dumps:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v7
+    - uses: ilammy/msvc-dev-cmd@v1
+    - name: Build, crash, dump, and package the cases
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Continue'
+        New-Item -ItemType Directory -Force out\x64, build, cases, key | Out-Null
+        python eval\ab\prepare.py build\app.cpp
+        cl /nologo /Zi /O2 /MD /EHsc /Fo:out\x64\ /Fd:out\x64\ /Fe:out\x64\scenarios.exe build\app.cpp /link /DEBUG
+        Remove-Item build\app.cpp
+        pwsh -File eval\ab\collect.ps1 *>&1 | Tee-Object -FilePath key\collect.log
+        $public = @{
+          'public-breakpad' = 'https://raw.githubusercontent.com/google/breakpad/HEAD/src/processor/testdata/ascii_read_av.dmp';
+          'public-sentry' = 'https://raw.githubusercontent.com/getsentry/sentry-native/HEAD/tests/fixtures/minidump.dmp'
+        }
+        foreach ($k in $public.Keys) { Invoke-WebRequest $public[$k] -OutFile "dumps\$k.dmp" }
+        $all = Get-ChildItem dumps -Filter *.dmp | Sort-Object { Get-Random }
+        $n = 0
+        $map = @{}
+        foreach ($d in $all) {
+          $n++
+          $case = 'case{0:d2}' -f $n
+          New-Item -ItemType Directory -Force cases\$case | Out-Null
+          Copy-Item $d.FullName cases\$case\$case.dmp
+          if ($d.Name -like 'x64-*') { Copy-Item out\x64\scenarios.exe, out\x64\scenarios.pdb cases\$case\ }
+          $map[$case] = $d.Name
+        }
+        $map | ConvertTo-Json | Set-Content key\key.json
+        Get-Content key\key.json
+    - uses: actions/upload-artifact@v4
+      with:
+        name: cases
+        path: cases
+    - uses: actions/upload-artifact@v4
+      with:
+        name: key
+        path: key
+
+  agent:
+    needs: dumps
+    runs-on: windows-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [base, triage]
+        rep: [1, 2]
+    steps:
+    - name: Check for credentials
+      id: cred
+      shell: pwsh
+      env:
+        OAUTH: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      run: |
+        if ($env:OAUTH -or $env:KEY) { "ok=true" >> $env:GITHUB_OUTPUT } else { "No credential secret set; skipping." }
+    - uses: actions/checkout@v7
+      if: steps.cred.outputs.ok == 'true'
+    - uses: astral-sh/setup-uv@v7
+      if: steps.cred.outputs.ok == 'true'
+    - uses: actions/setup-node@v4
+      if: steps.cred.outputs.ok == 'true'
+      with:
+        node-version: 22
+    - uses: actions/download-artifact@v4
+      if: steps.cred.outputs.ok == 'true'
+      with:
+        name: cases
+        path: D:\cases
+    - name: Ask Claude
+      if: steps.cred.outputs.ok == 'true'
+      continue-on-error: true
+      shell: pwsh
+      env:
+        CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        PYTHONIOENCODING: utf-8
+      run: |
+        New-Item -ItemType Directory -Force results | Out-Null
+        & {
+          npm install -g @anthropic-ai/claude-code
+          claude --version
+          uv python install 3.12
+          uv sync
+          uv run python eval\ab\run_ab.py D:\cases ${{ matrix.arm }} ${{ matrix.rep }} results $env:MODEL
+        } *>&1 | Tee-Object -FilePath "results\log-${{ matrix.arm }}-${{ matrix.rep }}.txt"
+    - uses: actions/upload-artifact@v4
+      if: steps.cred.outputs.ok == 'true'
+      with:
+        name: results-${{ matrix.arm }}-${{ matrix.rep }}
+        path: results
+
+  publish:
+    needs: agent
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: results-*
+        path: collected
+    - uses: actions/download-artifact@v4
+      with:
+        name: key
+        path: collected/key
+    - name: Commit everything to ab-results
+      run: |
+        git config user.name explore-bot
+        git config user.email explore-bot@users.noreply.github.com
+        git checkout -B ab-results
+        git add -f collected
+        git commit -m "ab results $GITHUB_SHA" || true
+        git push -f origin ab-results
