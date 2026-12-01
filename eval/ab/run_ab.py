@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 PROMPT = """A Windows program crashed or stopped responding, and this dump was taken: {dump}
-The program's PDB is next to the dump. Use the windbg tools to find the root cause.
+The program's PDB is next to the dump. Open it with the windbg MCP tools (they run cdb.exe for you; you have no shell or file tools) and find the root cause.
 Finish with a short answer in this form:
 - Kind: crash or hang
 - Threads: the thread(s) responsible
@@ -45,12 +45,17 @@ def main():
     if arm == "base":
         disallowed.append("mcp__windbg__triage_threads")
     claude = shutil.which("claude") or shutil.which("claude.cmd")
-    for dump in sorted(cases.glob("case*/*.dmp")):
+    dumps = sorted(cases.glob("case*/*.dmp"))
+    if os.environ.get("LIMIT"):
+        dumps = dumps[:int(os.environ["LIMIT"])]
+    for dump in dumps:
         case = dump.parent.name
         label = f"{case}.{arm}.{rep}"
         started = time.monotonic()
+        # The prompt goes through stdin: on Windows `claude` is a .cmd shim,
+        # and cmd.exe cuts a command line at its first newline.
         command = [
-            claude, "-p", PROMPT.format(dump=str(dump)),
+            claude, "-p",
             "--output-format", "stream-json", "--verbose",
             "--mcp-config", str(work / "mcp.json"), "--strict-mcp-config",
             "--allowedTools", "mcp__windbg",
@@ -59,7 +64,8 @@ def main():
         ]
         try:
             proc = subprocess.run(command, cwd=work, capture_output=True, text=True,
-                                  encoding="utf-8", timeout=1500)
+                                  encoding="utf-8", timeout=1500,
+                                  input=PROMPT.format(dump=str(dump)))
             stream, err = proc.stdout, proc.stderr
         except subprocess.TimeoutExpired as e:
             stream, err = (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or ""), "TIMEOUT"
