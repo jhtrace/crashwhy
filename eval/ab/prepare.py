@@ -10,3 +10,4 @@ src = re.sub(r"//[^\n]*", "", src)  # comments describe each bug
 for i, name in enumerate(NAMES, 1):
     src = src.replace(f'"{name}"', f'"k{i}"')
 Path(sys.argv[1]).write_text(src, encoding="utf-8")
+# run 3
