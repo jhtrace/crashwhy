@@ -5,7 +5,9 @@ Each ``thread_triage/*.json`` file is a real transcript: every command
 were recorded from dumps that ``examples/thread-triage-demo.cpp`` wrote (40
 threads: 27 idle pool workers, 6 SRW lock waiters and their holder, 4 pollers,
 and a two-thread critical section deadlock or a null dereference), plus the
-committed DemoCrash1 dump. Replaying them checks the collection, the parsing
+committed DemoCrash1 dump. The ``scenario-*`` transcripts come from
+``examples/thread-triage-scenarios.cpp`` (built as scenarios.exe), crashed
+under Windows Error Reporting or dumped from outside by cdb. Replaying them checks the collection, the parsing
 and the report without a debugger; scenarios/thread_triage.yaml runs the same
 tool against a real cdb.
 """
@@ -108,7 +110,7 @@ def test_stacks_are_read_in_bounded_batches_without_moving_the_session():
     stack_commands = [c for c in session.sent if " kn " in c and c.startswith(".echo")]
     assert len(stack_commands) == 2  # 41 threads, 30 per batch
     # Line information is on for the triage and off again at the end.
-    assert session.sent[0] == ".lines -e" and session.sent[-1] == ".lines -d"
+    assert ".lines -e" in session.sent[:3] and session.sent[-1] == ".lines -d"
     # Reading another thread's locals makes it current; the last thing that
     # command does is make the original thread (0) current again.
     switching = [c for c in session.sent if re.search(r"(^|; )~\d+s;", c)]
@@ -160,6 +162,146 @@ def test_missing_application_symbols_are_reported():
 
 
 # --- parsing details -----------------------------------------------------------------
+
+# --- thread-triage-scenarios.cpp dumps: crashes through WER, hangs dumped from outside ---------
+# 45 threads of service-like background (an idle pool, pollers, completion port
+# and shutdown waiters) plus one fault. "mini" is a WER minidump or `.dump /mhtu`,
+# "full" a WER full dump or `.dump /ma`.
+
+def _scenario(name: str):
+    return _triage(f"scenario-{name}")
+
+
+def test_an_unhandled_cpp_exception_is_named_with_its_type_and_message():
+    _, triage, report = _scenario("x64-cppex-full")
+    assert triage.event_description == "Fail fast (__fastfail)"
+    assert "abort() or std::terminate (FATAL_APP_EXIT), not a buffer overrun" in report
+    assert ('Unhandled C++ exception of type std::runtime_error (catchable as std::exception), '
+            'what(): "config file missing: C:\\no-such-dir\\app.ini"') in report
+    assert "Security check failure" not in report
+
+
+def test_a_cpp_exception_in_a_minidump_keeps_its_type_and_says_the_message_is_gone():
+    for name in ("x64-cppex-mini", "x86-cppex-mini"):
+        _, _, report = _scenario(name)
+        assert "Unhandled C++ exception of type std::runtime_error (catchable as std::exception); " \
+               "its message is on the heap" in report
+        assert "Win32 error" not in report
+
+
+def test_abort_is_not_reported_as_a_buffer_overrun():
+    _, _, report = _scenario("x64-abort-mini")
+    assert "Fail fast code 0x7 FAST_FAIL_FATAL_APP_EXIT" in report
+    assert "> scenarios!CheckInvariant" in report and "int value = 0n41" in report
+
+
+def test_a_wild_read_names_the_variable_that_held_the_pointer():
+    _, _, report = _scenario("x64-uaf-mini")
+    assert "It tried to read address 0000014128c60000." in report
+    assert "That is the value of `session` in scenarios!NotifyClosed." in report
+
+
+def test_a_call_through_null_says_so():
+    _, _, report = _scenario("x64-nullcall-mini")
+    assert "It tried to execute address 0000000000000000." in report
+    assert "The instruction pointer is 0" in report
+
+
+def test_heap_corruption_is_named_and_points_at_your_frame():
+    _, _, report = _scenario("x64-heap-mini")
+    assert "### Event: Heap corruption (c0000374)" in report
+    assert "during a call from scenarios!FlushCache" in report
+
+
+def test_recursion_is_collapsed_and_named():
+    _, _, report = _scenario("x64-overflow-mini")
+    assert "unbounded recursion" in report
+    assert "x 71 (recursion)" in report
+    assert report.count("scenarios!ParseNode") < 6
+
+
+def test_background_waits_take_one_line_each_in_a_crash():
+    _, _, report = _scenario("x64-uaf-mini")
+    assert "None beyond the event thread" in report
+    assert "- 5 x waiting for I/O completion in scenarios!CompletionLoop" in report
+    assert "NtRemoveIoCompletion" not in report
+
+
+def test_a_dump_taken_from_outside_ranks_the_main_thread_like_any_other():
+    _, triage, report = _scenario("x64-hang-mini")
+    assert triage.event_thread is None and "### Event" not in report
+    assert "taken from outside while the process ran" in report
+    # main holds the SRW lock and waits on a worker: it is the one candidate holder,
+    # and the five identical shutdown waiters are not.
+    holders = [g for g in triage.groups if any("candidate holder" in n for n in g.notes)]
+    assert [[t.index for t in g.threads] for g in holders] == [[0]]
+
+
+def test_a_minidump_without_the_lock_list_still_names_the_lock_from_the_waiters():
+    _, triage, report = _scenario("x64-spin-mini")
+    assert "does not hold the critical section list" in report
+    assert "threads 45-49 wait for critical section scenarios!g_statsLock (read from its stack" in report
+    first = triage.groups[0]
+    assert [t.index for t in first.threads] == [44]
+    assert any("a candidate owner" in n for n in first.notes)
+
+
+def test_with_the_lock_list_the_owner_ranks_above_its_waiters():
+    _, triage, report = _scenario("x64-spin-full")
+    assert [t.index for t in triage.groups[0].threads] == [44]
+    assert "thread 44 owns critical section scenarios!g_statsLock" in report
+    assert "threads 45-49 wait for scenarios!g_statsLock, owned by thread 44" in report
+
+
+def test_waits_on_several_sections_in_a_minidump_hint_at_a_deadlock():
+    _, triage, report = _scenario("x64-deadlock3-mini")
+    assert len(triage.unverified_locks) == 3
+    assert "That fits a lock-order deadlock, but this dump cannot show who owns them." in report
+
+
+def test_a_lock_whose_owner_exited_is_called_orphaned():
+    _, _, report = _scenario("x64-orphan-full")
+    assert "threads 44-47 wait for scenarios!g_registryLock" in report
+    assert "(an orphaned lock)" in report
+    assert report.count("orphaned lock") == 1
+
+
+class _Machine:
+    def __init__(self, effmach, modules):
+        self.answers = {".effmach": effmach, "lm m wow64cpu": modules}
+
+    def send_command(self, command, timeout=None):
+        return self.answers[command]
+
+
+def test_a_wow64_dump_is_detected_and_not_switched():
+    wow = ["start             end                 module name",
+           "00000000`77430000 00000000`7743a000   wow64cpu   (pdb symbols)   c:\\x\\wow64cpu.pdb"]
+    assert thread_triage._machine(_Machine(["Effective machine: x64 (AMD64)"], wow), 5) == (8, True)
+    assert thread_triage._machine(_Machine(["Effective machine: x64 (AMD64)"], ["start end module name"]), 5) == (8, False)
+    assert thread_triage._machine(_Machine(["Effective machine: x86 compatible (x86)"], []), 5) == (4, False)
+
+
+def test_exception_record_fields_are_parsed():
+    record = thread_triage.parse_exception_record([
+        "ExceptionAddress: 0000000000000000",
+        "   ExceptionCode: c0000005 (Access violation)",
+        "NumberParameters: 2",
+        "   Parameter[0]: 0000000000000008",
+        "   Parameter[1]: 0000000000000000",
+        "Attempt to execute non-executable address 0000000000000000",
+    ])
+    assert record.code == "c0000005" and record.access == "execute"
+    assert record.access_address == "0000000000000000" and len(record.parameters) == 2
+    sub = thread_triage.parse_exception_record(["Subcode: 0x7 FAST_FAIL_FATAL_APP_EXIT"])
+    assert sub.subcode == "0x7" and sub.subcode_name == "FAST_FAIL_FATAL_APP_EXIT"
+
+
+def test_type_names_are_demangled():
+    assert thread_triage._demangle_type(".?AVruntime_error@std@@") == "std::runtime_error"
+    assert thread_triage._demangle_type(".?AUmy_error@@") == "my_error"
+    assert thread_triage._demangle_type("weird") == "weird"
+
 
 def test_a_waiter_is_only_tied_to_a_section_that_is_actually_held():
     held = {"7ff79c59d410": thread_triage.CriticalSection("app!b", "7ff79c59d410", "106c")}

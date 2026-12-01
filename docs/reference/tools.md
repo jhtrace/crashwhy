@@ -218,13 +218,19 @@ reading `~*k`. A process with hundreds of threads runs `~*k` past the output cap
 what it prints is idle thread pool workers. This tool reads each thread's stack itself and
 returns:
 
-- the faulting thread's stack at the exception (`.ecxr`), when the dump has one;
+- the faulting thread's stack at the exception (`.ecxr`), when the dump has one, with the
+  exception spelled out: the address an access violation touched and which of your variables
+  held it, a call through a null pointer, a fail-fast reason (`abort()` is not reported as a
+  buffer overrun), heap corruption, recursion behind a stack overflow, and for an unhandled
+  C++ exception its type and `what()` message;
 - threads with identical stacks collapsed into one entry with a count, for example
   `27 x idle thread pool worker`;
 - each group classified by what it is waiting in: a critical section, an SRW lock, a condition
-  variable, a handle, sleeping, or running;
-- critical section owners from `!locks` joined to the threads waiting to enter them, and any
-  ownership cycle reported as a deadlock;
+  variable, a handle, sleeping, or running. Ordinary waits (a handle, a sleep, a completion
+  port) with nothing tying them to a lock take one line each;
+- critical section owners from `!locks` joined to the threads waiting to enter them, any
+  ownership cycle reported as a deadlock, and a lock whose owner exited called orphaned. A
+  minidump holds no lock list; the waiters' stacks still name the section they wait for;
 - frames in modules outside the Windows directory marked as your code (`>`), each with its
   source file and line, so an assistant that has the source opens the right line;
 - the parameters and locals of your frames on the faulting thread and on the few threads
@@ -240,6 +246,11 @@ What it cannot know, it says. SRW locks do not record an owner in Windows, so th
 for one are grouped and the likely holders are pointed out, never named as fact. Lock owners
 need `ntdll` symbols from the Microsoft symbol server; without them the report says so and
 skips the lock analysis. Without your PDBs, frames in your modules show only the module name.
+A dump taken from outside a running process (the last event is a debugger break or wake) is
+treated as a hang: no thread is reported as faulting. A 32-bit process dumped by a 64-bit tool
+(WOW64) shows only the 64-bit layer of each thread; the report says so first and names a
+32-bit tool to take the dump with. The message of a C++ exception lives on the heap, so it
+reads only from a full dump; the type reads from a minidump too.
 
 The session is left as it was: stacks are read with `~N kn`, the exception context is reset
 after `.ecxr`, the thread that was current is made current again after reading another
