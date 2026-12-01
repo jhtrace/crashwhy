@@ -303,6 +303,39 @@ def test_type_names_are_demangled():
     assert thread_triage._demangle_type("weird") == "weird"
 
 
+# --- found on public dumps (Breakpad, LLVM, Sentry test data) --------------------------
+
+def test_unsymbolized_frames_keep_their_offset_and_are_not_called_recursion():
+    frame = thread_triage._frame("00 0012fe80 0040838d     crashme+0xa6cd")
+    assert frame.name == "crashme+0xa6cd"
+    assert thread_triage._frame("01 0012fe80 0040838d     ntdll!RtlUserThreadStart+0x2c").name == "ntdll!RtlUserThreadStart"
+    lines = thread_triage._render_frames(["app+0x10"] * 3, lambda f: True)
+    assert lines == ["  > app+0x10  x 3"]
+
+
+def test_fill_patterns_are_explained():
+    assert "buffer overflow" in thread_triage._fill_pattern("41414141")
+    assert "use after free" in thread_triage._fill_pattern("00000000`feeefeee")
+    assert "never set" in thread_triage._fill_pattern("cccccccc")
+    assert thread_triage._fill_pattern("0000014128c60000") is None
+
+
+def test_modules_of_other_products_are_not_your_code():
+    modules = {
+        "crashme": r"D:\crashme\Debug\crashme.exe",
+        "sophos_detoured": r"C:\Program Files (x86)\Sophos\Sophos Anti-Virus\sophos_detoured.dll",
+        "plugin": r"D:\crashme\Debug\plugins\plugin.dll",
+    }
+    assert thread_triage._third_party(modules) == ["sophos_detoured"]
+    installed = {
+        "game": r"C:\Program Files\Game\game.exe",
+        "engine": r"C:\Program Files\Game\bin\engine.dll",
+        "overlay": r"C:\Program Files\Overlay\hook64.dll",
+    }
+    assert thread_triage._third_party(installed) == ["overlay"]
+    assert thread_triage._third_party({"a": r"C:\Program Files\x\a.dll"}) == []
+
+
 def test_a_waiter_is_only_tied_to_a_section_that_is_actually_held():
     held = {"7ff79c59d410": thread_triage.CriticalSection("app!b", "7ff79c59d410", "106c")}
     line = ("00000080`29fffdb0 00007ff9`b052df82     : 00007ff7`9c59d410 00000252`252c0901 "

@@ -65,6 +65,9 @@ MAX_VARIABLE_FRAMES = 3
 MAX_VARIABLES_PER_FRAME = 12
 MAX_VALUE_CHARS = 160
 
+#: Your modules named in the report header.
+MAX_LISTED_MODULES = 12
+
 #: Your modules whose version and build time are listed.
 MAX_MODULE_DETAILS = 5
 
@@ -167,6 +170,10 @@ class TriageInput:
 #: wake that a non-invasive attach (`cdb -pv`) reports.
 _SNAPSHOT_CODES = ("80000003", "80000007")
 
+#: A breakpoint in one of these is the debugger's own break (process start or
+#: a break-in), not code that hit `__debugbreak()`.
+_BREAK_IN_FUNCTIONS = ("ldrpdodebuggerbreak", "dbgbreakpoint", "dbguiremotebreakin")
+
 #: Fail-fast subcodes worth explaining (the rest are shown as cdb names them).
 _FAST_FAIL = {
     "0x2": "a stack buffer overrun (/GS cookie check failed)",
@@ -261,6 +268,8 @@ class Triage:
     unverified_locks: Dict[str, Tuple[str, List[int]]] = field(default_factory=dict)
     #: A limit so large it goes above everything else.
     headline: Optional[str] = None
+    #: Modules of other products in the process (antivirus, overlays, hooks).
+    third_party: List[str] = field(default_factory=list)
 
 
 # --- Collection ----------------------------------------------------------------
@@ -558,7 +567,10 @@ def _frame(line: str) -> Optional[Frame]:
         source = f"{s.group(1)}:{s.group(2)}"
         text = text[:s.start()]
     text = _PERF_SUFFIX.sub("", text).strip()
-    return Frame(number=int(number, 16), name=_OFFSET.sub("", text), source=source)
+    # Without symbols a frame is module+offset, and the offset is all that
+    # tells two functions apart, so it stays (it is also what !analyze shows).
+    name = _OFFSET.sub("", text) if "!" in text else text
+    return Frame(number=int(number, 16), name=name, source=source)
 
 
 def _split_markers(lines: Sequence[str], marker: str) -> Dict[str, List[str]]:
@@ -824,6 +836,25 @@ def _is_system_path(path: str) -> bool:
     return "\\windows\\" in lowered or lowered.startswith("\\systemroot\\")
 
 
+def _third_party(modules: Dict[str, str]) -> List[str]:
+    """Modules another product put into the process, such as antivirus hooks.
+
+    Anything under Program Files outside the executable's own folder. Without
+    a single known executable nothing is set apart.
+    """
+    def folder(path: str) -> str:
+        return path.lower().replace("/", "\\").rsplit("\\", 1)[0]
+
+    exes = [path for path in modules.values() if path.lower().endswith(".exe")]
+    if len(exes) != 1:
+        return []
+    home = folder(exes[0])
+    return sorted(
+        name for name, path in modules.items()
+        if "\\program files" in path.lower() and not folder(path).startswith(home)
+    )
+
+
 def analyze(data: TriageInput) -> Triage:
     threads = parse_threads(data.threads)
     by_index = {t.index: t for t in threads}
@@ -840,22 +871,26 @@ def analyze(data: TriageInput) -> Triage:
             by_index[index].user_ms = ms
 
     modules = parse_modules(data.modules)
-    user_modules = sorted(
-        (name for name, path in modules.items()
-         if not _is_system_path(path) and not name.lower().startswith(_RUNTIME_PREFIXES)),
-        key=str.lower,
-    )
+    candidates = {
+        name: path for name, path in modules.items()
+        if not _is_system_path(path) and not name.lower().startswith(_RUNTIME_PREFIXES)
+    }
+    third_party = _third_party(candidates)
+    user_modules = sorted((n for n in candidates if n not in third_party), key=str.lower)
     user_set = {name.lower() for name in user_modules}
 
     def is_user(frame: str) -> bool:
         return _module(frame) in user_set
 
+    def bare(frame: str) -> Optional[str]:
+        if "!" in frame or frame.startswith("0x") or _module(frame) not in user_set:
+            return None
+        return frame.split("+", 1)[0]
+
     unsymbolized = sorted({
-        f for t in threads for f in t.frames
-        if "!" not in f and not f.startswith("0x") and f.lower() in user_set
+        b for b in (bare(f) for t in threads for f in t.frames) if b
     } | {
-        f.name for f in parse_frames(data.exception_stack)
-        if "!" not in f.name and not f.name.startswith("0x") and f.name.lower() in user_set
+        b for b in (bare(f.name) for f in parse_frames(data.exception_stack)) if b
     })
     if unsymbolized:
         warnings.append(
@@ -879,7 +914,9 @@ def analyze(data: TriageInput) -> Triage:
             "snapshot dump; every thread, the main one included, is ranked like the others."
         )
         event_thread = None
-    elif event_thread is not None and not exception_frames and event_code in (None, "80000003"):
+    elif event_thread is not None and event_code in (None, "80000003") and (
+        not exception_frames or _function(exception_frames[0]) in _BREAK_IN_FUNCTIONS
+    ):
         # A dump taken by a tool, a watchdog or the process itself records the
         # break that took it as the last event. That thread is not the problem.
         warnings.append(
@@ -1018,7 +1055,7 @@ def analyze(data: TriageInput) -> Triage:
         exception_variables=exception_variables, groups=ordered, critical_sections=sections,
         waits_for=waits_for, deadlocks=deadlocks, user_modules=user_modules,
         module_details=module_details, warnings=warnings, next_commands=next_commands,
-        event_facts=event_facts, unverified_locks=unverified,
+        event_facts=event_facts, unverified_locks=unverified, third_party=third_party,
     )
 
 
@@ -1041,6 +1078,26 @@ def _readable(lines: Sequence[str]) -> Optional[str]:
     return text
 
 
+#: Byte patterns that mean a pointer was read from memory that never held one.
+_FILL_PATTERNS = {
+    "41414141": "0x41 is 'A': the pointer was overwritten by text, as in a buffer overflow",
+    "cccccccc": "0xCC fills uninitialized stack in debug builds: a pointer never set",
+    "cdcdcdcd": "0xCD fills fresh heap blocks in debug builds: a pointer read from uninitialized memory",
+    "dddddddd": "0xDD fills freed blocks in the debug CRT: a pointer read from freed memory (use after free)",
+    "feeefeee": "0xFEEEFEEE fills freed heap memory: a pointer read from freed memory (use after free)",
+    "abababab": "0xABABABAB guards the end of heap blocks: a read past the end of an allocation",
+    "fdfdfdfd": "0xFD guards debug heap blocks: a read past the end of an allocation",
+    "baadf00d": "0xBAADF00D fills fresh LocalAlloc/HeapAlloc memory: a pointer never set",
+}
+
+
+def _fill_pattern(address: str) -> Optional[str]:
+    """A plain explanation when the address is a well-known fill pattern."""
+    digits = address.replace("`", "").lower()
+    meaning = _FILL_PATTERNS.get(digits[-8:]) if len(digits) >= 8 else None
+    return f"The address is a fill pattern ({meaning})." if meaning else None
+
+
 def _event_facts(record: ExceptionRecord, data: TriageInput, frames: Sequence[Frame],
                  event_code: Optional[str] = None) -> List[str]:
     """What the exception record and the faulting stack say, in plain words."""
@@ -1049,11 +1106,18 @@ def _event_facts(record: ExceptionRecord, data: TriageInput, frames: Sequence[Fr
     if record.access and record.access_address:
         address = record.access_address
         facts.append(f"It tried to {record.access} address {address}.")
+        pattern = _fill_pattern(address)
         if record.access == "execute" and _near_null(address) or (
             frames and frames[0].name.lower() in ("0x0", "0")
         ):
             facts.append("The instruction pointer is 0: a call through a null function pointer "
                          "or a null object's virtual function. The caller is the next frame.")
+        elif pattern:
+            facts.append(pattern)
+        elif record.access == "execute":
+            facts.append("It jumped to an address that is not code (data or the stack), and DEP "
+                         "stopped it: a corrupted return address or function pointer, often "
+                         "from a buffer overrun on the stack.")
         elif _near_null(address):
             facts.append("The address is within the first 64 KB: a null pointer dereference "
                          "(a field at that offset from a null pointer).")
@@ -1090,7 +1154,7 @@ def _event_facts(record: ExceptionRecord, data: TriageInput, frames: Sequence[Fr
             if frame.name != top:
                 break
             run += 1
-        if run >= 3:
+        if run >= 3 and "!" in top:
             more = " The stack goes deeper than the frames read." if run == len(frames) else ""
             facts.append(f"The top {run} frames read are all {top}: unbounded recursion.{more}")
     if data.cxx:
@@ -1255,8 +1319,10 @@ def _render_frames(frames: Sequence[str], is_user, limit: int = MAX_SHOWN_FRAMES
         text = frame
         if user and info is not None and info.source:
             text += f"  ({info.source})"
-        if run >= 3:
+        if run >= 3 and "!" in frame:
             text += f"  x {run} (recursion)"
+        elif run >= 3:
+            text += f"  x {run}"
         lines.append(indent + ("  > " if user else "    ") + text)
         if user and info is not None and variables and variables.get(info.number):
             values = variables[info.number]
@@ -1305,10 +1371,16 @@ def render(triage: Triage) -> str:
         f"{_count(len(triage.groups), 'group')}, {idle} idle"
     )
     if triage.user_modules:
-        out.append("Your modules (frames marked `>`): " + ", ".join(triage.user_modules))
-        for name in triage.user_modules:
+        shown = triage.user_modules[:MAX_LISTED_MODULES]
+        more = len(triage.user_modules) - len(shown)
+        out.append("Your modules (frames marked `>`): " + ", ".join(shown)
+                   + (f" and {more} more" if more > 0 else ""))
+        for name in shown:
             if name in triage.module_details:
                 out.append(f"- {name}: {triage.module_details[name]}")
+    if triage.third_party:
+        out.append("Other products loaded into the process (not marked as yours; injected "
+                   "hooks such as antivirus are a known crash cause): " + ", ".join(triage.third_party))
     out.append("")
     if triage.headline:
         out.append(f"**Read this first:** {triage.headline}")

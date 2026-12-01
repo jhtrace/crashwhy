@@ -23,7 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   call, the fail-fast reason, heap corruption, recursion, and an unhandled C++
   exception's type and message. Dumps taken from outside a running process are
   treated as hangs, minidumps without a lock list still name the lock each
-  waiter wants, and WOW64 dumps are flagged.
+  waiter wants, and WOW64 dumps are flagged. Fill-pattern addresses and DEP
+  stops are explained, frames without symbols keep their offset, and modules
+  injected by other products (antivirus hooks) are listed apart.
 - `examples/thread-triage-scenarios.cpp` reproduces eleven crash and hang patterns behind a
   service-like background of 40 threads, to check the triage on dumps that
   Windows Error Reporting and an outside debugger write.

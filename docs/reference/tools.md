@@ -222,7 +222,9 @@ returns:
   exception spelled out: the address an access violation touched and which of your variables
   held it, a call through a null pointer, a fail-fast reason (`abort()` is not reported as a
   buffer overrun), heap corruption, recursion behind a stack overflow, and for an unhandled
-  C++ exception its type and `what()` message;
+  C++ exception its type and `what()` message. An address that is a known fill pattern
+  (`0x41414141`, `0xFEEEFEEE`, `0xCDCDCDCD` and others) is explained, and a jump into data that
+  DEP stopped is named;
 - threads with identical stacks collapsed into one entry with a count, for example
   `27 x idle thread pool worker`;
 - each group classified by what it is waiting in: a critical section, an SRW lock, a condition
@@ -245,7 +247,9 @@ returns:
 What it cannot know, it says. SRW locks do not record an owner in Windows, so threads waiting
 for one are grouped and the likely holders are pointed out, never named as fact. Lock owners
 need `ntdll` symbols from the Microsoft symbol server; without them the report says so and
-skips the lock analysis. Without your PDBs, frames in your modules show only the module name.
+skips the lock analysis. Without your PDBs, frames in your modules show as module+offset, the
+same form `!analyze` uses. Modules other products put into the process from Program Files,
+such as antivirus hooks, are listed apart and not marked as your code.
 A dump taken from outside a running process (the last event is a debugger break or wake) is
 treated as a hang: no thread is reported as faulting. A 32-bit process dumped by a 64-bit tool
 (WOW64) shows only the 64-bit layer of each thread; the report says so first and names a
