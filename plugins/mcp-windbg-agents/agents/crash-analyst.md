@@ -29,6 +29,8 @@ lines of enquiry:
 
 - the exception record and context: `.exr -1`, `.ecxr`, `r`
 - the stack, in more depth than a first look: `k`, `kb`, `kv`, `!uniqstack`
+- every thread at once, grouped and ranked, with lock owners and deadlocks:
+  `triage_threads` (start here when there are many threads or it is a hang)
 - whether the faulting module has symbols at all: `lm`, `lmvm <module>`
 - the data the crash implicates: `dt`, `dx`, `db`/`dd`/`dps`, `!address`
 - heap and handle state when the exception points that way: `!heap -p -a <addr>`,

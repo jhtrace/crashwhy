@@ -14,6 +14,7 @@ from .cdb_session import CDBSession
 from .debug_session import DEFAULT_WAIT_FOR_BREAK_TIMEOUT, MAX_RETAINED_LINE_CHARS, DebuggerError
 from .kd_session import KDSession
 from .filter_script import FilterScript, load_filter_script
+from . import thread_triage
 from .server_api import (
     ListDumps,
     OpenCdbDump,
@@ -22,6 +23,7 @@ from .server_api import (
     OpenKdDump,
     RunCdbCommand,
     RunKdCommand,
+    TriageThreads,
     CloseCdbSession,
     CloseKdSession,
     SendCtrlBreak,
@@ -523,6 +525,11 @@ def _create_server(
                     RunKdCommand(**arguments), "kd", KD_COMMAND_TIMEOUT, timeout
                 ), call_id)
 
+            if name == "triage_threads":
+                return filter_tool_content(name, await _run_debugger_handler(
+                    _handle_triage_threads, TriageThreads(**arguments), timeout
+                ), call_id)
+
             if name == "close_cdb_session":
                 close_args = CloseCdbSession(**arguments)
                 return filter_tool_content(name, await _run_debugger_handler(
@@ -740,6 +747,19 @@ def _create_server(
         output = session.send_command(args.command, timeout=effective)
         text = f"Command: {args.command}\n\nOutput:\n```\n" + "\n".join(output) + "\n```"
         return [TextContent(type="text", text="".join(init) + text)]
+
+    def _handle_triage_threads(args: TriageThreads, server_timeout) -> list[TextContent]:
+        session = _require_session(args.session_id, "cdb")
+        effective = _effective_timeout(args.timeout_seconds, CDB_COMMAND_TIMEOUT, server_timeout)
+        init = []
+        record = _sessions.get(args.session_id, {})
+        pending = record.pop("pending_init", None)
+        if pending:
+            # The triage stops a running target with its first command, so the
+            # init commands an open held back run first, as run_cdb_command does.
+            init = _init_sections(session, pending, effective)
+        report = thread_triage.triage_threads(session, effective)
+        return [TextContent(type="text", text="".join(init) + report)]
 
     def _handle_close(session_id, kind, resume=None) -> list[TextContent]:
         try:

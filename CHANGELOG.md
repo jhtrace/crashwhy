@@ -5,6 +5,21 @@ All notable changes to the MCP Server for WinDbg Crash Analysis project will be 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `triage_threads` summarizes every thread of a user-mode session in one short
+  report: the faulting thread's stack at the exception first, identical stacks
+  collapsed into one entry with a count, each group classified by what it waits
+  in, critical section owners joined to their waiters, and ownership cycles
+  reported as deadlocks. It reads stacks in batches, so a process with hundreds
+  of threads no longer runs past the output cap the way `~*k` does. SRW lock
+  owners are not recorded by Windows and are never guessed.
+- `examples/thread-triage-demo.cpp`, a process with idle pool workers, SRW
+  lock waiters and a critical section deadlock that writes its own dump, used
+  for the triage tests.
+
 ## [1.6.0] - 2026-10-23
 
 ### Added

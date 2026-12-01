@@ -12,6 +12,7 @@ one from your request, but this is the precise contract for each.
 | [`open_kd_dump`](#open_kd_dump) | Open a kernel crash dump and run the standard triage commands (`kd.exe`). |
 | [`run_cdb_command`](#run_cdb_command) | Run a command on a user-mode (cdb) session. |
 | [`run_kd_command`](#run_kd_command) | Run a command on a kernel (kd) session. |
+| [`triage_threads`](#triage_threads) | Summarize every thread of a user-mode session: grouped, ranked, with lock owners. |
 | [`close_cdb_session`](#close_cdb_session) | Close a user-mode session. |
 | [`close_kd_session`](#close_kd_session) | Close a kernel session. |
 | [`send_ctrl_break`](#send_ctrl_break) | Break into a running target. |
@@ -207,6 +208,40 @@ Run any command on an open kernel (kd) session and return its output.
 | `session_id` | yes | A `kd` session id from [`open_kd_session`](#open_kd_session) or [`open_kd_dump`](#open_kd_dump). |
 | `command` | yes | The command to run, for example `!process 0 0` or `vertarget`. |
 | `timeout_seconds` | no | Override the command timeout (default 120s). |
+
+---
+
+## triage_threads
+
+Summarize every thread of an open user-mode session in one short report, instead of reading
+`~*k`. A process with hundreds of threads runs `~*k` past the output cap, and most of what it
+prints is idle thread pool workers. This tool reads each thread's stack itself and returns:
+
+- the faulting thread's stack at the exception (`.ecxr`), when the dump has one;
+- threads with identical stacks collapsed into one entry with a count, for example
+  `27 x idle thread pool worker`;
+- each group classified by what it is waiting in: a critical section, an SRW lock, a condition
+  variable, a handle, sleeping, or running;
+- critical section owners from `!locks` joined to the threads waiting to enter them, and any
+  ownership cycle reported as a deadlock;
+- frames in modules outside the Windows directory marked as your code (`>`);
+- the next commands worth running.
+
+| Parameter | Required | Description |
+| --- | --- | --- |
+| `session_id` | yes | A `cdb` session id from [`open_cdb_dump`](#open_cdb_dump) or [`open_cdb_remote`](#open_cdb_remote). |
+| `timeout_seconds` | no | Override the timeout for each debugger command it runs (default 60s). |
+
+What it cannot know, it says. SRW locks do not record an owner in Windows, so threads waiting
+for one are grouped and the likely holders are pointed out, never named as fact. Lock owners
+need `ntdll` symbols from the Microsoft symbol server; without them the report says so and
+skips the lock analysis. Without your PDBs, frames in your modules show only the module name.
+
+The session is left as it was: stacks are read with `~N kc` and the exception context is
+reset after `.ecxr`. On a running remote target the first command breaks in, as with
+[`run_cdb_command`](#run_cdb_command). Kernel sessions are not supported.
+
+Used by [Analyze a crash dump](../scenarios/crash-dump.md#too-many-threads).
 
 ---
 

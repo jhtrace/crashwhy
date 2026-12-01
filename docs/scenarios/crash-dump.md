@@ -32,6 +32,19 @@ You do not have to memorize commands, describe what you want and let the model c
 [Tools reference](../reference/tools.md#common-windbg-commands) lists the commands that come
 up most often if you want to be specific.
 
+## Too many threads
+
+A service or game dump can hold hundreds of threads, and the one that matters is easy to
+miss. Ask for a summary first:
+
+```text
+Summarize the threads in this dump and tell me which ones matter
+```
+
+This calls [`triage_threads`](../reference/tools.md#triage_threads), which groups identical
+stacks, collapses idle ones, and puts the faulting thread, lock owners, lock waiters, and
+deadlocks at the top. It is also the quickest start on a hang dump.
+
 ## Kernel dumps
 
 A blue screen leaves a kernel dump instead: `C:\Windows\MEMORY.DMP`, or a small dump in

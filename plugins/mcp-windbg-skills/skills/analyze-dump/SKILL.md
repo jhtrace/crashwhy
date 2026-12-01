@@ -38,12 +38,16 @@ follow-ups include `!thread`, `!process 0 0`, `lmvm <driver>`, and `!irql`.
    Keep the returned `session_id` for every follow-up call.
 2. `run_cdb_command` with `!analyze -v`. This is the single most informative
    command and belongs in every triage.
-3. Follow the evidence with further `run_cdb_command` calls. Useful next steps:
+3. If the process has many threads, or the dump is from a hang rather than a
+   crash, call `triage_threads` before reading stacks one by one. It groups
+   identical stacks, collapses idle ones, and puts the faulting thread, lock
+   owners, lock waiters and deadlocks first.
+4. Follow the evidence with further `run_cdb_command` calls. Useful next steps:
    - `k` / `kb` for the call stack with arguments
    - `lm` to see whether the faulting module has symbols
    - `.exr -1`, `.ecxr` for the exception record and context
    - `dt`, `dx`, `db`/`dd` to inspect the data the crash implicates
-4. `close_cdb_session` when you are done.
+5. `close_cdb_session` when you are done.
 
 ## Reporting
 
