@@ -213,9 +213,10 @@ Run any command on an open kernel (kd) session and return its output.
 
 ## triage_threads
 
-Summarize every thread of an open user-mode session in one short report, instead of reading
-`~*k`. A process with hundreds of threads runs `~*k` past the output cap, and most of what it
-prints is idle thread pool workers. This tool reads each thread's stack itself and returns:
+Read what a dump analysis needs in one pass and return it as one short report, instead of
+reading `~*k`. A process with hundreds of threads runs `~*k` past the output cap, and most of
+what it prints is idle thread pool workers. This tool reads each thread's stack itself and
+returns:
 
 - the faulting thread's stack at the exception (`.ecxr`), when the dump has one;
 - threads with identical stacks collapsed into one entry with a count, for example
@@ -224,7 +225,10 @@ prints is idle thread pool workers. This tool reads each thread's stack itself a
   variable, a handle, sleeping, or running;
 - critical section owners from `!locks` joined to the threads waiting to enter them, and any
   ownership cycle reported as a deadlock;
-- frames in modules outside the Windows directory marked as your code (`>`);
+- frames in modules outside the Windows directory marked as your code (`>`), each with its
+  source file and line, so an assistant that has the source opens the right line;
+- the parameters and locals of your frames on the faulting thread and on the few threads
+  ranked most suspicious, and the version and build time of your modules;
 - the next commands worth running.
 
 | Parameter | Required | Description |
@@ -237,8 +241,9 @@ for one are grouped and the likely holders are pointed out, never named as fact.
 need `ntdll` symbols from the Microsoft symbol server; without them the report says so and
 skips the lock analysis. Without your PDBs, frames in your modules show only the module name.
 
-The session is left as it was: stacks are read with `~N kc` and the exception context is
-reset after `.ecxr`. On a running remote target the first command breaks in, as with
+The session is left as it was: stacks are read with `~N kn`, the exception context is reset
+after `.ecxr`, the thread that was current is made current again after reading another
+thread's locals, and line information (`.lines`) is switched off again at the end. On a running remote target the first command breaks in, as with
 [`run_cdb_command`](#run_cdb_command). Kernel sessions are not supported.
 
 Used by [Analyze a crash dump](../scenarios/crash-dump.md#too-many-threads).

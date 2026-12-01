@@ -11,7 +11,15 @@ server instead:
 - each group classified by what its top frames are waiting in;
 - critical section owners (from ``!locks``) joined to the threads waiting to
   enter them, and ownership cycles reported as deadlocks;
+- file and line for every frame in your code, so an assistant that has the
+  source can open the exact line;
+- parameters and locals of your frames on the faulting thread and on the few
+  threads ranked most suspicious, and the version of each of your modules;
 - a short list of next commands.
+
+A dump is one moment, so most of what an analysis needs can be read in one
+pass. This is that pass: the model gets one compact report and only has to ask
+the debugger for what depends on its hypothesis, such as following a pointer.
 
 Everything is read with ordinary debugger commands through the session, so the
 analysis works on dumps and on a stopped remote target alike, and leaves the
@@ -44,7 +52,22 @@ MAX_DETAILED_GROUPS = 12
 #: Frames shown for a group's representative stack.
 MAX_SHOWN_FRAMES = 14
 
+#: Threads (besides the faulting one) whose frames get their variables read,
+#: and how many of your frames per thread.
+MAX_VARIABLE_THREADS = 3
+MAX_VARIABLE_FRAMES = 3
+
+#: Variables and characters shown per frame, so one huge struct or string
+#: cannot crowd out the rest of the report.
+MAX_VARIABLES_PER_FRAME = 12
+MAX_VALUE_CHARS = 160
+
+#: Your modules whose version and build time are listed.
+MAX_MODULE_DETAILS = 5
+
 _BATCH_MARKER = "@@triage_thread"
+_FRAME_MARKER = "@@triage_frame"
+_MODULE_MARKER = "@@triage_module"
 
 _PROMPT = re.compile(r"^\s*\d+:\d+(?::[a-z0-9]+)?>\s?", re.IGNORECASE)
 _THREAD_LINE = re.compile(
@@ -61,6 +84,14 @@ _MODULE_LINE = re.compile(r"^[0-9a-f`]+\s+[0-9a-f`]+\s+(\S+)\s+(?:\(.*?\)\s+)?(.
 _RUNAWAY_LINE = re.compile(r"^\s*(\d+):([0-9a-f]+)\s+(\d+)\s+days\s+(\d+):(\d+):(\d+(?:\.\d+)?)", re.IGNORECASE)
 _HEX_ARG = re.compile(r"\b([0-9a-f]{8}`?[0-9a-f]{8})\b", re.IGNORECASE)
 _OFFSET = re.compile(r"\+0x[0-9a-f]+$", re.IGNORECASE)
+#: One `kn` line: frame number, Child-SP and RetAddr (or the inline marker), call site.
+_KN_LINE = re.compile(
+    r"^\s*([0-9a-f]{2,})\s+(?:\(Inline Function\)\s+\S+|[0-9a-f`]+\s+[0-9a-f`]+)\s+(.+)$",
+    re.IGNORECASE,
+)
+_SOURCE = re.compile(r"\s+\[(.+?) @ (\d+)\]\s*$")
+#: Location column `dv /v` prints before a variable: an address or a register.
+_DV_LOCATION = re.compile(r"^(?:[0-9a-f]{8}`?[0-9a-f]{8}|@\w+)\s+", re.IGNORECASE)
 
 #: Lines the debugger interleaves with command output that are not frames.
 _NOISE = (
@@ -77,7 +108,6 @@ _NOISE = (
     "Symbol search path",
     "^",
 )
-_ILLEGAL = re.compile(r"\^\s*\w[\w ]* error in '|Illegal thread", re.IGNORECASE)
 _PERF_SUFFIX = re.compile(r"\s+<PERF>\s+\(.*\)$")
 
 #: Module names (lower case, without extension) that are part of the C/C++
@@ -98,9 +128,20 @@ class TriageInput:
     modules: List[str] = field(default_factory=list)
     runaway: List[str] = field(default_factory=list)
     lock_waits: Dict[int, List[str]] = field(default_factory=dict)
+    #: `dv` output per frame: key "exception" or a thread index, then frame number.
+    variables: Dict[str, Dict[int, List[str]]] = field(default_factory=dict)
+    #: `lmvm` output per module name.
+    module_details: Dict[str, List[str]] = field(default_factory=dict)
 
 
 # --- Analysis result -------------------------------------------------------------
+
+@dataclass
+class Frame:
+    number: int
+    name: str                      # module!function, no offset or source
+    source: Optional[str] = None   # "file:line" when line information exists
+
 
 @dataclass
 class ThreadInfo:
@@ -109,7 +150,9 @@ class ThreadInfo:
     tid: str
     frozen: bool = False
     name: str = ""
+    current: bool = False
     frames: List[str] = field(default_factory=list)
+    detail: List[Frame] = field(default_factory=list)
     user_ms: Optional[float] = None
 
 
@@ -129,6 +172,8 @@ class Group:
     threads: List[ThreadInfo]
     frames: List[str]
     notes: List[str] = field(default_factory=list)
+    detail: List[Frame] = field(default_factory=list)
+    variables: Dict[int, List[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -138,11 +183,14 @@ class Triage:
     event_description: str
     event_code: Optional[str]
     exception_frames: List[str]
+    exception_detail: List[Frame]
+    exception_variables: Dict[int, List[str]]
     groups: List[Group]
     critical_sections: List[CriticalSection]
     waits_for: Dict[int, CriticalSection]
     deadlocks: List[List[int]]
     user_modules: List[str]
+    module_details: Dict[str, str]
     warnings: List[str]
     next_commands: List[str]
 
@@ -152,12 +200,14 @@ class Triage:
 def collect(session, timeout: int) -> TriageInput:
     """Run the debugger commands the triage needs and return their raw output.
 
-    Nothing here changes what the session points at: stacks are read with
-    thread-qualified commands (``~N kc``), and the exception context that
-    ``.ecxr`` selects is reset with ``.cxr`` straight after.
+    Stacks are read with thread-qualified commands (``~N kn``), and the
+    exception context that ``.ecxr`` selects is reset with ``.cxr`` straight
+    after. Line information is switched on for the stacks; :func:`triage_threads`
+    switches it off again when the triage ends.
     """
     send = lambda command: session.send_command(command, timeout=timeout)  # noqa: E731
 
+    send(".lines -e")
     threads = send("~")
     last_event = send(".lastevent")
     indexes = [t.index for t in parse_threads(threads)]
@@ -165,25 +215,25 @@ def collect(session, timeout: int) -> TriageInput:
     stacks: List[str] = []
     for start in range(0, len(indexes), BATCH_SIZE):
         batch = indexes[start:start + BATCH_SIZE]
-        command = "; ".join(f".echo {_BATCH_MARKER} {i}; ~{i} kc {STACK_DEPTH}" for i in batch)
+        command = "; ".join(f".echo {_BATCH_MARKER} {i}; ~{i} kn {STACK_DEPTH}" for i in batch)
         stacks.extend(send(command))
 
     exception_stack: List[str] = []
     ecxr = send(".ecxr")
     if not any("exception context" in line.lower() for line in ecxr):
-        exception_stack = send(f"kc {STACK_DEPTH}")
+        exception_stack = send(f"kn {STACK_DEPTH}")
         send(".cxr")
 
     locks = send("!locks")
     modules = send("lmf")
     runaway = send("!runaway 1")
 
-    # A thread entering a critical section does not say which one in `kc`. The
-    # section's address is the first argument of the enter routine and is
+    # A thread entering a critical section does not say which one in its stack.
+    # The section's address is the first argument of the enter routine and is
     # usually still in its home slot, which `kv` prints; it is only trusted
     # below when it matches a section `!locks` reported as held.
     parsed = parse_stacks(stacks)
-    waiting = [i for i, frames in parsed.items() if _is_critical_section_wait(frames)]
+    waiting = [i for i, frames in parsed.items() if _is_critical_section_wait([f.name for f in frames])]
     lock_waits: Dict[int, List[str]] = {}
     for start in range(0, len(waiting), BATCH_SIZE):
         batch = waiting[start:start + BATCH_SIZE]
@@ -195,6 +245,48 @@ def collect(session, timeout: int) -> TriageInput:
         exception_stack=exception_stack, locks=locks, modules=modules,
         runaway=runaway, lock_waits=lock_waits,
     )
+
+
+def collect_details(session, timeout: int, data: TriageInput, triage: "Triage") -> None:
+    """Read variables on the frames that matter and the version of your modules.
+
+    Which frames matter depends on the ranking, so this runs after a first
+    :func:`analyze`. Reading another thread's locals means making it current
+    (``~Ns``); the thread that was current is made current again at the end.
+    """
+    send = lambda command: session.send_command(command, timeout=timeout)  # noqa: E731
+    user_set = {name.lower() for name in triage.user_modules}
+
+    def user_frames(detail: Sequence[Frame]) -> List[int]:
+        return [f.number for f in detail if _module(f.name) in user_set][:MAX_VARIABLE_FRAMES]
+
+    def frames_command(key: str, numbers: Sequence[int]) -> str:
+        return "; ".join(
+            f".echo {_FRAME_MARKER} {key} {n}; .frame 0n{n}; dv /t /v" for n in numbers
+        )
+
+    if triage.event_thread is not None and triage.exception_detail:
+        numbers = user_frames(triage.exception_detail)
+        if numbers:
+            output = send(".ecxr; " + frames_command("exception", numbers) + "; .cxr")
+            data.variables.update(_split_frames(output))
+
+    chosen = [g for g in triage.groups if 40 <= g.score < 100][:MAX_VARIABLE_THREADS]
+    parts = []
+    for group in chosen:
+        thread = group.threads[0]
+        numbers = user_frames(thread.detail)
+        if numbers:
+            parts.append(f"~{thread.index}s; " + frames_command(str(thread.index), numbers))
+    if parts:
+        current = next((t.index for t in parse_threads(data.threads) if t.current), None)
+        restore = f"; ~{current}s" if current is not None else ""
+        data.variables.update(_split_frames(send("; ".join(parts) + restore)))
+
+    names = triage.user_modules[:MAX_MODULE_DETAILS]
+    if names:
+        command = "; ".join(f".echo {_MODULE_MARKER} {name}; lmvm {name}" for name in names)
+        data.module_details.update(_split_markers(send(command), _MODULE_MARKER))
 
 
 # --- Parsing ----------------------------------------------------------------------
@@ -215,11 +307,11 @@ def parse_threads(lines: Sequence[str]) -> List[ThreadInfo]:
         m = _THREAD_LINE.match(line)
         if not m:
             continue
-        _, index, pid, tid, _, frozen, rest = m.groups()
+        marker, index, pid, tid, _, frozen, rest = m.groups()
         name = rest.strip().strip('"') if rest else ""
         threads.append(ThreadInfo(
             index=int(index), pid=pid.lower(), tid=tid.lower(),
-            frozen=frozen.lower() == "frozen", name=name,
+            frozen=frozen.lower() == "frozen", name=name, current=marker == ".",
         ))
     return threads
 
@@ -234,30 +326,36 @@ def parse_last_event(lines: Sequence[str]) -> Tuple[Optional[str], str, Optional
     return None, "", None
 
 
-def _frame(line: str) -> Optional[str]:
-    """Normalize one ``kc`` line to a frame, or None for anything else.
+def _frame(line: str) -> Optional[Frame]:
+    """One ``kn`` line as a :class:`Frame`, or None for anything else.
 
-    Frame text can hold spaces (C++ templates, `anonymous namespace'), so lines
-    are rejected by what the debugger's own messages start with, not by shape.
+    A frame line is recognised by its frame number and stack columns, so the
+    warnings the debugger interleaves are skipped and frame text may hold
+    spaces (C++ templates, `anonymous namespace').
     """
-    text = line.strip()
-    if not text or text.startswith(_NOISE) or _BATCH_MARKER in text or _ILLEGAL.search(text):
+    m = _KN_LINE.match(line)
+    if not m:
         return None
-    text = _PERF_SUFFIX.sub("", text)
-    return _OFFSET.sub("", text)
+    number, text = m.groups()
+    text = text.strip()
+    source = None
+    s = _SOURCE.search(text)
+    if s:
+        source = f"{s.group(1)}:{s.group(2)}"
+        text = text[:s.start()]
+    text = _PERF_SUFFIX.sub("", text).strip()
+    return Frame(number=int(number, 16), name=_OFFSET.sub("", text), source=source)
 
 
-def _split_batches(lines: Sequence[str]) -> Dict[int, List[str]]:
-    """Split a batched command's output on the per-thread .echo markers."""
-    out: Dict[int, List[str]] = {}
-    current: Optional[int] = None
+def _split_markers(lines: Sequence[str], marker: str) -> Dict[str, List[str]]:
+    """Split a batched command's output on `.echo <marker> <key>` lines."""
+    out: Dict[str, List[str]] = {}
+    current: Optional[str] = None
     for line in _clean(lines):
-        if _BATCH_MARKER in line:
-            try:
-                current = int(line.split(_BATCH_MARKER, 1)[1].split()[0])
-            except (IndexError, ValueError):
-                current = None
-            else:
+        if marker in line:
+            rest = line.split(marker, 1)[1].split()
+            current = rest[0] if rest else None
+            if current is not None:
                 out[current] = []
             continue
         if current is not None:
@@ -265,17 +363,76 @@ def _split_batches(lines: Sequence[str]) -> Dict[int, List[str]]:
     return out
 
 
-def parse_stacks(lines: Sequence[str]) -> Dict[int, List[str]]:
-    """Frames per thread index, from the batched ``~N kc`` output."""
+def _split_batches(lines: Sequence[str]) -> Dict[int, List[str]]:
+    """Split a batched per-thread command's output on its .echo markers."""
+    return {int(k): v for k, v in _split_markers(lines, _BATCH_MARKER).items() if k.isdigit()}
+
+
+def _split_frames(lines: Sequence[str]) -> Dict[str, Dict[int, List[str]]]:
+    """`dv` output per key and frame number, from the batched frame command."""
+    out: Dict[str, Dict[int, List[str]]] = {}
+    key = frame = None
+    for line in _clean(lines):
+        if _FRAME_MARKER in line:
+            rest = line.split(_FRAME_MARKER, 1)[1].split()
+            if len(rest) >= 2 and rest[1].isdigit():
+                key, frame = rest[0], int(rest[1])
+                out.setdefault(key, {})[frame] = []
+            continue
+        if key is not None and frame is not None:
+            out[key][frame].append(line)
+    return out
+
+
+def parse_stacks(lines: Sequence[str]) -> Dict[int, List[Frame]]:
+    """Frames per thread index, from the batched ``~N kn`` output."""
     stacks = {}
     for index, body in _split_batches(lines).items():
         stacks[index] = [f for f in (_frame(line) for line in body) if f]
     return stacks
 
 
-def parse_frames(lines: Sequence[str]) -> List[str]:
-    """Frames from a single ``kc`` output."""
+def parse_frames(lines: Sequence[str]) -> List[Frame]:
+    """Frames from a single ``kn`` output."""
     return [f for f in (_frame(line) for line in _clean(lines)) if f]
+
+
+def parse_variables(lines: Sequence[str]) -> List[str]:
+    """`name = value` lines from `dv /t /v`, without the location column."""
+    out = []
+    for line in lines:
+        text = line.strip()
+        if _KN_LINE.match(text) or text.startswith(_NOISE):
+            continue  # the frame line `.frame` echoes, or a debugger message
+        if " = " not in text:
+            continue
+        text = _DV_LOCATION.sub("", text)
+        if len(text) > MAX_VALUE_CHARS:
+            text = text[:MAX_VALUE_CHARS] + " ..."
+        out.append(text)
+    return out
+
+
+def parse_module_detail(lines: Sequence[str]) -> str:
+    """One line of version facts from `lmvm`."""
+    fields = {}
+    for line in lines:
+        if ":" not in line:
+            continue
+        key, _, value = line.strip().partition(":")
+        key = key.strip().lower()
+        if key in ("timestamp", "file version", "product version", "image path") and value.strip():
+            fields[key] = value.strip()
+    parts = []
+    if "file version" in fields:
+        parts.append(f"file version {fields['file version']}")
+    elif "product version" in fields:
+        parts.append(f"product version {fields['product version']}")
+    if "timestamp" in fields:
+        parts.append(f"built {fields['timestamp']}")
+    if "image path" in fields:
+        parts.append(fields["image path"])
+    return ", ".join(parts)
 
 
 def parse_locks(lines: Sequence[str]) -> Tuple[List[CriticalSection], Optional[str]]:
@@ -455,7 +612,8 @@ def analyze(data: TriageInput) -> Triage:
     stacks = parse_stacks(data.stacks)
     for index, frames in stacks.items():
         if index in by_index:
-            by_index[index].frames = frames
+            by_index[index].detail = frames
+            by_index[index].frames = [f.name for f in frames]
     for index, ms in parse_runaway(data.runaway).items():
         if index in by_index:
             by_index[index].user_ms = ms
@@ -475,8 +633,8 @@ def analyze(data: TriageInput) -> Triage:
         f for t in threads for f in t.frames
         if "!" not in f and not f.startswith("0x") and f.lower() in user_set
     } | {
-        f for f in parse_frames(data.exception_stack)
-        if "!" not in f and not f.startswith("0x") and f.lower() in user_set
+        f.name for f in parse_frames(data.exception_stack)
+        if "!" not in f.name and not f.name.startswith("0x") and f.name.lower() in user_set
     })
     if unsymbolized:
         warnings.append(
@@ -488,7 +646,8 @@ def analyze(data: TriageInput) -> Triage:
     # Event thread and the exception context's stack.
     event_tid, event_description, event_code = parse_last_event(data.last_event)
     event_thread = by_tid.get(event_tid) if event_tid else None
-    exception_frames = parse_frames(data.exception_stack)
+    exception_detail = parse_frames(data.exception_stack)
+    exception_frames = [f.name for f in exception_detail]
     if event_thread is not None and not exception_frames and event_code in (None, "80000003"):
         # A dump taken by a tool, a watchdog or the process itself records the
         # break that took it as the last event. That thread is not the problem.
@@ -554,7 +713,14 @@ def analyze(data: TriageInput) -> Triage:
         )
         group = groups.get(key)
         if group is None:
-            group = groups[key] = Group(state=state, label=label, score=score, threads=[], frames=thread.frames)
+            group = groups[key] = Group(
+                state=state, label=label, score=score, threads=[], frames=thread.frames,
+                detail=thread.detail,
+                variables={
+                    n: parse_variables(v)
+                    for n, v in data.variables.get(str(thread.index), {}).items()
+                },
+            )
             if candidate_holder:
                 group.notes.append(
                     "blocked with your code on the stack while other threads wait for an SRW "
@@ -567,13 +733,20 @@ def analyze(data: TriageInput) -> Triage:
         _annotate(group, waits_for, held, owner_index, by_index, in_deadlock)
 
     next_commands = _next_commands(event_thread, exception_frames, ordered, held, owner_index, waits_for)
+    exception_variables = {n: parse_variables(v) for n, v in data.variables.get("exception", {}).items()}
+    module_details = {
+        name: detail for name, detail in
+        ((name, parse_module_detail(lines)) for name, lines in data.module_details.items())
+        if detail
+    }
 
     return Triage(
         thread_count=len(threads), event_thread=event_thread,
         event_description=event_description, event_code=event_code,
-        exception_frames=exception_frames, groups=ordered, critical_sections=sections,
+        exception_frames=exception_frames, exception_detail=exception_detail,
+        exception_variables=exception_variables, groups=ordered, critical_sections=sections,
         waits_for=waits_for, deadlocks=deadlocks, user_modules=user_modules,
-        warnings=warnings, next_commands=next_commands,
+        module_details=module_details, warnings=warnings, next_commands=next_commands,
     )
 
 
@@ -624,7 +797,7 @@ def _next_commands(event_thread, exception_frames, groups, held, owner_index, wa
     commands = []
     if event_thread is not None:
         if exception_frames:
-            commands.append(f"`.ecxr; kP` - the faulting thread {event_thread.index}'s stack with parameters")
+            commands.append(f"`.ecxr; kP` - the faulting thread {event_thread.index}'s stack with parameter values")
         else:
             commands.append(f"`~{event_thread.index}s; kP` - the event thread's stack with parameters")
     for section in held.values():
@@ -634,7 +807,7 @@ def _next_commands(event_thread, exception_frames, groups, held, owner_index, wa
     for group in groups:
         if group.score >= 40 and group.score < 100 and len(commands) < 8:
             first = group.threads[0].index
-            commands.append(f"`~{first}s; kP` - {group.label} (thread {first})")
+            commands.append(f"`~{first}s; kP` - {group.label} (thread {first}), with parameter values")
     return commands[:8]
 
 
@@ -661,14 +834,27 @@ def _count(n: int, noun: str) -> str:
     return f"{n} {noun}" if n == 1 else f"{n} {noun}s"
 
 
-def _render_frames(frames: Sequence[str], is_user, limit: int = MAX_SHOWN_FRAMES) -> List[str]:
+def _render_frames(frames: Sequence[str], is_user, limit: int = MAX_SHOWN_FRAMES,
+                   detail: Sequence[Frame] = (), variables: Optional[Dict[int, List[str]]] = None,
+                   indent: str = "") -> List[str]:
+    """A stack, your frames marked `>` with file:line and any variables read."""
     lines = []
-    shown = list(frames[:limit])
-    for frame in shown:
-        marker = "  > " if is_user(frame) else "    "
-        lines.append(marker + frame)
+    by_name = list(detail) if len(detail) == len(frames) else []
+    for i, frame in enumerate(frames[:limit]):
+        user = is_user(frame)
+        text = frame
+        info = by_name[i] if by_name else None
+        if user and info is not None and info.source:
+            text += f"  ({info.source})"
+        lines.append(indent + ("  > " if user else "    ") + text)
+        if user and info is not None and variables and variables.get(info.number):
+            values = variables[info.number]
+            for value in values[:MAX_VARIABLES_PER_FRAME]:
+                lines.append(indent + "        " + value)
+            if len(values) > MAX_VARIABLES_PER_FRAME:
+                lines.append(indent + f"        ... {len(values) - MAX_VARIABLES_PER_FRAME} more variables")
     if len(frames) > limit:
-        lines.append(f"    ... {len(frames) - limit} more frames")
+        lines.append(indent + f"    ... {len(frames) - limit} more frames")
     return lines
 
 
@@ -692,6 +878,9 @@ def render(triage: Triage) -> str:
     )
     if triage.user_modules:
         out.append("Your modules (frames marked `>`): " + ", ".join(triage.user_modules))
+        for name in triage.user_modules:
+            if name in triage.module_details:
+                out.append(f"- {name}: {triage.module_details[name]}")
     out.append("")
 
     if triage.event_thread is not None:
@@ -699,11 +888,14 @@ def render(triage: Triage) -> str:
         code = f" ({triage.event_code})" if triage.event_code else ""
         out.append(f"### Event: {triage.event_description or 'last event'}{code} on thread {t.index} (tid {t.tid})")
         if triage.exception_frames:
-            out.append("Stack at the exception (`.ecxr`):")
-            out.extend(_render_frames(triage.exception_frames, is_user))
+            out.append("Stack at the exception (`.ecxr`), with the variables of your frames:")
+            out.extend(_render_frames(
+                triage.exception_frames, is_user,
+                detail=triage.exception_detail, variables=triage.exception_variables,
+            ))
         elif t.frames:
             out.append("Stack:")
-            out.extend(_render_frames(t.frames, is_user))
+            out.extend(_render_frames(t.frames, is_user, detail=t.detail))
         out.append("")
 
     if triage.deadlocks:
@@ -729,7 +921,9 @@ def render(triage: Triage) -> str:
         out.append(f"{n}. {count} {noun} ({ids}): {group.label}{cpu_note}")
         for note in group.notes:
             out.append(f"   - {note}")
-        out.extend("  " + line for line in _render_frames(group.frames, is_user))
+        out.extend(_render_frames(
+            group.frames, is_user, detail=group.detail, variables=group.variables, indent="  ",
+        ))
     rest = detailed[MAX_DETAILED_GROUPS:]
     if rest:
         out.append(f"... and {len(rest)} more groups:")
@@ -761,5 +955,18 @@ def render(triage: Triage) -> str:
 
 
 def triage_threads(session, timeout: int) -> str:
-    """Collect, analyze and render in one call."""
-    return render(analyze(collect(session, timeout)))
+    """Collect, analyze and render in one call.
+
+    Two passes: the first ranks the threads, the second reads variables on the
+    frames the ranking picked. Line information is switched off again at the
+    end, whatever happens, since a session starts with it off.
+    """
+    try:
+        data = collect(session, timeout)
+        collect_details(session, timeout, data, analyze(data))
+    finally:
+        try:
+            session.send_command(".lines -d", timeout=timeout)
+        except Exception:  # pragma: no cover - the triage's own error is the one to report
+            pass
+    return render(analyze(data))

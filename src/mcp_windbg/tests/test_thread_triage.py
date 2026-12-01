@@ -13,6 +13,7 @@ tool against a real cdb.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -44,15 +45,27 @@ class Replay:
 
 def _triage(name: str):
     session = Replay(name)
-    data = thread_triage.collect(session, timeout=60)
+    report = thread_triage.triage_threads(session, timeout=60)
     assert session.calls == [], "commands recorded but never sent"
-    return session, thread_triage.analyze(data)
+    return session, _LAST[0], report
+
+
+_LAST = [None]
+_real_render = thread_triage.render
+
+
+@pytest.fixture(autouse=True)
+def _keep_triage(monkeypatch):
+    def render(triage):
+        _LAST[0] = triage
+        return _real_render(triage)
+    monkeypatch.setattr(thread_triage, "render", render)
 
 
 # --- the deadlock dump ---------------------------------------------------------------
 
 def test_deadlock_cycle_is_found_from_lock_owners_and_waiters():
-    _, triage = _triage("deadlock")
+    _, triage, _ = _triage("deadlock")
     assert triage.deadlocks == [[39, 40]]
     assert triage.waits_for[39].name == "thread_triage_demo!g_ledgerLock"
     assert triage.waits_for[40].name == "thread_triage_demo!g_accountsLock"
@@ -61,8 +74,7 @@ def test_deadlock_cycle_is_found_from_lock_owners_and_waiters():
 
 
 def test_deadlock_report_puts_the_cycle_first_and_collapses_idle_threads():
-    _, triage = _triage("deadlock")
-    report = thread_triage.render(triage)
+    _, triage, report = _triage("deadlock")
     assert report.startswith("## Thread triage: 41 threads, 7 groups, 28 idle")
     assert "### Deadlock" in report
     assert "(39 -> 40 -> 39)" in report
@@ -74,8 +86,7 @@ def test_deadlock_report_puts_the_cycle_first_and_collapses_idle_threads():
 
 
 def test_a_dump_without_an_exception_is_treated_as_a_hang_not_a_crash():
-    _, triage = _triage("deadlock")
-    report = thread_triage.render(triage)
+    _, triage, report = _triage("deadlock")
     # Thread 0 only wrote the dump; it must not be presented as the culprit.
     assert triage.event_thread is None
     assert "### Event" not in report
@@ -84,7 +95,7 @@ def test_a_dump_without_an_exception_is_treated_as_a_hang_not_a_crash():
 
 
 def test_srw_waiters_are_grouped_without_inventing_an_owner():
-    _, triage = _triage("deadlock")
+    _, triage, _ = _triage("deadlock")
     srw = [g for g in triage.groups if g.state == "srw_wait"]
     assert len(srw) == 1 and [t.index for t in srw[0].threads] == list(range(29, 35))
     assert any("do not record their owner" in note for note in srw[0].notes)
@@ -93,36 +104,46 @@ def test_srw_waiters_are_grouped_without_inventing_an_owner():
 
 
 def test_stacks_are_read_in_bounded_batches_without_moving_the_session():
-    session, _ = _triage("deadlock")
-    stack_commands = [c for c in session.sent if " kc " in c and c.startswith(".echo")]
+    session, _, _ = _triage("deadlock")
+    stack_commands = [c for c in session.sent if " kn " in c and c.startswith(".echo")]
     assert len(stack_commands) == 2  # 41 threads, 30 per batch
-    for command in session.sent:
-        # Thread-qualified reads only: nothing switches the current thread.
-        assert not command.startswith("~") or command == "~"
-        assert "s;" not in command.replace(" ", "")
+    # Line information is on for the triage and off again at the end.
+    assert session.sent[0] == ".lines -e" and session.sent[-1] == ".lines -d"
+    # Reading another thread's locals makes it current; the last thing that
+    # command does is make the original thread (0) current again.
+    switching = [c for c in session.sent if re.search(r"(^|; )~\d+s;", c)]
+    assert switching and all(c.endswith("; ~0s") for c in switching)
     assert ".cxr" not in session.sent  # no exception context was selected
 
 
 # --- the crash dump ---------------------------------------------------------------
 
 def test_crash_report_leads_with_the_exception_stack():
-    session, triage = _triage("crash")
-    report = thread_triage.render(triage)
+    session, triage, report = _triage("crash")
     assert triage.event_thread.index == 39
     assert triage.event_code == "c0000005"
     assert "### Event: Access violation (c0000005) on thread 39" in report
-    exception = report.split("Stack at the exception (`.ecxr`):", 1)[1]
+    exception = report.split("Stack at the exception (`.ecxr`)", 1)[1].split("###", 1)[0]
     assert exception.index("> thread_triage_demo!ParseRecord") < exception.index("> thread_triage_demo!ImportRecords")
     # .ecxr selected the exception context, so it was reset straight after.
     assert session.sent[session.sent.index(".ecxr") + 2] == ".cxr"
     assert triage.deadlocks == []
 
 
+def test_your_frames_carry_file_line_and_the_null_argument():
+    _, _, report = _triage("crash")
+    exception = report.split("Stack at the exception (`.ecxr`)", 1)[1].split("###", 1)[0]
+    assert re.search(r"> thread_triage_demo!ParseRecord  \(.*thread-triage-demo\.cpp:\d+\)", exception)
+    # The argument that crashed it, read from the exception context's frame.
+    after = exception.split("ParseRecord", 1)[1].split("> thread_triage_demo!ImportRecords", 1)[0]
+    assert "struct Record * record = 0x00000000`00000000" in after
+    assert "thread_triage_demo: " in report and "built " in report
+
+
 # --- degraded inputs ----------------------------------------------------------------
 
 def test_without_ntdll_symbols_lock_analysis_is_skipped_and_said_so():
-    _, triage = _triage("deadlock-no-ntdll-symbols")
-    report = thread_triage.render(triage)
+    _, triage, report = _triage("deadlock-no-ntdll-symbols")
     assert triage.deadlocks == []
     assert "ntdll symbols are missing" in report
     # Grouping still works on the exported names.
@@ -132,8 +153,7 @@ def test_without_ntdll_symbols_lock_analysis_is_skipped_and_said_so():
 
 
 def test_missing_application_symbols_are_reported():
-    _, triage = _triage("democrash1")
-    report = thread_triage.render(triage)
+    _, triage, report = _triage("democrash1")
     assert triage.thread_count == 1
     assert "No symbols for DemoCrash1" in report
     assert "> DemoCrash1" in report
@@ -160,13 +180,28 @@ def test_cycles_are_reported_once_and_chains_are_not_cycles():
 
 def test_frames_keep_spaces_and_drop_debugger_messages():
     frame = thread_triage._frame
-    assert frame("app!std::_Func_impl_no_alloc<<lambda_1>,void>::_Do_call+0x12") == \
-        "app!std::_Func_impl_no_alloc<<lambda_1>,void>::_Do_call"
-    assert frame("dbgcore!TraceLoggingRegister_EventRegister_2U <PERF> (dbgcore+0x108)") == \
-        "dbgcore!TraceLoggingRegister_EventRegister_2U"
+    f = frame("01 00000089`882ff780 00007ff6`84187567     app!ParseRecord+0x1a [D:\\src\\app.cpp @ 124]")
+    assert (f.number, f.name, f.source) == (1, "app!ParseRecord", "D:\\src\\app.cpp:124")
+    f = frame("0a (Inline Function) --------`-------- app!std::_Func_impl_no_alloc<<lambda_1>,void>::_Do_call [c:\\vc\\functional @ 822]")
+    assert (f.number, f.name) == (10, "app!std::_Func_impl_no_alloc<<lambda_1>,void>::_Do_call")
+    f = frame("01 00000004`0e2ff768 00007ffa`fcc8b66f     dbgcore!TraceLoggingRegister_EventRegister_2U <PERF> (dbgcore+0x108)")
+    assert f.name == "dbgcore!TraceLoggingRegister_EventRegister_2U"
     assert frame("*** WARNING: Unable to verify checksum for app.exe") is None
-    assert frame("        ^ Illegal thread error in '~1 kc 48'") is None
-    assert frame("Call Site") is None
+    assert frame("        ^ Illegal thread error in '~1 kn 48'") is None
+    assert frame(" # Child-SP          RetAddr               Call Site") is None
+
+
+def test_variables_drop_locations_debugger_messages_and_overlong_values():
+    lines = [
+        "01 00000089`882ff780 00007ff6`84187567     app!ParseRecord+0x1a [D:\\src\\app.cpp @ 124]",
+        "00000089`882ff7b0 struct Record * record = 0x00000000`00000000",
+        "@rcx              int count = 0n5",
+        "Unable to enumerate locals, Win32 error 0n87",
+        "00000089`882ff7c0 char [4096] buffer = \"" + "x" * 500 + "\"",
+    ]
+    out = thread_triage.parse_variables(lines)
+    assert out[:2] == ["struct Record * record = 0x00000000`00000000", "int count = 0n5"]
+    assert len(out) == 3 and out[2].endswith(" ...") and len(out[2]) <= thread_triage.MAX_VALUE_CHARS + 4
 
 
 def test_thread_ranges_are_compressed():
@@ -192,18 +227,23 @@ def test_hundreds_of_threads_are_read_in_batches():
                     if part.startswith(".echo"):
                         out.append(part[len(".echo "):])
                     else:
-                        out += ["Call Site", "ntdll!NtWaitForWorkViaWorkerFactory", "ntdll!TppWorkerThread"]
+                        out += [
+                            " # Child-SP          RetAddr               Call Site",
+                            "00 00000080`29cff6a8 00007ff9`b05f0fb4     ntdll!NtWaitForWorkViaWorkerFactory+0x14",
+                            "01 00000080`29cff6b0 00007ff9`ad918d61     ntdll!TppWorkerThread+0x2df",
+                        ]
                 return out
             if command == ".ecxr":
                 return ["Minidump doesn't have an exception context"]
             return []
 
     session = Many()
-    triage = thread_triage.analyze(thread_triage.collect(session, timeout=60))
-    assert len([c for c in session.sent if c.startswith(".echo")]) == 9  # ceil(250 / 30)
+    report = thread_triage.triage_threads(session, timeout=60)
+    triage = _LAST[0]
+    assert len([c for c in session.sent if " kn " in c]) == 9  # ceil(250 / 30)
     assert triage.thread_count == 250
     assert len(triage.groups) == 1 and len(triage.groups[0].threads) == 250
-    assert "250 x idle thread pool worker" in thread_triage.render(triage)
+    assert "250 x idle thread pool worker" in report
 
 
 # --- the tool --------------------------------------------------------------------------

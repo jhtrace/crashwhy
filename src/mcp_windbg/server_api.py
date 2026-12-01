@@ -205,8 +205,10 @@ async def on_list_tools(ctx, params) -> ListToolsResult:
             classifies each group (idle thread pool, sleeping, waiting on a critical section or
             SRW lock, running in your code), joins critical section owners from !locks to the
             threads waiting for them, reports ownership cycles as deadlocks, and suggests next
-            commands. Frames in non-Windows modules are marked as your code. Use it first on a
-            dump with many threads, or on a hang. SRW lock owners are not recorded by Windows and
+            commands. Frames in non-Windows modules are marked as your code, with source file and
+            line, and the faulting and most suspicious threads include the parameters and locals of
+            those frames. Use it first on any dump: it is one pass over what a first analysis
+            needs, so follow-up commands are only needed for what depends on a hypothesis. SRW lock owners are not recorded by Windows and
             are never guessed; lock analysis needs ntdll symbols (the Microsoft symbol server).
             On a running remote target the first command breaks in, as with run_cdb_command.
             """,
