@@ -1,0 +1,53 @@
+name: eval-triage
+on:
+  push:
+    branches: [ 'eval/**' ]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  eval:
+    runs-on: windows-latest
+    timeout-minutes: 170
+    steps:
+    - uses: actions/checkout@v7
+    - name: Prepare
+      shell: pwsh
+      run: New-Item -ItemType Directory -Force results, out\x64, out\x86 | Out-Null
+    - uses: ilammy/msvc-dev-cmd@v1
+    - name: Build x64
+      continue-on-error: true
+      shell: pwsh
+      run: cl /nologo /Zi /O2 /MD /EHsc /Fo:out\x64\ /Fd:out\x64\ /Fe:out\x64\scenarios.exe eval\scenarios.cpp /link /DEBUG *>&1 | Tee-Object -Append results\build.log
+    - uses: ilammy/msvc-dev-cmd@v1
+      with:
+        arch: x86
+    - name: Build x86
+      continue-on-error: true
+      shell: pwsh
+      run: cl /nologo /Zi /O2 /MD /EHsc /Fo:out\x86\ /Fd:out\x86\ /Fe:out\x86\scenarios.exe eval\scenarios.cpp /link /DEBUG *>&1 | Tee-Object -Append results\build.log
+    - name: Collect dumps
+      continue-on-error: true
+      shell: pwsh
+      run: pwsh -File eval\collect.ps1 *>&1 | Tee-Object -FilePath results\collect.log
+    - uses: astral-sh/setup-uv@v7
+    - name: Triage every dump
+      continue-on-error: true
+      shell: pwsh
+      env:
+        PYTHONIOENCODING: utf-8
+      run: |
+        & { uv python install 3.12; uv sync --dev; uv run python eval\run_eval.py dumps out results } *>&1 | Tee-Object -FilePath results\triage.log
+    - name: Publish results
+      if: always()
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force results\dumps, results\bin | Out-Null
+        Get-ChildItem dumps -Filter *-mini.dmp -ErrorAction SilentlyContinue | Where-Object Length -lt 8MB | Copy-Item -Destination results\dumps
+        foreach ($a in 'x64', 'x86') { New-Item -ItemType Directory -Force results\bin\$a | Out-Null; Copy-Item out\$a\scenarios.* results\bin\$a -ErrorAction SilentlyContinue }
+        git config user.name explore-bot
+        git config user.email explore-bot@users.noreply.github.com
+        git checkout -B eval-results
+        git add -f results
+        git commit -m "eval results $env:GITHUB_SHA"
+        git push -f origin eval-results
