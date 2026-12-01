@@ -1,0 +1,47 @@
+name: explore-thread-triage
+on:
+  push:
+    branches: [ 'explore/**' ]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  explore:
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install WinDbg
+      run: winget install 9PGJGD53TN86 --accept-source-agreements --accept-package-agreements
+    - uses: ilammy/msvc-dev-cmd@v1
+    - uses: astral-sh/setup-uv@v7
+    - run: uv python install 3.12
+    - run: uv sync --dev
+    - name: Build demo and write dumps
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force out | Out-Null
+        cl /nologo /Zi /Od /MT /EHsc /Fo:out\ /Fd:out\ /Fe:out\thread-triage-demo.exe examples\thread-triage-demo.cpp /link dbghelp.lib
+        out\thread-triage-demo.exe deadlock "$PWD\out\deadlock.dmp"; "deadlock exit $LASTEXITCODE"
+        out\thread-triage-demo.exe crash "$PWD\out\crash.dmp"; "crash exit $LASTEXITCODE"
+        Get-ChildItem out
+    - name: Record cdb output
+      shell: pwsh
+      env:
+        PYTHONIOENCODING: utf-8
+      run: |
+        $sym = "srv*C:\symcache*https://msdl.microsoft.com/download/symbols"
+        uv run python .github/explore/explore.py out\deadlock.dmp results deadlock-sym "$PWD\out;$sym"
+        uv run python .github/explore/explore.py out\crash.dmp results crash-sym "$PWD\out;$sym"
+        uv run python .github/explore/explore.py out\deadlock.dmp results deadlock-nosym "$PWD\out"
+        uv run python .github/explore/explore.py src\mcp_windbg\tests\dumps\DemoCrash1.exe.7088.dmp results democrash-sym "$sym"
+        Get-ChildItem out\*.dmp | ForEach-Object { "$($_.Name) $($_.Length)" } | Out-File results\sizes.txt
+    - name: Push results
+      if: always()
+      shell: pwsh
+      run: |
+        git config user.name explore-bot
+        git config user.email explore-bot@users.noreply.github.com
+        git checkout -B explore-results
+        git add -f results
+        git commit -m "explore results $env:GITHUB_SHA"
+        git push -f origin explore-results
