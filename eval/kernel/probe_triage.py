@@ -8,7 +8,7 @@ import time
 import traceback
 from pathlib import Path
 
-from mcp_windbg import thread_triage
+from mcp_windbg import kernel_triage
 from mcp_windbg.kd_session import KDSession
 
 MS = r"srv*C:\symcache*https://msdl.microsoft.com/download/symbols"
@@ -39,7 +39,7 @@ def main():
             session = KDSession(dump_path=str(case / f"{case.name}.dmp"), symbols_path=f"{case};{MS}", timeout=900)
             recorder = Recorder(session)
             try:
-                report = thread_triage.triage_threads(recorder, 900)
+                report = kernel_triage.triage_kernel(recorder, 900)
             except Exception:
                 report = "TRIAGE FAILED\n" + traceback.format_exc()
             (out / f"{case.name}.json").write_text(json.dumps(recorder.calls, indent=1), encoding="utf-8")
