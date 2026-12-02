@@ -470,3 +470,10 @@ async def test_the_tool_rejects_kernel_and_unknown_sessions(handler):
         await handler(None, CallToolRequestParams(name="triage_threads", arguments={"session_id": "kd-0123abcd"}))
     with pytest.raises(server_module.MCPError, match="Unknown session_id"):
         await handler(None, CallToolRequestParams(name="triage_threads", arguments={"session_id": "cdb-ffffffff"}))
+
+
+def test_the_likely_cause_comes_first_with_the_line_to_check():
+    _, _, report = _scenario("x64-orphan-full")
+    top = report.split("### Most likely cause", 1)[1].split("###", 1)[0]
+    assert report.index("### Most likely cause") < report.index("### Threads worth a look")
+    assert "An orphaned lock" in top and "scenarios!RegisterPlugin takes it (" in top

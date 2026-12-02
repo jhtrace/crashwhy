@@ -113,3 +113,56 @@ def test_api_names_are_normalized():
     assert c.api_name("scenarios!_imp_EnterCriticalSection") == "entercriticalsection"
     assert c.api_name("ntdll!RtlAcquireSRWLockShared") == "acquiresrwlockshared"
     assert c.api_name("KERNEL32!WaitForSingleObjectEx") == "waitforsingleobject"
+
+
+def test_the_source_line_of_each_instruction_is_kept():
+    instrs = c.parse_instructions(UB_WAIT_EVENT)
+    assert instrs[0].source == "D:\\a\\build\\app.cpp:328"
+    assert c.parse_instructions(UB_SRW_NOPDB)[0].source is None
+
+
+def test_a_race_on_the_crashing_pointer_is_summed_up_with_its_lines():
+    target = c.Target(0x1ABE0, "scenarios!g_config", "pointer", "the pointer the faulting instruction read through", [45])
+    reader = c.Toucher("scenarios!HandleRequest", ["read"], [45], sources={"read": "app.cpp:450"})
+    writer = c.Toucher("scenarios!ReloadConfig", ["read", "write 0", "write"], [44],
+                       sources={"write 0": "app.cpp:433"})
+    report = c.TargetReport(target, [reader, writer], True)
+    c._explain(report, 45)
+    assert report.summary.startswith("A race on `scenarios!g_config`")
+    assert "HandleRequest (app.cpp:450)" in report.summary
+    assert "ReloadConfig (app.cpp:433) and thread 44 is running it now" in report.summary
+    assert report.holders == [44]
+
+
+def test_a_pool_without_symbols_blocked_inside_its_tasks_is_found():
+    worker = ["msvcp140!_Cnd_wait", "scenarios+0xac8e", "scenarios+0x9278", "scenarios+0xa204",
+              "scenarios+0x94bc", "scenarios+0x803c", "scenarios+0x4da3", "ucrtbase!thread_start"]
+    main = ["msvcp140!_Cnd_wait", "scenarios+0xac8e", "scenarios+0xc767", "scenarios+0xeaef"]
+    threads = [c.ThreadView(i, worker, "cv_wait") for i in (44, 45, 46, 47)]
+    threads.append(c.ThreadView(0, main, "cv_wait"))
+    calls = {"scenarios+0x9278": "call    qword ptr [rax+10h]", "scenarios+0xa204": "call    qword ptr [rax+10h]",
+             "scenarios+0x94bc": "call    qword ptr [rax+10h]", "scenarios+0xac8e": "call    scenarios+0xdf62 (00007ff6`8ecfdf62)",
+             "scenarios+0x803c": "call    scenarios+0x197e (00007ff6`8ecf197e)",
+             "scenarios+0x4da3": "call    scenarios+0x137f (00007ff6`8ecf137f)"}
+
+    def run(command):
+        out = []
+        for part in command.split("; "):
+            if part.startswith(".echo "):
+                out.append(part[6:])
+            else:
+                out.append("00007ff6`8ecf0000 ff5010          " + calls[part.split()[1]])
+        return out
+
+    stalls = c.find_pool_stalls(run, threads, lambda s: s.startswith("scenarios"))
+    assert len(stalls) == 1
+    assert stalls[0].threads == [44, 45, 46, 47]
+    assert stalls[0].dispatch == "scenarios+0x94bc"
+    assert stalls[0].wait_site == "scenarios+0xac8e"
+    assert stalls[0].also_waiting == [0]
+
+
+def test_a_pool_waiting_for_work_in_its_own_loop_is_not_a_stall():
+    worker = ["msvcp140!_Cnd_wait", "scenarios+0x803c", "scenarios+0x94bc", "scenarios+0x4da3", "ucrtbase!thread_start"]
+    threads = [c.ThreadView(i, worker, "cv_wait") for i in (44, 45)]
+    assert c.find_pool_stalls(lambda cmd: [], threads, lambda s: s.startswith("scenarios")) == []

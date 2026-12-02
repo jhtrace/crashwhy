@@ -277,6 +277,9 @@ class Triage:
     third_party: List[str] = field(default_factory=list)
     #: Who else touches what the failure points at, read from the code.
     refs: Optional["code_refs.RefsResult"] = None
+    #: The causes the evidence points to, one sentence each, naming the source
+    #: lines to check them against. Shown first.
+    findings: List[str] = field(default_factory=list)
 
 
 # --- Collection ----------------------------------------------------------------
@@ -1067,6 +1070,17 @@ def analyze(data: TriageInput) -> Triage:
     if refs is not None and refs.heap_facts:
         event_facts.extend(refs.heap_facts)
     pool_notes = _pool_notes(threads, is_user)
+    for stall in (refs.pools if refs is not None else []):
+        also = (f" {_who(stall.also_waiting).capitalize()} wait{'s' if len(stall.also_waiting) == 1 else ''} "
+                f"at the same place ({stall.wait_site}), likely for a result from this pool."
+                if stall.also_waiting else "")
+        note = (f"every thread of this pool ({len(stall.threads)} threads) is blocked inside a task: the "
+                f"loop at {stall.dispatch} calls each task through a pointer (`{stall.instruction}`), and "
+                f"each of them waits at {stall.wait_site}, below that call, instead of back in the loop "
+                "waiting for new work. No worker is free, so if what the tasks wait for is queued to this "
+                "same pool, it can never start (thread pool starvation)." + also)
+        for index in stall.threads:
+            pool_notes.setdefault(index, note)
     in_deadlock = {i for cycle in deadlocks for i in cycle}
     in_refs_cycle = {i for cycle in (refs.cycles if refs else []) for i in cycle}
     owners = set(owner_index.values())
@@ -1144,6 +1158,7 @@ def analyze(data: TriageInput) -> Triage:
         _annotate(group, waits_for, held, owner_index, by_index, in_deadlock, unverified)
 
     next_commands = _next_commands(event_thread, exception_frames, ordered, held, owner_index, waits_for)
+    findings = _findings(refs, deadlocks, waits_for, by_index, pool_notes, is_user)
     exception_variables = {n: parse_variables(v) for n, v in data.variables.get("exception", {}).items()}
     module_details = {
         name: detail for name, detail in
@@ -1159,8 +1174,54 @@ def analyze(data: TriageInput) -> Triage:
         waits_for=waits_for, deadlocks=deadlocks, user_modules=user_modules,
         module_details=module_details, warnings=warnings, next_commands=next_commands,
         event_facts=event_facts, unverified_locks=unverified, third_party=third_party,
-        refs=refs,
+        refs=refs, findings=findings,
     )
+
+
+def _where(thread: Optional[ThreadInfo], is_user) -> str:
+    """The thread's innermost frame of your own, with its source line when known."""
+    if thread is None:
+        return ""
+    for i, frame in enumerate(thread.frames):
+        if is_user(frame):
+            info = thread.detail[i] if len(thread.detail) == len(thread.frames) else None
+            return f" in {frame}" + (f" ({info.source})" if info is not None and info.source else "")
+    return ""
+
+
+def _findings(refs, deadlocks, waits_for, by_index, pool_notes, is_user) -> List[str]:
+    """The causes the code and the lock state point to, strongest first."""
+    out: List[str] = []
+    for cycle in deadlocks:
+        steps = [f"thread {i}{_where(by_index.get(i), is_user)} waits for critical section "
+                 f"{waits_for[i].name}, owned by thread {cycle[(n + 1) % len(cycle)]}"
+                 for n, i in enumerate(cycle)]
+        out.append("A deadlock: " + "; ".join(steps) + ". Each waits for the next, so none can move. "
+                   "Check the order these functions take the locks in.")
+    if refs is not None:
+        for cycle in refs.cycles:
+            if any(set(cycle) <= set(d) for d in deadlocks):
+                continue
+            steps = []
+            for n, index in enumerate(cycle):
+                nxt = cycle[(n + 1) % len(cycle)]
+                label, kind = next(((label, kind) for label, kind, holders in refs.edges.get(index, [])
+                                    if nxt in holders), ("?", "object"))
+                verb = "can set" if kind == "handle" else "can release"
+                steps.append(f"thread {index}{_where(by_index.get(index), is_user)} waits for {kind} "
+                             f"`{label}`, which thread {nxt} {verb}")
+            out.append("A deadlock through locks and events: " + "; ".join(steps) + ". Each waits for "
+                       "the next, so none can move. Check the order these functions take the locks and "
+                       "set the events in (read from the code: a dump does not record SRW lock holders "
+                       "or who would set an event).")
+        out.extend(r.summary for r in refs.reports if r.summary)
+    seen = set()
+    for index in sorted(pool_notes):
+        note = pool_notes[index]
+        if note not in seen:
+            seen.add(note)
+            out.append("Thread pool starvation: " + note[0].lower() + note[1:].rstrip(".") + ".")
+    return out
 
 
 def _demangle_type(name: str) -> str:
@@ -1577,6 +1638,12 @@ def render(triage: Triage) -> str:
     out.append("")
     if triage.headline:
         out.append(f"**Read this first:** {triage.headline}")
+        out.append("")
+    if triage.findings:
+        out.append("### Most likely cause")
+        out.extend(f"- {finding}" for finding in triage.findings)
+        out.append("- Each point is read from the code and the threads below, and names the lines to "
+                   "check in your source.")
         out.append("")
 
     if triage.event_thread is not None:
