@@ -30,7 +30,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read, which code copies into the heap block before a damaged one, which
   functions take or set the locks and events blocked threads wait on (and the
   wait cycle they form), a lock taken and never released, and a thread pool
-  whose every worker waits inside a task. The most likely cause opens the
+  whose every worker waits inside a task. It also names whose module is at
+  fault (an unloaded DLL, another product's hook, a vendor DLL writing past the
+  size it was given), use after free, a value written as data and then followed
+  as a pointer (a free-list pool written after release), a wait for thread pool
+  callbacks under a lock a callback takes, threads burning CPU in a busy wait or
+  in a loop whose counter is too narrow to reach its bound, and code in memory
+  that differs from its file (`!chkimg`). The most likely cause opens the
   report, with the source lines to check it against.
 - `examples/thread-triage-scenarios.cpp` reproduces eleven crash and hang patterns behind a
   service-like background of 40 threads, to check the triage on dumps that
