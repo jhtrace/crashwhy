@@ -502,8 +502,8 @@ _LIKELY = {
                       "points to shield+0x1000"],
     "x64-unload-mini": ["Code ran in plugin.dll after it was unloaded", "thread pool timer callback"],
     "x64-uafgone-mini": ["Use after free", "`scenarios!g_userSession`", "scenarios!CloseSession frees what it points to ("],
-    "x64-stale-mini-nopdb": ["A bad pointer handed to another module", "crashed in codec!Codec_Checksum",
-                             "Other code that hands the same pointer to a call: scenarios+0x9eb0"],
+    "x64-stale-mini-nopdb": ["Use after free", "`scenarios+0x1bc48` in scenarios+0xa990",
+                             "scenarios+0x9eb0 frees what it points to"],
     "x64-orphan-mini-nopdb": ["An orphaned lock", "scenarios+0x90b0 takes it"],
     "x64-starve-mini-nopdb": ["Thread pool starvation", "the loop at scenarios+0x94bc calls each task through "
                               "a pointer (`call qword ptr [rax+10h]`)", "Thread 0 waits at the same place"],
