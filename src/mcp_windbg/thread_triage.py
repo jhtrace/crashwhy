@@ -504,6 +504,8 @@ def _run_refs(data: TriageInput, run) -> "code_refs.RefsResult":
     return code_refs.run_pipeline(
         run, threads=views, user_modules=user_modules, module_lines=_clean(data.modules),
         fault_site=fault_site, event_index=event_index, waits_owner=waits_owner,
+        heap_error=event_index is not None and (record.code or event_code) == "c0000374",
+        pointer_size=data.pointer_size,
     )
 
 
@@ -1045,6 +1047,12 @@ def analyze(data: TriageInput) -> Triage:
         for report in refs.reports:
             if report.target.kind == "pointer":
                 continue
+            if report.target.kind == "buffer":
+                for holder in report.holders:
+                    holder_notes.setdefault(holder, []).append(
+                        f"runs code that uses {report.target.label}, the heap block just before the "
+                        "damaged one: the likely writer past its end (see below)")
+                continue
             waiters = sorted(set(report.target.waiters))
             for holder in report.holders:
                 verb = "set" if report.target.kind == "handle" else "release"
@@ -1056,6 +1064,9 @@ def analyze(data: TriageInput) -> Triage:
             if not any(set(cycle) <= set(c) for c in deadlocks):
                 for index in cycle:
                     holder_notes.setdefault(index, []).append("part of the wait cycle below")
+    if refs is not None and refs.heap_facts:
+        event_facts.extend(refs.heap_facts)
+    pool_notes = _pool_notes(threads, is_user)
     in_deadlock = {i for cycle in deadlocks for i in cycle}
     in_refs_cycle = {i for cycle in (refs.cycles if refs else []) for i in cycle}
     owners = set(owner_index.values())
@@ -1091,6 +1102,8 @@ def analyze(data: TriageInput) -> Triage:
             score = max(score, 90 if thread.index in blocking_owners else 70)
         if thread.index in holder_notes:
             score = max(score, 80)
+        if thread.index in pool_notes:
+            score = max(score, 75)
         if thread.index in in_deadlock or thread.index in in_refs_cycle:
             score = 95
         if event_thread is not None and thread.index == event_thread.index:
@@ -1117,6 +1130,8 @@ def analyze(data: TriageInput) -> Triage:
                     "whose owner this dump cannot show: a candidate owner"
                 )
             group.notes.extend(holder_notes.get(thread.index, []))
+            if thread.index in pool_notes:
+                group.notes.append(pool_notes[thread.index])
             if candidate_holder:
                 group.notes.append(
                     "blocked with your code on the stack while other threads wait for an SRW "
@@ -1269,6 +1284,60 @@ def _event_facts(record: ExceptionRecord, data: TriageInput, frames: Sequence[Fr
                     "exception" in t for t in types) else "")
             facts.append(line + ".")
     return facts
+
+
+_LIBRARY_PREFIXES = ("std::", "concurrency::", "`", "invoke_main", "__scrt", "__acrt", "_guard", "__guard")
+
+
+def _own_function(frame: str) -> bool:
+    """A function of your own, not a library template or a startup wrapper."""
+    if "!" not in frame:
+        return False
+    fn = frame.split("!", 1)[1]
+    lowered = fn.lower()
+    return not lowered.startswith(_LIBRARY_PREFIXES) and "<lambda" not in lowered
+
+
+_WAIT_STATES = ("cv_wait", "wait", "srw_wait", "cs_wait")
+
+
+def _pool_notes(threads: Sequence[ThreadInfo], is_user) -> Dict[int, str]:
+    """Notes for pools whose every worker is blocked inside a work item.
+
+    Threads that share the outermost function of your own (the worker loop)
+    form a pool. When every one of them waits inside a deeper function (a
+    task) instead of in the loop's own wait for work, no worker is free: any
+    work those tasks wait for that is queued to the same pool can never start.
+    """
+    pools: Dict[str, List[Tuple[ThreadInfo, str, str]]] = {}
+    for t in threads:
+        own = [f for f in t.frames if is_user(f) and _own_function(f)]
+        if not own:
+            continue
+        state = classify(t.frames, is_user)[0]
+        pools.setdefault(own[-1], []).append((t, own[0], state))
+    notes: Dict[int, str] = {}
+    for loop, members in pools.items():
+        if len(members) < 2 or any(task == loop or state not in _WAIT_STATES for _, task, state in members):
+            continue
+        # The wait has to go through library code above the task (a future,
+        # a condition variable, a join): a task blocked on its own handle is
+        # not waiting for other work.
+        if not all(t.frames and not _own_function(next((f for f in t.frames if is_user(f)), ""))
+                   for t, _, _ in members):
+            continue
+        tasks = sorted({task for _, task, _ in members})
+        waits = sorted({
+            t.frames[t.frames.index(task) - 1] for t, task, _ in members
+            if t.frames.index(task) > 0 and not _own_function(t.frames[t.frames.index(task) - 1])
+        })
+        how = f" (in {waits[0]})" if len(waits) == 1 else ""
+        note = (f"every thread of this pool ({len(members)} threads running {loop}) is blocked inside "
+                f"{', '.join(tasks)}{how}, and none is waiting for new work: if what they wait for "
+                "is queued to this same pool, it can never start (thread pool starvation)")
+        for t, _, _ in members:
+            notes[t.index] = note
+    return notes
 
 
 def _find_cycles(waits_for: Dict[int, CriticalSection], owner_index: Dict[str, int]) -> List[List[int]]:

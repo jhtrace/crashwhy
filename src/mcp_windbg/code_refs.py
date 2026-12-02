@@ -190,6 +190,8 @@ class RefsResult:
     #: waiter thread -> (object label, kind, threads that could release it)
     edges: Dict[int, List[Tuple[str, str, List[int]]]] = field(default_factory=dict)
     cycles: List[List[int]] = field(default_factory=list)
+    #: What the heap says about a corruption it caught, and what was written.
+    heap_facts: List[str] = field(default_factory=list)
 
 
 #: The view of a thread this module needs: index, frames (as `kn` names them,
@@ -323,11 +325,18 @@ def _classify_hit(hit: Instruction, after: Sequence[Instruction], address: int,
     loads_arg = _writes_register(hit, _ARG0) or hit.mnemonic == "push"
     if loads_arg:
         for ins in after:
-            if ins.mnemonic == "call":
-                target = _call_target(ins)
+            if ins.mnemonic in ("call", "jmp") and _call_target(Instruction(ins.address, "call", ins.operands)):
+                target = _call_target(Instruction(ins.address, "call", ins.operands))
                 action = action_of(target) if target else None
-                return action or "call"
-            if _writes_register(ins, _ARG0):
+                if action:
+                    return action
+                if target and not target.startswith("@"):
+                    return "call " + target.split("!", 1)[-1]
+                return "call"
+            # Pointer arithmetic on the argument keeps it the same object.
+            if _writes_register(ins, _ARG0) and not (
+                    ins.mnemonic in ("add", "sub", "inc", "dec")
+                    or ins.mnemonic == "lea" and re.search(r"\[[re]cx", ins.operands, re.IGNORECASE)):
                 break
     return "read"
 
@@ -378,10 +387,107 @@ def parse_code_sections(lines: Sequence[str]) -> List[Tuple[int, int]]:
     return sections
 
 
+_IAT = re.compile(r"^\s*([0-9a-f`]+)\s+Import Address Table\s*$", re.IGNORECASE)
+_IMPORT = re.compile(r"^\s*([0-9a-f`]+)\s+[0-9a-f]+\s+(\S+)\s*$", re.IGNORECASE)
+
+
+def parse_import_slots(lines: Sequence[str], pointer_size: int = 8) -> Dict[int, str]:
+    """Import slot address -> imported name, from `!dh -i`."""
+    slots: Dict[int, str] = {}
+    base = None
+    index = 0
+    for raw in lines:
+        m = _IAT.match(raw)
+        if m:
+            base, index = _norm(m.group(1)), 0
+            continue
+        if raw.strip().startswith("_IMAGE_IMPORT_DESCRIPTOR"):
+            base = None
+            continue
+        m = _IMPORT.match(raw)
+        if m and base is not None and not raw.strip().lower().endswith(("table", "stamp", "reference")):
+            slots[base + index * pointer_size] = m.group(2)
+            index += 1
+    return slots
+
+
+_HEAP_FIELD = re.compile(r"^\s*(Heap address|Error address|Error type|Last known valid blocks):\s*(.*)$", re.IGNORECASE)
+
+
+def parse_heap_error(lines: Sequence[str]) -> Dict[str, str]:
+    """The `HEAP ERROR DETECTED` block of `!heap -s`."""
+    out: Dict[str, str] = {}
+    for raw in lines:
+        m = _HEAP_FIELD.match(raw)
+        if m:
+            out[m.group(1).lower()] = m.group(2).strip()
+    before = re.search(r"before\s*-\s*([0-9a-f`]+)", out.get("last known valid blocks", ""), re.IGNORECASE)
+    if before:
+        out["before"] = before.group(1)
+    return out
+
+
+_DB_LINE = re.compile(r"^[0-9a-f`]+\s+((?:[0-9a-f?]{2}[ -]){15}[0-9a-f?]{2})\s+(.*)$", re.IGNORECASE)
+
+
+def _db_bytes(lines: Sequence[str]) -> bytes:
+    data = bytearray()
+    for raw in lines:
+        m = _DB_LINE.match(raw.strip())
+        if not m:
+            continue
+        for pair in re.split(r"[ -]", m.group(1)):
+            if "?" in pair:
+                return bytes(data)
+            data.append(int(pair, 16))
+    return bytes(data)
+
+
+def _text_runs(data: bytes, minimum: int = 8) -> List[str]:
+    return [m.group(0).decode("ascii") for m in re.finditer(rb"[\x20-\x7e]{%d,}" % minimum, data)]
+
+
+def _data_sections(lines: Sequence[str]) -> List[Tuple[int, int]]:
+    """(rva, size) of each writable, non-code section, from `!dh -s`."""
+    sections = []
+    current: Dict[str, object] = {}
+
+    def finish():
+        if current.get("write") and not current.get("exec") and "va" in current and "size" in current:
+            sections.append((current["va"], current["size"]))
+
+    for raw in lines:
+        line = raw.rstrip()
+        if line.strip().upper().startswith("SECTION HEADER"):
+            finish()
+            current = {}
+            continue
+        m = _SECTION_SIZE.match(line)
+        if m:
+            current["size"] = int(m.group(1), 16)
+            continue
+        m = _SECTION_VA.match(line)
+        if m:
+            current["va"] = int(m.group(1), 16)
+            continue
+        lowered = line.strip().lower()
+        if lowered.startswith("execute") or lowered == "code":
+            current["exec"] = True
+        if "write" in lowered:
+            current["write"] = True
+    finish()
+    return sections
+
+
+#: Bytes of a module's writable data scanned for pointers into a damaged heap block.
+MAX_DATA_SCAN = 0x10000
+
+
 def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadView],
                  user_modules: Sequence[str], module_lines: Sequence[str],
                  fault_site: Optional[str], event_index: Optional[int],
-                 waits_owner: Dict[int, Tuple[str, Optional[int]]]) -> RefsResult:
+                 waits_owner: Dict[int, Tuple[str, Optional[int]]],
+                 heap_error: bool = False, pointer_size: int = 8) -> RefsResult:
     """Decode waits, search the code for each object, and build the wait graph.
 
     ``waits_owner`` carries what `!locks` proved: waiter -> (section address,
@@ -410,8 +516,22 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
                 if m and "?" not in m.group(1):
                     name = m.group(1)
                     break
+            if name is None:
+                name = import_slots().get(int(target[1:], 16))
             named[target] = _API.get(api_name(name)) if name else None
         return named[target]
+
+    slot_names: Optional[Dict[int, str]] = None
+
+    def import_slots() -> Dict[int, str]:
+        # Without a PDB, and without the import table's values in a small
+        # dump, the image's own import descriptors still name each slot.
+        nonlocal slot_names
+        if slot_names is None:
+            slot_names = {}
+            for module in modules:
+                slot_names.update(parse_import_slots(run(f"!dh -i {module.name}"), pointer_size))
+        return slot_names
 
     def in_user(site: str) -> bool:
         return site.split("!", 1)[0].split("+", 1)[0].lower() in user
@@ -435,6 +555,47 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
         if loaded:
             add_target(loaded[0], loaded[1], "pointer", "the pointer the faulting instruction read through",
                        [event_index] if event_index is not None else [])
+
+    heap_facts: List[str] = []
+    if heap_error:
+        info = parse_heap_error(run("!heap -s"))
+        error = info.get("error address")
+        if error:
+            kind = info.get("error type", "")
+            heap_facts.append(f"The heap names the damaged block: {error}"
+                              + (f" ({kind})" if kind else "") + ".")
+            before = info.get("before")
+            if before and "overrun" in kind.lower() or before and not kind:
+                lo, hi = _norm(before), _norm(error)
+                if 0 < hi - lo <= 0x10000:
+                    text = _text_runs(_db_bytes(run(f"db {lo:x} L{min(hi - lo + 0x20, 0x200):x}")))
+                    heap_facts.append(
+                        f"The block before it starts at {before}; a write past its end is the usual cause."
+                        + (" Text found across the damaged header: \"" + " ... ".join(text)[:200] + "\"."
+                           if text else ""))
+                    # Globals that point into that block, and the code that uses them.
+                    for module in modules:
+                        for va, size in _data_sections(run(f"!dh -s {module.name}")):
+                            count = min(size, MAX_DATA_SCAN) // pointer_size
+                            for line in run(f"dp {module.start + va:x} L{count:x}"):
+                                parts = line.strip().split()
+                                if len(parts) < 2:
+                                    continue
+                                try:
+                                    row = _norm(parts[0])
+                                except ValueError:
+                                    continue
+                                for i, value in enumerate(parts[1:]):
+                                    try:
+                                        v = _norm(value)
+                                    except ValueError:
+                                        continue
+                                    if lo <= v < hi:
+                                        address = row + i * pointer_size
+                                        label = "".join(
+                                            run(f"ln {address:x}")[:1]).strip() or f"{address:x}"
+                                        add_target(address, _ln_name(label) or f"{address:x}", "buffer",
+                                                   "holds a pointer into the block before the damaged one", [])
 
     groups: Dict[Tuple[str, ...], List[ThreadView]] = {}
     for t in threads:
@@ -541,10 +702,12 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
         # Who calls a function that nulls the pointer: the writer may have
         # returned (or been inlined) by the time the dump was written, but its
         # caller is usually still on a stack.
-        if target.kind == "pointer":
-            for toucher in by_function.values():
-                if "write 0" in toucher.actions and toucher.start is not None:
-                    toucher.callers = callers_of(toucher.start)
+        for toucher in by_function.values():
+            wanted = ("write 0" in toucher.actions if target.kind == "pointer" else
+                      target.kind == "buffer" and not toucher.threads
+                      and any(a != "write" for a in toucher.actions))
+            if wanted and toucher.start is not None:
+                toucher.callers = callers_of(toucher.start)
         report = TargetReport(target, list(by_function.values()), bool(ranges_to_search()))
         _explain(report, event_index)
         return report
@@ -620,7 +783,7 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
             if view and view.state in ("cs_wait", "srw_wait", "wait") and index != event_index:
                 decode_group(group_of[index])
 
-    result = RefsResult(reports=[reports[a] for a in order if a in reports])
+    result = RefsResult(reports=[reports[a] for a in order if a in reports], heap_facts=heap_facts)
     for report in result.reports:
         for waiter in report.target.waiters:
             if waiter == event_index:
@@ -638,6 +801,14 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
         result.edges.setdefault(waiter, []).append((address, "critical section", [owner]))
     result.cycles = find_cycles({w: [h for _, _, hs in e for h in hs] for w, e in result.edges.items()})
     return result
+
+
+def _ln_name(line: str) -> Optional[str]:
+    m = re.match(r"^\(([0-9a-f`]+)\)\s+(\S+)", line.strip(), re.IGNORECASE)
+    if not m:
+        return None
+    name = m.group(2)
+    return name[:-2] if name.endswith("+0") else name.rstrip("|")
 
 
 def _plural(indexes: Sequence[int]) -> Tuple[str, str]:
@@ -689,19 +860,52 @@ def _explain(report: TargetReport, event_index) -> None:
                          "it returns holding the lock, unless another function releases it.")
         # Through an import the dump cannot name, a call with the lock's
         # address may be the acquire.
-        candidates = sorted({i for t in report.touchers
-                             if acquire in t.actions or "call" in t.actions
-                             for i in t.threads if i not in waiters})
+        likely = sorted({i for t in report.touchers if acquire in t.actions
+                         for i in t.threads if i not in waiters})
+        possible = sorted({i for t in report.touchers
+                           if "call" in t.actions and acquire not in t.actions
+                           for i in t.threads if i not in waiters})
+        candidates = likely or ([] if leaky else possible)
         report.holders.extend(candidates)
-        if candidates:
-            s, are = _plural(candidates)
-            facts.append(f"Thread{s} {', '.join(map(str, candidates))} {are} inside a function "
+        if likely:
+            s, are = _plural(likely)
+            facts.append(f"Thread{s} {', '.join(map(str, likely))} {are} inside a function "
                          "that takes it and not waiting for it: the likely holder.")
+        elif candidates:
+            s, are = _plural(candidates)
+            facts.append(f"Thread{s} {', '.join(map(str, candidates))} {are} inside a function that "
+                         "passes it to a call this dump cannot name (no symbols): a possible holder.")
         elif report.touchers:
             facts.append("No live thread is inside a function that takes it, other than its waiters"
                          + (f": the holder most likely ran {', '.join(t.function for t in leaky)} and "
                             "exited or returned without releasing it (an orphaned lock)." if leaky
                             else "."))
+        return
+    if target.kind == "buffer":
+        # A function that only stores the pointer (the allocation) is not the
+        # writer; one that hands the block to a copy routine likely is.
+        users = [t for t in report.touchers if any(a != "write" for a in t.actions)]
+        users.sort(key=lambda t: not any(a.startswith("call ") for a in t.actions))
+        for t in users:
+            copies = [a[5:] for a in t.actions if a.startswith("call ")]
+            inside = [i for i in t.threads if i != event_index]
+            via = [(name, [i for i in idx if i != event_index]) for name, idx in t.callers]
+            via = [(name, idx) for name, idx in via if idx]
+            text = f"{t.function} " + (f"passes it to {', '.join(copies)}" if copies else "reads it")
+            if inside:
+                s, are = _plural(inside)
+                text += f"; thread{s} {', '.join(map(str, inside))} {are} inside it now"
+            elif via:
+                text += "; it is called from " + ", ".join(
+                    f"{name} (thread{_plural(idx)[0]} {', '.join(map(str, idx))} {_plural(idx)[1]} in it now)"
+                    for name, idx in via)
+            if copies:
+                text += ": the likely write past the end of that block"
+            facts.append(text + ".")
+            report.holders.extend(inside + [i for _, idx in via for i in idx])
+        if not users:
+            facts.append("Only stored by " + ", ".join(t.function for t in report.touchers)
+                         + "; no code in your modules reads it directly.")
         return
     if target.kind == "handle":
         signalers = [t for t in report.touchers if "signal" in t.actions or "call" in t.actions]
