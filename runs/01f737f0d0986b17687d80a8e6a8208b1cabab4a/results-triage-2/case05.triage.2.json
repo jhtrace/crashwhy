@@ -1,0 +1,67 @@
+{
+ "case": "case05",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 47.7,
+ "tool_calls": 11,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "triage_threads",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "list_dumps",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".sympath+ D:\\cases\\case05; .reload /f scenarios.exe; lm m scenarios; ln scenarios+0x8c8e; ln scenarios+0x8959; ln scenarios+0x9dec",
+  ".reload /f scenarios.exe",
+  "lm m scenarios",
+  "!sym noisy; .reload /f scenarios.exe; !lmi scenarios; .shell -ci \"dir D:\\cases\\case05\" ",
+  "u scenarios+0x8c60 scenarios+0x8cf0",
+  "u scenarios+0x8930 scenarios+0x89c0",
+  "u scenarios+0x9dd0 scenarios+0x9e40"
+ ],
+ "turns": 12,
+ "cost_usd": 0.11932250000000001,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 19472,
+  "cache_read_input_tokens": 138185,
+  "output_tokens": 2758,
+  "output_tokens_details": {
+   "thinking_tokens": 290
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 19472,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1454,
+    "cache_read_input_tokens": 23407,
+    "cache_creation_input_tokens": 5146,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 5146
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "- **Kind:** Hang. This is a deadlock. The dump has no exception, only the debugger's wake-up (80000007). Main thread 0 is just in `Sleep`.\n- **Threads:** Three threads form a cycle: 405, 406 and 407. Threads 408\u2013419 are collateral, blocked on the same SRW lock. Thread IDs are the debugger's thread numbers.\n- **Root cause:** Thread 405 takes the SRW lock `scenarios+0x1ab58` exclusively and then waits forever (timeout `0xFFFFFFFF`) on the event `scenarios+0x1abd0` while still holding the lock. The only code that signals that event runs in thread 407, and it does so inside critical section `scenarios+0x1aba8`. Thread 406 holds that critical section and is blocked acquiring the SRW lock shared. The cycle is 405 \u2192 407 \u2192 406 \u2192 405. The lock order is also inconsistent: 406 takes CS then SRW, while 405 takes SRW and then waits on an event that needs the CS.\n- **Fix here:** There is no PDB, so I have no function names or source lines, only image offsets.\n  - **Primary:** the function at `scenarios+0x8c60`, the thread 405 routine. Call `ReleaseSRWLockExclusive` before the infinite `WaitForSingleObject` at `scenarios+0x8c88`/`0x8c8e`, or use a finite timeout.\n  - **Alternative:** the function at `scenarios+0x8930`, the thread 406 routine. Don't take the SRW lock while holding the CS (the acquire at `scenarios+0x8953`), or use one consistent lock order.\n- **Evidence:**\n  - The PDB is missing next to the dump. cdb reported `scenarios.pdb - file not found`, and `lm` shows `scenarios C (no symbols)`.\n  - Thread 405 (`scenarios+0x8c8e`) is in `NtWaitForSingleObject`. The disassembly of `scenarios+0x8c60` is:\n    ```\n    lea rcx,[scenarios+0x1ab58]    ; SRW lock\n    call [scenarios+0x1d108]       ; acquire (exclusive)\n    mov ecx,0C8h\n    call [scenarios+0x1d088]       ; Sleep(200)\n    mov rcx,[scenarios+0x1abd0]    ; event\n    mov edx,0FFFFFFFFh             ; INFINITE\n    call [scenarios+0x1d098]       ; WaitForSingleObject\n    lea rcx,[scenarios+0x1ab58]\n    call [scenarios+0x1d0f8]       ; release\n    ```\n  - Thread 406 (`scenarios+0x8959`) is in `RtlAcquireSRWLockShared`. The disassembly of `scenarios+0x8930` is:\n    ```\n    enter CS scenarios+0x1aba8\n    Sleep(300)\n    AcquireSRWLockShared scenarios+0x1ab58\n    ```\n  - Thread 407 (`scenarios+0x9dec`) is in `RtlEnterCriticalSection`, waiting on CS `7ff68ed0aba8`. Its code at `scenarios+0x9dd0` is `Sleep(100)`, enter CS `0x1aba8`, then the call at `0x9df3` that uses event `0x1abd0` (the signal). It is stuck before that call.\n  - Threads 408\u2013419 (`scenarios+0x8f8c`) are in `RtlAcquireSRWLockShared`, blocked on the same lock `0x1ab58`.\n  - Limits: the dump has no critical-section data, so `!locks` could not show owners. I inferred the owners from the code. I assumed `0x1d0a0` is `SetEvent` from its position in the code, not from a resolved name.",
+ "error": null
+}

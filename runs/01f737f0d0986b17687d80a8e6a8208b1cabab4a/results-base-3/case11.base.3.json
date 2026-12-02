@@ -1,0 +1,65 @@
+{
+ "case": "case11",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 46.9,
+ "tool_calls": 9,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "~* kc 8",
+  ".reload /f scenarios.exe; lmvm scenarios; ~0 k 12; ~44 k 12; ~45 k 12; ~30 k 8; ~28 k 8; ~29 k 8",
+  "!sym noisy; .reload /f scenarios.exe; lm m scenarios; u scenarios+0xac40 scenarios+0xacb0; u scenarios+0x9230 scenarios+0x9290",
+  "dq 0000020607810180 L30; dq 0000020607810a70 L8; dd 0000020607810180+0xb8 L4; ~44 e r? $t0=0; .frame /r 5; ~45 k 1; u scenarios+0xdf62 L8; u scenarios+0xdfa4 L8",
+  "!locks; ~44 s; dps @rsp L40; x scenarios!*; u scenarios+0xdf62 L6",
+  "~45 s; dps @rsp+100 L10; ~46 s; dps @rsp+100 L10; ~47 s; dps @rsp+100 L10; ~30 s; r; dps @rsp L20; !handle 0 f",
+  "u scenarios+0x9da0 L14; u scenarios+0x5b00 scenarios+0x5b80; u scenarios+0x4d60 L14"
+ ],
+ "turns": 10,
+ "cost_usd": 0.24568490000000004,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 44206,
+  "cache_read_input_tokens": 266169,
+  "output_tokens": 4220,
+  "output_tokens_details": {
+   "thinking_tokens": 1861
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 44206,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1404,
+    "cache_read_input_tokens": 49760,
+    "cache_creation_input_tokens": 3527,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3527
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "- **Kind:** Hang. The process is alive, but every thread that could do work is blocked.\n- **Threads:** Five threads are stuck in `msvcp140!_Cnd_wait`. They are main thread 0 (tid 1ea8) and workers 44, 45, 46 and 47 (tids 19ac, 12fc, 1850, 20e4). They are the faulting group. Thread 30 is also blocked, in `WaitForSingleObject` on an event nobody sets, but it looks like a parked helper thread. I have not shown that it matters.\n- **Root cause:** Each of the five threads waits on a condition variable until a \"ready/done\" flag at offset `+0xBC` of its shared-state object becomes non-zero. That is `cmp dword ptr [rbx+0BCh],0` followed by `je` back into the wait, in the loop at `scenarios+0xac80`. Nothing is left running to set that flag and signal the condition variable, so none of the five can be woken. This is a lost wakeup or a never-fulfilled completion.\n  - **How confident I am:** I think the pattern is a future/promise-style shared state, with worker-side `get()` calls waiting on states that are never completed. That is inferred from the disassembly, not confirmed.\n  - **What I couldn't see:** The heap objects were not captured in the dump. I could not read the flag values or see who was supposed to fulfil the states.\n- **Fix here:** I cannot name a source function or line, because no PDB matched `scenarios.exe`. The debugger looked for `scenarios.pdb` next to the dump and on the symbol server, and found neither. The wait is in the function at `scenarios+0xac40` to `+0xacb0`, with the `_Cnd_wait` call at `scenarios+0xac89`. The worker call path is `scenarios+0x4da3`, `5b69`, `803c`, `94bc`, `a204`, `9278`, then `ac8e`. Look there for whatever path completes the state. Either it never sets the flag, or it sets the flag without signalling under the lock. Either way, a failed or early-exiting producer path should still complete the state. With a matching PDB, this offset maps to a source line.\n- **Evidence:**\n  - `~* kc` shows threads 0, 44, 45, 46 and 47 all in `NtWaitForAlertByThreadId` \u2192 `SleepConditionVariableSRW` \u2192 `msvcp140!_Cnd_wait+0x2a` \u2192 `scenarios+0xac8e`.\n  - The remaining threads are idle: 1 to 27 are in `TppWorkerThread`, and 28 to 43 are in sleep, `GetQueuedCompletionStatus` or `WaitForSingleObject`. None is running or holding a lock.\n  - The analyzer bucket is `APPLICATION_HANG_80000007_msvcp140.dll!_Cnd_wait`.\n  - `!handle` shows thread 30's wait handle `0xb8` is a manual-reset event in the waiting (unsignaled) state.",
+ "error": null
+}

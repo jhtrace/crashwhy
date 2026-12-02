@@ -1,0 +1,67 @@
+{
+ "case": "case12",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 29.6,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "~* kc 8",
+  "!cs -l; ~44 kv; .frame /c 4; ~44 r rcx",
+  "!cs 00007ff68ed0aab8; ln 00007ff68ed0aab8; ~44 s; .ecxr; ~45 kv 3",
+  "dt scenarios!g_registryLock; dq 00007ff68ed0aab8 L6; uf scenarios!LookupPlugin; x scenarios!*Plugin*; x scenarios!*Registry*",
+  "uf scenarios!RegisterPlugin; .lines; ln 00007ff68ecfd340; uf scenarios!main",
+  "uf scenarios!RegisterPlugin",
+  ".lines; ln 00007ff68ecf8e7c; uf /c scenarios!main",
+  ".lines -e; uf scenarios!LookupPlugin; .ecxr; !locks"
+ ],
+ "turns": 11,
+ "cost_usd": 0.16478009999999998,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 28808,
+  "cache_read_input_tokens": 259401,
+  "output_tokens": 2356,
+  "output_tokens_details": {
+   "thinking_tokens": 278
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 28808,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 756,
+    "cache_read_input_tokens": 36758,
+    "cache_creation_input_tokens": 1131,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1131
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "- **Kind:** hang. The process is alive but stuck: four threads wait forever on one lock.\n- **Threads:** Threads 44, 45, 46 and 47 (tids 0x2354, 0x269c, 0xe34, 0x5b4) are the blocked ones. All four run `scenarios!LookupPlugin`. Some thread that has already exited called `RegisterPlugin` and never released the lock. I couldn't identify which thread that was. Thread 0 (main) is only in `Sleep`, at `main+0x3e0`.\n- **Root cause:** `RegisterPlugin` calls `EnterCriticalSection(&g_registryLock)` and returns without a matching `LeaveCriticalSection`. The lock stays held, so every later `LookupPlugin` call blocks on it permanently.\n- **Fix here:** `RegisterPlugin` in `app.cpp`, lines 287\u2013290. Add `LeaveCriticalSection(&g_registryLock)` before the return at line 290. It is best done with an RAII lock guard. `LookupPlugin` (lines 293\u2013298) is correct as written.\n- **Evidence:**\n  - `~* kc` shows threads 44\u201347 all in `ntdll!RtlpWaitOnCriticalSection` \u2192 `RtlEnterCriticalSection` \u2192 `scenarios!LookupPlugin+0x1c`. The critical section is at `00007ff6'8ed0aab8`, which `ln` resolves to `scenarios!g_registryLock`.\n  - `uf scenarios!RegisterPlugin` shows the whole function:\n    ```\n    287 sub rsp,28h\n    288 lea rcx,[scenarios!g_registryLock]\n    288 call EnterCriticalSection\n    289 xor eax,eax\n    290 add rsp,28h\n    290 ret\n    ```\n    There is no `LeaveCriticalSection` anywhere in it.\n  - The lock's owner and recursion count can't be read, because the global's memory isn't in the dump. The ownership conclusion therefore rests on the disassembly plus the fact that no live thread holds the lock. The other threads are idle pool workers, `PollQueue` sleeps, `CompletionLoop` and `WaitForShutdown`.",
+ "error": null
+}

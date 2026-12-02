@@ -1,0 +1,57 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 20.8,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "~*k 8",
+  ".srcpath; ln scenarios!RenderPage+0x78; ln scenarios!WorkQueue::Run+0x13c; dv /t /v",
+  ".lines; ~44s; .frame /c 5; k 8; u scenarios!RenderPage scenarios!RenderPage+0x80; ln scenarios!RenderPage+0x78; x scenarios!*Queue*"
+ ],
+ "turns": 6,
+ "cost_usd": 0.14957789999999999,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 31016,
+  "cache_read_input_tokens": 90399,
+  "output_tokens": 1645,
+  "output_tokens_details": {
+   "thinking_tokens": 130
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 31016,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 866,
+    "cache_read_input_tokens": 34319,
+    "cache_creation_input_tokens": 5778,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 5778
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "- Kind: hang\n- Threads: Worker threads 44 (0x19ac), 45 (0x12fc), 46 (0x1850) and 47 (0x20e4) are the whole `g_pool` WorkQueue. Main thread 0 (0x1ea8) is also stuck, waiting on the pool's result.\n- Root cause: This is thread-pool starvation, a self-deadlock. `RenderPage`, running on a pool worker, submits a sub-task to the same pool (`g_pool`). It then blocks in `future<int>::get()` waiting for that task. All 4 workers are inside `RenderPage` waiting this way, so no thread is free to run the queued sub-tasks. Nothing can finish, and `main` waits forever on its own `future::get`.\n- Fix here: `RenderPage` at `app.cpp` line 420, the `future<int>::get()` call on the sub-task it submitted to `g_pool`. Don't block a pool worker on work queued to the same pool. Run the sub-task inline, use a separate pool, or make it continuation-based. Alternatively, let `WorkQueue::Run` run queued tasks while it waits. The submit call itself is at line 418.\n- Evidence:\n  - The initial analysis gave the bucket `APPLICATION_HANG_80000007_msvcp140.dll!_Cnd_wait`. The exception code is the \"wake debugger\" 0x80000007, not a fault.\n  - Threads 44\u201347 have identical stacks. Thread 44 is:\n    ```\n    msvcp140!_Cnd_wait+0x2a\n    scenarios!std::_Associated_state<int>::_Get_value+0xae\n    scenarios!std::future<int>::get+0x39\n    scenarios!RenderPage+0x78 [app.cpp @ 420]\n    scenarios!std::_Packaged_state<int __cdecl(void)>::_Call_immediate+0x24\n    scenarios!WorkQueue::Run+0x13c\n    ```\n  - The disassembly of `RenderPage` loads `g_pool` and calls `WorkQueue::Submit` on it.\n  - Thread 0 is waiting in `std::future<int>::get` called from `main+0x8e8`.\n  - The other threads are idle: the `TppWorkerThread` pool threads, the `PollQueue` sleepers, the `CompletionLoop` threads and the `WaitForShutdown` threads.\n  - I did not inspect the queue's pending-task list, so the queued-but-unrun sub-tasks are inferred from the stacks, not read from memory.",
+ "error": null
+}

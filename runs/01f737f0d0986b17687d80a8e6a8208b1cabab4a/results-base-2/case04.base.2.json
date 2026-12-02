@@ -1,0 +1,57 @@
+{
+ "case": "case04",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 20.8,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".ecxr; ub scenarios!RequestLoop+0x17 L6; uf scenarios!HandleRequest; ln scenarios!HandleRequest; .lines; ? 0",
+  "dq scenarios!g_config L1; uf scenarios!LoadConfig; .lines -e; ln 00007ff6`8ecf8d27; x scenarios!*Config*",
+  "uf scenarios!ReloadConfig; ~*k 6"
+ ],
+ "turns": 6,
+ "cost_usd": 0.15673769999999998,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 32387,
+  "cache_read_input_tokens": 101317,
+  "output_tokens": 1703,
+  "output_tokens_details": {
+   "thinking_tokens": 94
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 32387,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 966,
+    "cache_read_input_tokens": 25660,
+    "cache_creation_input_tokens": 15806,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 15806
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "- **Kind:** Crash. It is an access violation (0xc0000005) that reads address 0x24.\n- **Threads:**\n  - **Thread 45 (tid 0x2040)** crashed in `RequestLoop` \u2192 `HandleRequest`.\n  - **Thread 44 (tid 0x19f0)** is the cause. It is the `ConfigWatcher` thread, stopped inside `ReloadConfig` at its `Sleep(0x28)` call.\n  - **Threads 46 and 47** are also inside `WerpReportFault` from `UnhandledExceptionFilter`. They appear to have hit the same fault, though I didn't inspect their registers.\n- **Root cause:** `ReloadConfig` sets the shared global `g_config` to NULL. It then sleeps, allocates a new config, and only then stores the new pointer. During that window `HandleRequest` on another thread reads `g_config->field` with no lock, so it dereferences NULL. The old config is also freed after the swap, so a reader that grabbed the old pointer could use freed memory. `g_configLock` (an SRW lock) exists but isn't used on either side.\n- **Fix here:**\n  - **`ReloadConfig`, `app.cpp` line 433:** stop nulling `g_config`. Build the new config first, then swap the pointer in one step under `g_configLock`. Free the old config only when no reader can still hold it.\n  - **`HandleRequest`, `app.cpp` line 451:** take `g_configLock` shared while reading `g_config`, and null-check the pointer.\n- **Evidence:**\n  - Faulting instruction: `scenarios!HandleRequest+0x7: mov eax,dword ptr [rax+24h]  ds:00000000\\`00000024=????????`. The source line is `app.cpp(451)`, and `rax=0`.\n  - Stack: `HandleRequest+0x7` \u2190 `RequestLoop+0x17` \u2190 `BaseThreadInitThunk`.\n  - The disassembly is `mov rax,[scenarios!g_config]` followed by `mov eax,[rax+24h]`. `dq g_config` shows `0x0`.\n  - `ReloadConfig` disassembly:\n    - line 433: `mov qword ptr [scenarios!g_config],0`\n    - line 434: `call Sleep` with `ecx=0x28`\n    - line 435: `operator new(0x28)`\n    - line 438: `mov [scenarios!g_config],rbx`, then `delete` of the old pointer.\n  - Thread 44 stack: `SleepEx \u2190 ReloadConfig+0x2e (app.cpp @ 435) \u2190 ConfigWatcher+0x22 (app.cpp @ 445)`. It was inside the NULL window when the dump was taken.",
+ "error": null
+}

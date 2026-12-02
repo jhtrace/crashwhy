@@ -1,0 +1,57 @@
+{
+ "case": "case04",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 20.7,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".ecxr; ln scenarios!HandleRequest; u scenarios!HandleRequest L6; u scenarios!RequestLoop L10; .lines; ?? @$scopeip; lsa scenarios!HandleRequest",
+  "dq scenarios!g_config L1; u scenarios!LoadConfig L12; x scenarios!*config*",
+  "u scenarios!ReloadConfig L30; ~* k 3"
+ ],
+ "turns": 6,
+ "cost_usd": 0.1267856,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 25133,
+  "cache_read_input_tokens": 98656,
+  "output_tokens": 1636,
+  "output_tokens_details": {
+   "thinking_tokens": 85
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25133,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 892,
+    "cache_read_input_tokens": 22552,
+    "cache_creation_input_tokens": 11663,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 11663
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Nothing left to query; I have the evidence and I'm writing up the findings.\n\n- **Kind:** Crash. It's an access violation, c0000005, a read at address 0x24.\n- **Threads:**\n  - Thread 45 (id 174c.2040) crashed, in `RequestLoop` \u2192 `HandleRequest`.\n  - Thread 44 (id 174c.19f0) is the other thread involved. It is inside `ReloadConfig`, asleep in `Sleep` at `ReloadConfig+0x0e` (return address `...912e`), after it has set `g_config` to NULL.\n- **Root cause:** `ReloadConfig` isn't atomic. It saves the old `g_config` and sets the global to NULL. It then calls `Sleep(0x28)`, allocates a new config, and only then stores the new pointer. While the global is NULL, `HandleRequest` reads `g_config->field_0x24` with no NULL check and no lock. Thread 45 hit that window and dereferenced NULL+0x24. `g_configLock` (an SRWLOCK) exists, but neither function takes it.\n- **Fix here:**\n  - `ReloadConfig` (app.cpp ~line 431): build the new config first, then publish it with a single atomic pointer swap. Never store NULL into `g_config`, and free the old config only after readers are done with it.\n  - `HandleRequest` (app.cpp line 451): read `g_config` once into a local, and take `g_configLock` shared (or check for NULL) before reading `+0x24`.\n- **Evidence:**\n  - `.lastevent`: `174c.2040: Access violation - code c0000005`, `Attempt to read from address 0000000000000024`.\n  - Faulting instruction: `scenarios!HandleRequest+0x7: mov eax,dword ptr [rax+24h]` with `rax=0`. The instruction before it is `mov rax,qword ptr [scenarios!g_config]`. `!analyze` maps the fault to app.cpp line 451.\n  - Stack: `HandleRequest+0x7` \u2190 `RequestLoop+0x17` \u2190 `BaseThreadInitThunk`.\n  - `dq scenarios!g_config` shows `00000000\\`00000000`.\n  - `ReloadConfig` disassembly: `mov qword ptr [g_config],0` comes before `call Sleep` (with ecx=0x28). The new pointer is only stored later, with `mov qword ptr [g_config],rbx`.\n  - Thread 44's stack: `SleepEx` returning to `scenarios!ReloadConfig+0x2e` (`...912e`), which is the sleep inside that window.",
+ "error": null
+}

@@ -1,0 +1,51 @@
+{
+ "case": "case02",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 16.9,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "triage_threads"
+ ],
+ "commands": [],
+ "turns": 4,
+ "cost_usd": 0.059611300000000006,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 10938,
+  "cache_read_input_tokens": 54093,
+  "output_tokens": 1043,
+  "output_tokens_details": {
+   "thinking_tokens": 48
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 10938,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 745,
+    "cache_read_input_tokens": 17736,
+    "cache_creation_input_tokens": 2281,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2281
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "- **Kind:** hang\n\n- **Threads:** Threads 44\u201347 are the four `WorkQueue::Run` pool workers, and all four are blocked. Thread 0 (main) is blocked too, waiting on the pool's result.\n\n- **Root cause:** This is thread-pool starvation. `RenderPage` runs as a task on the 4-thread `WorkQueue` and calls `future<int>::get()`, which blocks that worker. All four workers are blocked this way, so none is free to run the tasks they are waiting on. That makes the hang a self-deadlock. The dump doesn't show the queue contents, so I haven't confirmed that the awaited tasks sit in the same queue. That is inferred from the stacks and from triage's note that no worker is idle.\n\n- **Fix here:** Change `RenderPage` at `app.cpp:420`, the `future.get()` call. Don't block a pool worker on work submitted to the same pool. Either run that sub-task inline, or split the work into continuations and wait on the results from outside the pool. Increasing the pool size only hides the problem.\n\n- **Evidence:**\n  - Threads 44\u201347 share this stack:\n    ```\n    ntdll!NtWaitForAlertByThreadId\n    ...\n    msvcp140!_Cnd_wait\n    scenarios!std::_Associated_state<int>::_Get_value (future:314)\n    scenarios!std::future<int>::get (future:845)\n    scenarios!RenderPage (app.cpp:420)\n    ... scenarios!WorkQueue::Run\n    ```\n  - Thread 0 is also blocked, in `future<int>::get` called from `main` at `app.cpp:561`.\n  - Triage reported that all 4 workers of the pool are inside `RenderPage`'s `future::get`, and none is waiting for new work.\n  - The other threads are ordinary: 27 idle thread-pool workers, plus `PollQueue`, `CompletionLoop` and `WaitForShutdown` waits.\n  - The dump has no exception. It was taken from outside while the process ran (last event `80000007`).",
+ "error": null
+}

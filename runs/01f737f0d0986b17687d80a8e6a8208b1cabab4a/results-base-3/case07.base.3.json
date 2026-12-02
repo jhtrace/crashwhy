@@ -1,0 +1,57 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 28.7,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "!uniqstack",
+  "~404s; kn; .lines; ln scenarios!CompressBackups; u scenarios!CompressBackups L14; !cs -l; ~405s; kb 6; ~407s; !cs",
+  "uf scenarios!CompactSegments; uf scenarios!ReadCache; uf scenarios!FlushCacheToDisk; uf scenarios!WriteJournal"
+ ],
+ "turns": 6,
+ "cost_usd": 0.1865483,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 37777,
+  "cache_read_input_tokens": 155823,
+  "output_tokens": 1983,
+  "output_tokens_details": {
+   "thinking_tokens": 252
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 37777,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1063,
+    "cache_read_input_tokens": 43823,
+    "cache_creation_input_tokens": 3035,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3035
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've found the hang's cause and am just writing it up.\n\n- Kind: hang (deadlock). The dump has no exception; it was taken with the main thread sleeping.\n- Threads: three threads form a cycle.\n  - Thread 405 (id 0x19d8) runs `FlushCacheToDisk`.\n  - Thread 406 (id 0xd58) runs `CompactSegments`.\n  - Thread 407 (id 0x1b84) runs `WriteJournal`.\n  - Thread 408 (`ReadCache`) is also stuck behind the same SRW lock. Thread 404 (`CompressBackups`) is an unrelated infinite busy loop.\n- Root cause:\n  - `FlushCacheToDisk` takes `g_cacheLock` exclusively. While holding it, it waits forever on the `g_journalDone` event.\n  - `WriteJournal` is the only code that signals `g_journalDone`. It first has to enter `g_ioLock`, and thread 406 owns that lock. Thread 406 took `g_ioLock` and then asked for `g_cacheLock` shared, so it waits behind thread 405.\n  - Cycle: 405 holds `g_cacheLock` and waits for the event \u2192 407 sets the event and waits for `g_ioLock` \u2192 406 holds `g_ioLock` and waits for `g_cacheLock` \u2192 405.\n- Fix here: change `FlushCacheToDisk` (app.cpp:328\u2013331).\n  - Don't block on `WaitForSingleObject(g_journalDone, INFINITE)` (line 330) while holding `g_cacheLock` (taken at line 328).\n  - Release the lock before the wait, or use a bounded timeout.\n  - A second option is to make `CompactSegments` (app.cpp:346\u2013348) take the locks in the same order as the others, or to drop `g_ioLock` before it takes `g_cacheLock`.\n- Evidence:\n  - `!cs` on thread 407 shows `g_ioLock` is `LOCKED` with `OwningThread = 0xd58`, which is thread 406.\n  - Thread 406's stack is `RtlAcquireSRWLockShared` \u2190 `scenarios!CompactSegments+0x29`.\n  - Thread 405's stack is `WaitForSingleObjectEx` \u2190 `scenarios!FlushCacheToDisk+0x2e` (app.cpp:331). Its disassembly shows `AcquireSRWLockExclusive(g_cacheLock)` followed by `WaitForSingleObject(g_journalDone, 0xFFFFFFFF)`.\n  - Thread 407's stack is `RtlEnterCriticalSection` \u2190 `scenarios!WriteJournal+0x1c`. Its disassembly shows `EnterCriticalSection(g_ioLock)` before `SetEvent(g_journalDone)`.\n\nI didn't check who actually owns `g_cacheLock`. I took thread 405 as the owner because it is the only code path that acquires it exclusively. `HandleFrame` on thread 247 recurses about 18 levels and ends in a wait. It looks like a separate issue, and I didn't investigate it.",
+ "error": null
+}

@@ -1,0 +1,61 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 39.7,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "!uniqstack",
+  "kc 3; .frame /c 3; ln scenarios!main",
+  "!cs -l; ~404s; r; u scenarios!CompressBackups; ~407s; .frame 4; dv; ~406s; .frame 4; dv; ~408s; .frame 3; dv",
+  "~407s; .frame 4; !cs -s; uf scenarios!WriteJournal; uf scenarios!CompactSegments; uf scenarios!ReadCache; uf scenarios!CompressBackups; uf scenarios!FlushCacheToDisk",
+  ".lines; ln 00007ff6`8ecf8c8e; ln 00007ff6`8ecf8953; ln 00007ff6`8ecf9dec; ln 00007ff6`8ecf8c6b; ln 00007ff6`8ecf893b; dq scenarios!g_cacheLock L1; dq scenarios!g_ioLock L6"
+ ],
+ "turns": 8,
+ "cost_usd": 0.20810240000000002,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 40669,
+  "cache_read_input_tokens": 201944,
+  "output_tokens": 2520,
+  "output_tokens_details": {
+   "thinking_tokens": 456
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 40669,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 991,
+    "cache_read_input_tokens": 46894,
+    "cache_creation_input_tokens": 1192,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1192
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "- Kind: hang (deadlock). The process is alive, but several threads are blocked forever. The dump's \"hang\" bucket comes from a Wake-debugger event, not a fault.\n- Threads:\n  - 405 (tid 0x19d8, `FlushCacheToDisk`)\n  - 406 (tid 0xd58, `CompactSegments`)\n  - 407 (tid 0x1b84, `WriteJournal`)\n  - Thread 408 (`ReadCache`) is blocked behind them as a victim.\n- Root cause: The three threads wait on each other in a cycle, because the locks are taken in different orders.\n  - `FlushCacheToDisk` holds `g_cacheLock` exclusive and waits forever on the `g_journalDone` event.\n  - `WriteJournal` sets that event, but only after it gets `g_ioLock`.\n  - `CompactSegments` holds `g_ioLock` and waits for `g_cacheLock` shared.\n- Fix here: The main fix is in `FlushCacheToDisk` (app.cpp:331). Don't wait on `g_journalDone`, an infinite wait, while holding `g_cacheLock`. Release the lock first, or wait with a timeout. The alternative is to make `CompactSegments` (app.cpp:346 and 348) and `WriteJournal` (app.cpp:339) take the two locks in one consistent order.\n- Evidence:\n  - Thread 405 is in `WaitForSingleObjectEx`, called from `scenarios!FlushCacheToDisk+0x2e` at app.cpp(331). Disassembly shows `AcquireSRWLockExclusive(g_cacheLock)`, then `Sleep(200)`, then `WaitForSingleObject(g_journalDone, INFINITE)`.\n  - Thread 406 is in `RtlAcquireSRWLockShared` \u2190 `scenarios!CompactSegments+0x23` (app.cpp:348). It already holds `g_ioLock`, entered at app.cpp:346.\n  - Thread 407 is in `RtlEnterCriticalSection` \u2190 `scenarios!WriteJournal+0x1c` (app.cpp:339), waiting on `g_ioLock` before it calls `SetEvent(g_journalDone)`.\n  - Thread 408 is in `RtlAcquireSRWLockShared` \u2190 `scenarios!ReadCache+0x1c`.\n  - Because the dump has no heap or private symbols, I couldn't read the lock state directly. `!cs` failed and the lock globals read as `????`. I worked out lock ownership from the disassembly and the stacks.\n\nTwo other things in the dump are not the cause:\n- Thread 404 (`CompressBackups`) is an endless arithmetic loop with no locks. It burns a CPU core but doesn't block anything.\n- Thread 247's deep `HandleFrame` recursion is only 19 frames deep and is waiting on an event.",
+ "error": null
+}

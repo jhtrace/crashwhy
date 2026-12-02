@@ -1,0 +1,56 @@
+{
+ "case": "case06",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 18.1,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "triage_threads",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".frame /c 7; dv; dq 000002a31efc0890-10 L8; dq 000002a31efc08a0 L8; lm m scenarios",
+  "ln scenarios!BuildPacket; ?? sizeof(int); .lines; x scenarios!BuildPacket; u scenarios!BuildPacket L30; !heap -p -a 000002a31efc0850"
+ ],
+ "turns": 6,
+ "cost_usd": 0.0748733,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 12969,
+  "cache_read_input_tokens": 73633,
+  "output_tokens": 1561,
+  "output_tokens_details": {
+   "thinking_tokens": 72
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 12969,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 913,
+    "cache_read_input_tokens": 19930,
+    "cache_creation_input_tokens": 2120,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2120
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "- **Kind:** Crash. The process raised heap corruption (0xc0000374, `STATUS_HEAP_CORRUPTION`).\n- **Threads:**\n  - Thread 44 (tid unknown) did the overflowing write. It runs `PacketWriter`, which calls `BuildPacket`.\n  - Thread 45 (tid 22f4) hit the corruption when `CacheJanitor` freed a block, so it only found the damage.\n- **Root cause:** `BuildPacket` does an unbounded `strcpy(g_packet + 8, input)` into a small heap block in `g_packetHeap`. The input string is longer than the block, so it overruns into the next block's heap header. When `CacheJanitor` later calls `HeapFree` on that neighbouring block (`g_entry`, `000002a31efc0890`), the heap detects the smashed header and fails fast with `HEAP_FAILURE_BUFFER_OVERRUN`.\n- **Fix here:** `BuildPacket` at `app.cpp:469-470`, the `strcpy` into `g_packet+8`. Bound the copy to the real block size with `strncpy_s` or `memcpy` after a length check, or allocate enough space for the string. `CacheJanitor` (`app.cpp:483`) is only where the damage shows up and needs no change. I didn't confirm the exact size of the `g_packet` block, so check it when you size the fix.\n- **Evidence:**\n  - The exception is `c0000374`. The stack runs `RtlFreeHeap` \u2192 `RtlpFreeHeap` \u2192 `RtlpAnalyzeHeapFailure` \u2192 `RtlpLogHeapFailure` \u2192 `RtlpHpHeapHandleError`, called from `scenarios!CacheJanitor+0x27` (`app.cpp:483`).\n  - Triage reports `HEAP_FAILURE_BUFFER_OVERRUN` on block `000002a31efc0890`. The block before it, at `000002a31efc0850`, is the one `g_packet` points into.\n  - The bytes across the damaged header, from `dq 000002a31efc0880`, read \"...HELLO-FROM-PACKET-WRITER-THIS-PAYLOAD-IS-TOO-LONG-0 ... 23456789ABCDEF\". The block's own heap-header bytes are overwritten with that ASCII text.\n  - The disassembly of `BuildPacket` shows `rcx = g_packet + 8`, then `call strcpy`, with no length check.\n  - Thread 44 is parked in `PacketWriter` (`app.cpp:477`) after calling `BuildPacket`, which ends in `WaitForSingleObject(g_sent)`.",
+ "error": null
+}

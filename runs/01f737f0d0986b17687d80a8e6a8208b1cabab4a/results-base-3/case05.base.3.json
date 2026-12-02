@@ -1,0 +1,67 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 55.5,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "!uniqstack",
+  ".reload /f scenarios.exe; lmvm scenarios; .sympath; x scenarios!*",
+  ".sympath D:\\cases\\case05; .reload /f scenarios.exe; lmvm scenarios",
+  ".reload /f scenarios.exe",
+  "lmvm scenarios",
+  "u scenarios+0x8930 L40; .echo ----; u scenarios+0x89d0 L20; .echo ---; u scenarios+0x8f70 L20",
+  "u scenarios+0x9dd0 L20; .echo ---; u scenarios+0x8c60 L20; .echo ---; u scenarios+0xd580 L30",
+  "!cs -l; dq scenarios+0x1ab58 L2; dq scenarios+0x1abd0 L1; ~406s; k; ~407s; k"
+ ],
+ "turns": 11,
+ "cost_usd": 0.239061,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 43997,
+  "cache_read_input_tokens": 288730,
+  "output_tokens": 3416,
+  "output_tokens_details": {
+   "thinking_tokens": 884
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 43997,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1435,
+    "cache_read_input_tokens": 51181,
+    "cache_creation_input_tokens": 1897,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1897
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "- **Kind:** hang. The dump has a \"Wake debugger\" event (0x80000007), not an exception. The main thread is only in `Sleep`.\n- **Threads:** the deadlock is between three threads. Thread 405 (tid 19d8) holds an SRW lock exclusively. Thread 406 (tid d58) holds a critical section and is blocked on that SRW lock. Thread 407 (tid 1b84) is blocked on the critical section. Threads 408 and others from `scenarios+0x8f70` are also stuck on the SRW lock. Thread 404 (tid 1e98) is a separate CPU-spinning thread and is not part of the deadlock.\n- **Root cause:** this is a lock-order inversion plus a wait under lock. Thread 405 takes the SRW lock at `scenarios+0x1ab58` exclusively, then waits forever (`INFINITE`) on the event/handle at `+0x1abd0`. The code that would signal that event runs on thread 407 after it takes the critical section at `+0x1aba8`. Thread 406 already holds that critical section and is blocked waiting for the SRW lock. So 405 waits on 407, 407 waits on 406, and 406 waits on 405, and nobody can make progress.\n- **Fix here:** the thread routine at `scenarios+0x8c60`. It calls `AcquireSRWLockExclusive` at `+0x8c6b`, then `WaitForSingleObject(h, INFINITE)` at `+0x8c88`. Don't wait on the event while holding the SRW lock. Release the lock before the wait, or use a timeout. Alternatively, make the thread routine at `+0x8930` take the two locks in the same order as the others. That routine takes the critical section (`+0x893b`) and then the SRW lock shared (`+0x8953`), the reverse of the order used by the thread at `+0x9dd0`. I could not give source line numbers. The PDB in `D:\\cases\\case05` did not load (\"cannot find the file specified\"), so these are module offsets from disassembly.\n- **Evidence:**\n  - `!uniqstack`, thread 405: `NtWaitForSingleObject` \u2190 `KERNELBASE!WaitForSingleObjectEx` \u2190 `scenarios+0x8c8e`. The disassembly shows `RtlAcquireSRWLockExclusive(+0x1ab58)`, `Sleep(0xC8)`, `WaitForSingleObject([+0x1abd0], 0xFFFFFFFF)`.\n  - Thread 406: `NtWaitForAlertByThreadId` \u2190 `RtlAcquireSRWLockShared+0x53` \u2190 `scenarios+0x8959`. The disassembly shows it calling `EnterCriticalSection(+0x1aba8)` first, then `AcquireSRWLockShared(+0x1ab58)`.\n  - Thread 407: `RtlEnterCriticalSection+0xf2` \u2190 `scenarios+0x9dec`. It is blocked on `+0x1aba8`, and the next call after that is `SetEvent([+0x1abd0])`.\n  - Thread 408: `RtlAcquireSRWLockShared+0x53` \u2190 `scenarios+0x8f8c`. It is another waiter on the same SRW lock.\n  - I could not confirm the lock owners directly. The lock and event memory (`+0x1ab58`, `+0x1abd0`) is `????????` in this dump, and `!cs` failed on bad ntdll symbols. The deadlock cycle is inferred from the stacks and disassembly.\n  - Thread 404 spins in `scenarios+0x89f0..0x8a01`, a tight `imul`/`add` loop that never calls out. It looks like a separate runaway-CPU scenario.",
+ "error": null
+}

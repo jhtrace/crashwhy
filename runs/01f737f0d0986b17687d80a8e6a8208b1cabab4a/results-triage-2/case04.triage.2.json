@@ -1,0 +1,57 @@
+{
+ "case": "case04",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 21.8,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "u scenarios!RequestLoop; u scenarios!HandleRequest; .lines; ln scenarios!RequestLoop+0x17",
+  "dq scenarios!g_config L1; ~*k 3; x scenarios!*config*",
+  "u scenarios!ReloadConfig L20; ~44k; ln 00007ff6`8ecf912e"
+ ],
+ "turns": 6,
+ "cost_usd": 0.108485,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 21242,
+  "cache_read_input_tokens": 99090,
+  "output_tokens": 1358,
+  "output_tokens_details": {
+   "thinking_tokens": 84
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 21242,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 690,
+    "cache_read_input_tokens": 28277,
+    "cache_creation_input_tokens": 2046,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2046
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've got the root cause and am about to write it up.\n\n- Kind: crash (access violation, c0000005, read at 0x24)\n- Threads:\n  - Thread 45 (tid 0x2040) crashed.\n  - Thread 44 (tid 0x19f0, `ConfigWatcher` \u2192 `ReloadConfig`) caused it.\n- Root cause: `ReloadConfig` sets the shared global `g_config` to NULL, calls `Sleep`, and only then allocates the new config and stores it back. During that window `HandleRequest` on thread 45 reads `g_config->field_0x24` with no lock and no null check. It dereferences NULL, so the fault address is 0x24. The `g_configLock` SRW lock exists, but neither side takes it.\n- Fix here: `ReloadConfig` at app.cpp:435 and the lines around it. Build the new config first and publish it with a single pointer swap, or hold `g_configLock` exclusively across the swap. Free the old config only after readers are done with it. In `HandleRequest` (app.cpp:451), take `g_configLock` shared and null-check `g_config`.\n- Evidence:\n  - `rip=scenarios!HandleRequest+0x7`: `mov eax,dword ptr [rax+24h]` with `rax=0`, so the read hit address 0x24.\n  - `HandleRequest` is `mov rax,[g_config]` followed by `mov eax,[rax+24h]`.\n  - `dq scenarios!g_config` gives `0x0000000000000000` in the dump.\n  - Thread 44's stack is `SleepEx` \u2190 `ReloadConfig+0x2e` (app.cpp @ 435) \u2190 `ConfigWatcher+0x22` (app.cpp @ 445).\n  - In `ReloadConfig`, `mov qword ptr [g_config],0` at +0x1d comes just before `call Sleep` at +0x28. The new allocation and the store `mov [g_config],rbx` come after the sleep.\n\nI did not check whether any thread holds `g_configLock`.",
+ "error": null
+}

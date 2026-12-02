@@ -1,0 +1,61 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 52.8,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "!uniqstack",
+  ".reload /f scenarios.exe; lmvm scenarios; !cs -l; ~407s; kb 8",
+  "dt ntdll!_RTL_CRITICAL_SECTION 7ff68ed0aba8; ~246s; kb 6; r; ~405s; kb 6; ~0s; u scenarios+0xd5b0 L20",
+  "dq 7ff68ed0aba8 L6; dq 7ff68ed0ab80 L16; ~407s; .frame 3; u scenarios+0x9dd0 L18",
+  "u scenarios+0x9da0 L14; .echo ---; u scenarios+0x8c60 L14; .echo ---; u scenarios+0x8930 L14; .echo ---; u scenarios+0x8f70 L14; .echo; dps scenarios+0x1d078 L12"
+ ],
+ "turns": 8,
+ "cost_usd": 0.22748410000000002,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 41537,
+  "cache_read_input_tokens": 245701,
+  "output_tokens": 3673,
+  "output_tokens_details": {
+   "thinking_tokens": 1403
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 41537,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1843,
+    "cache_read_input_tokens": 46964,
+    "cache_creation_input_tokens": 3652,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3652
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "- **Kind:** hang. The process is alive, and `!analyze` buckets it as `APPLICATION_HANG`. Thread 0 is only in `Sleep(INFINITE)`, so it isn't the cause.\n- **Threads:** four workers in a deadlock cycle: 405 (tid 0x19d8), 406 (0xd58), 407 (0x1b84) and 408 (0x19c8).\n- **Root cause:** inconsistent lock ordering across a critical section, an SRW lock and an event.\n  - Thread 405 takes the SRW lock exclusively, then waits forever on an event.\n  - Thread 406 holds the critical section and blocks trying to take the SRW lock shared. Thread 408 blocks on the same SRW lock.\n  - Thread 407 would set that event, but only after it gets the critical section, which 406 holds.\n  - So 405 waits on 407, 407 waits on 406, and 406 waits on 405.\n- **Fix here:** I couldn't give a function name or source line, because `scenarios.pdb` wasn't next to the dump and the image has no symbols. The change goes in two places in `scenarios.exe`. In the thread routine at `scenarios+0x8c60` (thread 405), the infinite wait at `+0x8c88` is the one to change. Release the SRW lock before it, or use a timeout. In the routine at `scenarios+0x9dd0` (thread 407), the `EnterCriticalSection` at `+0x9de6` is the other. Don't signal the event from inside the critical section, and use one lock order everywhere. Both routines take the same locks, so changing either one breaks the cycle.\n- **Evidence:**\n  - Thread 407 is blocked in `ntdll!RtlEnterCriticalSection` called from `scenarios+0x9dec`. The critical section is at `scenarios+0x1aba8`.\n  - Thread 406 is blocked in `ntdll!RtlAcquireSRWLockShared` called from `scenarios+0x8959`. Its disassembly shows it already called `EnterCriticalSection(scenarios+0x1aba8)`, then `Sleep(300)`, then acquired the SRW lock at `scenarios+0x1ab58`.\n  - Thread 408 is blocked in `RtlAcquireSRWLockShared` called from `scenarios+0x8f8c`, on the same SRW lock.\n  - Thread 405 is blocked in `KERNELBASE!WaitForSingleObjectEx` called from `scenarios+0x8c8e`, with an infinite timeout (`edx=0FFFFFFFF`) on the event in `scenarios+0x1abd0`. Its disassembly shows it called the exclusive SRW acquire on `scenarios+0x1ab58` first.\n  - The disassembly of thread 407 shows it would call the event-signal function on `scenarios+0x1abd0` only after getting the critical section.\n  - Limits: the dump has no data-section memory, so I couldn't read the lock owner fields. I took the lock ownership from the disassembly and the thread stacks.\n  - Other threads: two other worker threads are also parked in infinite waits, but they aren't part of this cycle. Thread 246 is waiting on a handle in `scenarios+0x1aa60`. Thread 247 is waiting in a 20-level recursion at `scenarios+0x8cd6`.",
+ "error": null
+}

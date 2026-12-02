@@ -1,0 +1,59 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 23.8,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".ecxr; uf scenarios!CacheJanitor; ln scenarios!CacheJanitor; dq 000002a3`1efc0880 L8; !heap -p -a 000002a3`1efc08a0",
+  "dq scenarios!g_entry L1; db 000002a3`1efc0860 L60; !heap -x 000002a3`1efc08a0; ~*k 6",
+  "uf scenarios!PacketWriter; lsa scenarios!PacketWriter; ln scenarios!CacheJanitor+0x27; .lines; ?? 0",
+  "uf scenarios!BuildPacket; .printf \"%ma\\n\", 00007ff6`8ed06140; lsa scenarios!BuildPacket"
+ ],
+ "turns": 7,
+ "cost_usd": 0.1496172,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 28602,
+  "cache_read_input_tokens": 148572,
+  "output_tokens": 2032,
+  "output_tokens_details": {
+   "thinking_tokens": 209
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 28602,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 940,
+    "cache_read_input_tokens": 35532,
+    "cache_creation_input_tokens": 2149,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2149
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "- Kind: crash. The process raised the fail-fast exception 0xc0000374 (heap corruption), and the dump was taken from that.\n- Threads:\n  - Thread 45 (tid 0x22f4) is where the crash was detected, in `scenarios!CacheJanitor`.\n  - Thread 44 (tid 0x22b4) is the one that corrupted the heap. It runs `scenarios!PacketWriter` and is now idle in `WaitForSingleObject`. Its call into `BuildPacket` is what did the overflow.\n- Root cause: `PacketWriter` calls `BuildPacket` with a 66-character string. `BuildPacket` copies it with an unbounded `strcpy` into `g_packet+8`, which is a small heap block. The copy runs past the end of the block and overwrites the next heap block's header, and `CacheJanitor`'s `HeapFree` then detects the damage.\n- Fix here: `BuildPacket`, `app.cpp` line 470, `strcpy(g_packet + 8, src)`. Replace it with a bounded copy that uses the real buffer size, or allocate a larger `g_packet`. The string `PacketWriter` passes is also too long for the buffer.\n- Evidence:\n  - Crash stack: `ntdll!RtlFreeHeap` \u2190 `scenarios!CacheJanitor+0x27`, which is the `HeapFree(g_packetHeap, 0, g_entry)` call. `g_entry` is `000002a3'1efc08a0`.\n  - `!heap -x` on that block: `Block 000002a31efc0890 previous size aa0 does not match previous block size 4`.\n  - The bytes just before and across the block header, from `db 000002a3'1efc0860`: `HELLO-FROM-PACKET-WRITER-THIS-PAYLOAD-IS-TOO-LONG-0.2345` followed by `6789ABCDEF`. The `.` is byte `0x9d`, which should have been `'1'` of the string `...LONG-0123456789ABCDEF`. The string overwrote the heap header, and the `0x9d` byte is probably the heap's own encoded header byte.\n  - Disassembly: `BuildPacket` (`app.cpp @ 469-471`) does `rcx = g_packet + 8; call scenarios!strcpy`. The string in `PacketWriter`'s argument (`00007ff6'8ed06140`) is `HELLO-FROM-PACKET-WRITER-THIS-PAYLOAD-IS-TOO-LONG-0123456789ABCDEF`.\n\nI haven't checked the allocation size of `g_packet`. I also haven't looked at `g_packet`'s allocation site. The damaged header sits right after the copied text, so the overflow is clear regardless.",
+ "error": null
+}
