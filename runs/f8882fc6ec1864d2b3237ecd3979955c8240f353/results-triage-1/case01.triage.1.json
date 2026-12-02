@@ -1,0 +1,54 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 24.0,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "triage_threads",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "!address 000001fe66230000; dq scenarios+0x1bc48 L2; ln scenarios+0x9eb0; ln scenarios+0xa990"
+ ],
+ "turns": 5,
+ "cost_usd": 0.0696451,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 12662,
+  "cache_read_input_tokens": 69131,
+  "output_tokens": 1206,
+  "output_tokens_details": {
+   "thinking_tokens": 84
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 12662,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 708,
+    "cache_read_input_tokens": 17944,
+    "cache_creation_input_tokens": 2135,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2135
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The access violation is in `codec.dll`, but the bug is in our code in `scenarios.exe`. It reads a buffer that has already been freed.\n\n- **Crash:** Thread 44 hit an access violation in `codec!Codec_Checksum+0x10`. The instruction was `movzx r9d, byte ptr [rcx+r8]`, reading address `0x1fe66230000`. That address is no longer mapped. `rdx` is 0x1000, which looks like the buffer length.\n- **Caller:** `scenarios+0xa9a6` called the checksum function. The pointer it passed comes from the global at `scenarios+0x1bc48`. That global still holds `0x1fe66230000`, so it is a stale pointer.\n- **Free path:** `scenarios+0x9eb0` frees the memory that global points to. It does not clear the global afterwards.\n- **No other writer in play:** `scenarios+0xded0` also writes to the global. Thread 0 is only sleeping there, and no other thread is inside the free path now. The free happened earlier, and the worker thread kept using the old pointer.\n- **Codec:** `Codec_Checksum` is behaving correctly. It was handed a dangling pointer.\n- **Limit:** I had no PDB for `scenarios`, so I only have module offsets, not source lines. I didn't verify the free ordering beyond what the triage reported.\n\nRoot cause: A race in `scenarios.exe`. The worker thread (thread 44) passes the shared buffer pointer at `scenarios+0x1bc48` to `codec!Codec_Checksum`. The free routine at `scenarios+0x9eb0` has already freed that buffer and left the pointer set, so the checksum reads freed memory.\n\nFix here: In `scenarios.exe`, change the free routine at `scenarios+0x9eb0` and the writer at `scenarios+0xded0`. Protect the shared buffer pointer and its use with a lock, or with reference counting, so the buffer can't be freed while the checksum call at `scenarios+0xa990` is using it. Also set the pointer to null after freeing, and check it before use.",
+ "error": null
+}

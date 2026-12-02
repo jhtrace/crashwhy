@@ -1,0 +1,54 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 21.1,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "triage_threads",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "!address 000001fe66230000; dq scenarios+0x1bc48 L2; u scenarios+0xa970 scenarios+0xa9b0"
+ ],
+ "turns": 5,
+ "cost_usd": 0.0736878,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 13815,
+  "cache_read_input_tokens": 70338,
+  "output_tokens": 1137,
+  "output_tokens_details": {
+   "thinking_tokens": 58
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 13815,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 650,
+    "cache_read_input_tokens": 18349,
+    "cache_creation_input_tokens": 2883,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2883
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The dump shows a use-after-free of a global buffer. The code that frees it is in our own scenarios.exe. The crash itself is inside codec.dll, which is third-party.\n\n**What happened**\n- Thread 44 crashed with an access violation in `codec!Codec_Checksum+0x10`. It was reading byte 0 of a 0x1000-byte buffer at `000001fe66230000`.\n- That address is no longer mapped, so the memory had already been freed.\n- scenarios.exe calls the checksum at `scenarios+0xa990`. It loads the global pointer at `scenarios+0x1bc48` and passes it to codec with length 0x1000. The global still holds the stale value `000001fe66230000`.\n- `scenarios+0x9eb0` frees the buffer and doesn't clear the global. `scenarios+0xded0` also writes to that global.\n- Nothing synchronizes the checksum thread with the thread that frees the buffer, so the checksum thread keeps using the dangling pointer.\n- codec is only the victim. It was handed a bad pointer, so don't change it.\n- scenarios has no symbols, so the offsets are module-relative. They would map to source lines once its PDB is loaded.\n\nRoot cause: scenarios.exe frees the shared 4 KB buffer (global at `scenarios+0x1bc48`) in `scenarios+0x9eb0` without clearing the pointer or synchronizing with the worker thread. That thread then passes the stale pointer to `codec!Codec_Checksum` (called from `scenarios+0xa990`), which reads freed memory.\nFix here: In scenarios.exe, change the free routine at `scenarios+0x9eb0` and the checksum caller at `scenarios+0xa990`. Protect the pointer with a lock, or give it a reference count or ownership so the buffer can't be freed while a checksum is running. Set the pointer to NULL when freeing, and make the caller check for NULL.",
+ "error": null
+}

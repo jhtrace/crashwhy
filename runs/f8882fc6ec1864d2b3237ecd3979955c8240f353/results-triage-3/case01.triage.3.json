@@ -1,0 +1,54 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 22.6,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "triage_threads",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "!address 000001fe66230000; u codec!Codec_Checksum; dps scenarios+0x1bc40 L4"
+ ],
+ "turns": 5,
+ "cost_usd": 0.07274270000000001,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 13363,
+  "cache_read_input_tokens": 70367,
+  "output_tokens": 1223,
+  "output_tokens_details": {
+   "thinking_tokens": 117
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 13363,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 727,
+    "cache_read_input_tokens": 18358,
+    "cache_creation_input_tokens": 2422,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2422
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a read of freed memory. A global buffer pointer is freed but never cleared, and another thread still reads it.\n\n- **The crash:** thread 44 faulted in `codec!Codec_Checksum+0x10`. It tried to read byte 0 of a 0x1000-byte buffer at `000001fe66230000`. That address is no longer mapped in the dump.\n- **Where the pointer lives:** the buffer pointer is a global in our `scenarios.exe`, at `scenarios+0x1bc48`. It still holds the stale address `000001fe66230000`.\n- **Who touches it:**\n  - The worker thread at `scenarios+0xa990` and `scenarios+0xa9a6` passes the pointer to `Codec_Checksum`.\n  - The free routine at `scenarios+0x9eb0` frees the buffer but leaves the pointer unchanged.\n  - Code at `scenarios+0xded0` also writes to the pointer.\n- **Why codec.dll isn't the culprit:** `Codec_Checksum` is a simple loop over the buffer it was given. It faulted because our code passed it a dangling pointer. I did not check whether the exact free call came from `scenarios+0x9eb0` or another path. The triage points there, but nothing in the dump shows the free itself.\n- **Caveat:** I had no `scenarios.exe` symbols, so the frames above are raw offsets. I didn't try to map them to source lines.\n\nRoot cause: `scenarios.exe` frees a shared buffer (pointer at `scenarios+0x1bc48`) without clearing the pointer or synchronizing with the worker thread. The worker then passes the dangling pointer to `codec!Codec_Checksum`, which reads freed memory and takes an access violation.\n\nFix here: the free routine at `scenarios+0x9eb0`, and the worker that calls the checksum at `scenarios+0xa990`. Null the pointer when freeing it, and put a lock or reference count around free, replace and use. That way the worker can't checksum a buffer that was just released.",
+ "error": null
+}
