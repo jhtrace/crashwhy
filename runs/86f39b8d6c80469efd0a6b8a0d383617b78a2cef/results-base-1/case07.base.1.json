@@ -1,0 +1,57 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 24.2,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "~44s; kb 8; !cs -l; ~*k 3",
+  "~44s; .frame /r 3; u scenarios!ProcessJob scenarios!ProcessJob+0x30; dq rcx l2; ~28s; k 8; ~28s; .frame /r 3; u scenarios!ProcessJob",
+  "dt scenarios!g_jobLock; u scenarios!StopJobs scenarios!StopJobs+0x30; ~0s; .frame /r 5; ub scenarios!main+0x10ad l12"
+ ],
+ "turns": 6,
+ "cost_usd": 0.1260339,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 25144,
+  "cache_read_input_tokens": 116599,
+  "output_tokens": 1377,
+  "output_tokens_details": {
+   "thinking_tokens": 171
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25144,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 487,
+    "cache_read_input_tokens": 31993,
+    "cache_creation_input_tokens": 2232,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2232
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The cause is clear from the disassembly. StopJobs takes g_jobLock and then waits for the thread-pool work items. Those items are in ProcessJob, which blocks trying to take the same lock.\n\nRoot cause: `scenarios!StopJobs` (main thread, thread 0) takes `g_jobLock` with `EnterCriticalSection`. While still holding it, it calls `WaitForThreadpoolWorkCallbacks(g_jobWork)`. The pool callback `scenarios!ProcessJob` (thread 44, and any others) calls `EnterCriticalSection(&g_jobLock)` as its first real step after a `Sleep(200)`. The callback can never get the lock, so the wait never finishes, and the process hangs. The cause is the lock order: the lock is held while waiting for the callbacks that need it. The dump has no other module involved. `plugin.dll` is not in the wait chain.\n\nFix here: `scenarios!StopJobs` (at `StopJobs+0x4`/`+0x1a`, called from `main+0x10a8`). Don't hold `g_jobLock` across `WaitForThreadpoolWorkCallbacks`/`CloseThreadpoolWork`. Call the wait and close first with no lock held. Then take `g_jobLock` only for the short section that touches shared state, or drop the lock in `StopJobs` entirely. `ProcessJob` only needs the lock around its `g_jobsDone++`.",
+ "error": null
+}

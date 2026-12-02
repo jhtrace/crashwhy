@@ -1,0 +1,55 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 35.9,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".ecxr; ub scenarios+0x90f1 L12; u scenarios+0x90f1 L8; lm; dps @rsp L10",
+  "dq scenarios+0x1ccb0 L10; db scenarios+0x1ccd8 L10; !address 00000244ed340b40; dc 00000244ed340b40 L10; ~*k 3"
+ ],
+ "turns": 5,
+ "cost_usd": 0.13084679999999999,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 25805,
+  "cache_read_input_tokens": 74128,
+  "output_tokens": 2019,
+  "output_tokens_details": {
+   "thinking_tokens": 516
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25805,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1163,
+    "cache_read_input_tokens": 21512,
+    "cache_creation_input_tokens": 11710,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 11710
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a corrupted global free-list head in scenarios.exe. I couldn't find which code wrote the bad value, because scenarios.exe has no symbols.\n\n**What the dump shows**\n- Thread 44 hit an access violation (0xc0000005) at `scenarios+0x90f1`, an instruction `mov rdx,[rbx]`. It tried to read address `0x454e4f44`.\n- `0x454e4f44` is the ASCII bytes `\"DONE\"`, so a string was being used as a pointer.\n- The faulting function (`scenarios+0x90d0`) is a pop from a free list. It locks the critical section at `scenarios+0x1ccb0`, loads the head from the global at `scenarios+0x1ccd8`, and reads `head->next`. It then stores that value back as the new head and sets `head->next = 0`.\n- The head global at `scenarios+0x1ccd8` holds the bytes `44 4f 4e 45 00 00 00 00`, which is the text `DONE` followed by a NUL terminator.\n- Something wrote that string over the list head, or over a node's `next` field, which then became the head. The pop took the corrupt value as a node address and dereferenced it.\n- The lock owner in the critical section is thread 44 itself (`0x2594`), so this isn't a lock-ordering problem. The other threads are idle in sleeps, waits and completion ports.\n- `plugin.dll` isn't loaded in this dump. The only third-party module is `codec`, and nothing from it is on the faulting stack.\n\n**What I couldn't determine**\nI didn't identify the writer of `\"DONE\"`. It is probably a string or status-copy path that writes into a node after it was freed, or a buffer overrun from a neighbouring global. Symbols for scenarios.exe would settle it.\n\nRoot cause: The free-list head in scenarios.exe (global at `scenarios+0x1ccd8`) was overwritten with the string \"DONE\". The pop routine at `scenarios+0x90d0` then dereferenced `0x454e4f44` as a node pointer. This is memory corruption: a write through a stale or overrun pointer, or a status string stored in a node that was already on the free list.\n\nFix here: In scenarios.exe, find every writer of the string \"DONE\" and every place that frees a node onto this list. Check that none writes into a node after it is pushed to the free list, or past the end of an adjacent buffer. Also validate the head before dereferencing it in the pop routine at `scenarios+0x90d0`. Rebuild with PDBs, or run under Application Verifier or page heap, to catch the bad write directly.",
+ "error": null
+}

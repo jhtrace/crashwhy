@@ -1,0 +1,77 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 49.4,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "triage_threads",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "close_cdb_session"
+ ],
+ "commands": [
+  ".sympath+ D:\\cases\\case01; .reload /f scenarios.exe; lmvm scenarios; u scenarios+0x90d0 L20; dps scenarios+0x1ccd8 L4; db scenarios+0x1ccd8 L10; !address 00000244ed340b40",
+  "u scenarios+0x90d0 L20",
+  "dps scenarios+0x1ccd8 L4",
+  "lm m codec",
+  "db scenarios+0x1cc90 L70",
+  "u scenarios+0xa0a0 L20",
+  "s -a scenarios L?0x30000 \"DONE\"",
+  "!dh scenarios -s",
+  "u scenarios+0x996b0 L14",
+  "u 00007ff7`ebb996a0 L14",
+  "u 00007ff7`ebb996d0 L10",
+  "u 00007ff7`ebb996e0 L8"
+ ],
+ "turns": 17,
+ "cost_usd": 0.14269100000000004,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 20204,
+  "cache_read_input_tokens": 268890,
+  "output_tokens": 3493,
+  "output_tokens_details": {
+   "thinking_tokens": 705
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 20204,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 813,
+    "cache_read_input_tokens": 27214,
+    "cache_creation_input_tokens": 407,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 407
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free on a lock-protected free list in `scenarios.exe`. Thread 44 (tid 2594) hit an access violation reading `0x454e4f44`, which is the ASCII text \"DONE\". The faulting instruction is `mov rdx,[rbx]` at `scenarios+0x90f1`. It sits inside the pop routine at `scenarios+0x90d0`.\n\n- **The list:** the pop and push routines work on a global free list. The head is at `scenarios+0x1ccd8`, guarded by the lock at `scenarios+0x1ccb0`.\n- **The pop:** it takes the lock, loads `head`, then reads `head->next`. In the dump `head` itself holds `0x454e4f44`, and the bytes at `scenarios+0x1ccd8` read \"DONE\". That value is not a pointer, so the read faults.\n- **The bad write:** the function at `scenarios+0x96e0` calls the push routine at `scenarios+0xa0a0`, which puts the node on the list. It then runs `mov qword ptr [rbx], 'DONE'` at `scenarios+0x96ee`. That write is made after the node is published, with no lock held, so it overwrites the node's `next` link.\n- **Why this is the cause:** the list link and the \"DONE\" marker share the first 8 bytes of the node. The node is also now shared, so any thread can pop it.\n- **Limits of the evidence:** `scenarios.pdb` didn't resolve, so I worked from disassembly with no function names or source lines. I didn't see another thread in the middle of the race. The other 44 threads were idle or in ordinary waits. The `codec` module isn't involved, and I didn't check `plugin.dll`, which isn't in the dump's module list.\n\nRoot cause: the function at `scenarios+0x96e0` writes the value \"DONE\" into a node's first 8 bytes (`mov [rbx], 'DONE'` at `+0x96ee`) after it has pushed that node onto the shared free list at `+0xa0a0`, so the write corrupts the node's `next` link. The next pop at `+0x90d0` follows that link and reads from the bogus address `0x454e4f44`.\n\nFix here: in the function at `scenarios+0x96e0`, set the \"DONE\" marker before the push call at `+0x96e9`, or store it in a separate field that isn't the free-list link. Nothing should touch a node after it is released to the list.",
+ "error": null
+}

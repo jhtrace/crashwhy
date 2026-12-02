@@ -1,0 +1,60 @@
+{
+ "case": "case02",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 32.0,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "triage_threads",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "uf scenarios!AcquireOrder; uf scenarios!ReleaseOrder; dq scenarios!g_poolHead L2; db 454e4f44-0 L0; lm",
+  "x codec!*; ln 00007ff7ebbaccd8; dq scenarios!g_poolHead-30 L10; x scenarios!g_*; !address 00007ff7ebbaccd8",
+  "s -a 00007ff7ebb90000 L25000 \"DONE\"; s -d 00007ff7ebb90000 L25000 454e4f44; dps 00007ff7ebbaccb0 L6; ub 00007ff7ebb99c9b L6",
+  "ub 00007ff7ebb996f5 L14; u 00007ff7ebb996f5 L4; ln 00007ff7ebb996f1"
+ ],
+ "turns": 8,
+ "cost_usd": 0.108115,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 17966,
+  "cache_read_input_tokens": 144850,
+  "output_tokens": 2173,
+  "output_tokens_details": {
+   "thinking_tokens": 452
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 17966,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 750,
+    "cache_read_input_tokens": 26180,
+    "cache_creation_input_tokens": 866,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 866
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Cause found: `FinishOrder` writes to an order after it has already released it to the pool.\n\nThe crash is an access violation in `AcquireOrder` (app.cpp:636), on a read from `0x454e4f44`. Those four bytes are the ASCII string \"DONE\". The crashing thread was running `OrderIntake`, which called `AcquireOrder`.\n\n`AcquireOrder` pops the head of a free list. `ReleaseOrder` pushes a node onto the head of that list, so the node's first 8 bytes are its \"next\" pointer. `FinishOrder` (disassembled from the dump, no source) does this:\n\n```\ncall ReleaseOrder(o)        ; o becomes g_poolHead, with o->next = old head\nmov  qword ptr [o], 'DONE'  ; writes a status marker into the node it just released\n```\n\nThat second write overwrites the free-list \"next\" pointer with \"DONE\", after the node was already published. The dump shows `g_poolHead = 0x454e4f44`. In the dump the head holds that value, not a valid node.\n\nThis looks like the case where the node is still the head when `AcquireOrder` runs. `AcquireOrder` then reads `[head]` as the next pointer, gets \"DONE\", and installs it as the new head. The `mov rdx,[rbx]` at `AcquireOrder+0x21` is the first read of that bad value, and the crash follows. The other threads are all idle or in ordinary waits, so nothing else is involved. `codec.dll` is not involved. The free list is also not checked for being empty, but that is not what happened here.\n\nRoot cause: `FinishOrder` writes the \"DONE\" marker (0x454e4f44) into the order's first 8 bytes after calling `ReleaseOrder`. That is a use-after-release, and it overwrites the free-list next pointer, so `g_poolHead` becomes 0x454e4f44. `AcquireOrder` then dereferences it.\nFix here: In `scenarios!FinishOrder`, write the \"DONE\" marker before calling `ReleaseOrder`, or store it in a separate status field and not in the first 8 bytes of the node. Never touch an order after releasing it. As a hardening step, make `AcquireOrder` return null when `g_poolHead` is null.",
+ "error": null
+}

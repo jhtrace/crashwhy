@@ -1,0 +1,61 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 44.2,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "ub 00007ff7ebb990f1 L12; u 00007ff7ebb990f1 L8; db rcx L40; dps rsp L10; lmv m codec; ~* k 3",
+  "db 00007ff7ebbacca0 L60; dps 00007ff7ebbacc90 L20; s -a 00007ff7ebb90000 L25000 \"DONE\"; s -a 0 L?0x7fffffffffff \"DONE\"",
+  "u 00007ff7ebb99690 00007ff7ebb99700; ub 00007ff7ebb99d7f L30; u 00007ff7ebb99d7f L10; .exr -1; lmv m scenarios; lm m plugin",
+  "s -b 00007ff7ebb90000 L25000 e8; .foreach (a {s -[1]b 00007ff7ebb91000 L9000 e8}) { .if (poi(a+1) & 0xffffffff) { } }; u 00007ff7ebb9a0a0 L8; u 00007ff7ebb99660 L8",
+  "u 00007ff7ebb99c40 00007ff7ebb99ca0; u 00007ff7ebb9a0a0 L10"
+ ],
+ "turns": 8,
+ "cost_usd": 0.1696894,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 30433,
+  "cache_read_input_tokens": 181914,
+  "output_tokens": 2973,
+  "output_tokens_details": {
+   "thinking_tokens": 897
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 30433,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1119,
+    "cache_read_input_tokens": 35724,
+    "cache_creation_input_tokens": 2126,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2126
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free on a hand-rolled free list in `scenarios.exe`. A \"DONE\" marker is written into a node after the node has been pushed back onto the list, which corrupts the list head.\n\n**What the dump shows**\n- Thread 44 hit an access violation at `scenarios+0x90f1` (`mov rdx,[rbx]`). It tried to read address `0x454e4f44`. Those bytes are the ASCII text `\"DONE\"`, so the code treated a string as a pointer.\n- The code at `scenarios+0x90d0` is a pop from a global singly linked free list, guarded by a lock at `scenarios+0x1ccb0`. The list head is at `scenarios+0x1ccd8`. It does `rbx = head; head = *rbx`. The head in the dump is `0x454e4f44`, which is not a node.\n- The function at `scenarios+0x96e0` shows how the head got that value:\n  1. It calls the push routine at `scenarios+0xa0a0`. That takes the lock, sets `node->next = head` and `head = node`, then releases the lock. The node is now back on the free list.\n  2. It then runs `mov qword ptr [rbx],454E4F44h`, which writes \"DONE\" into the same node, outside the lock.\n- The first word of a free-list node is its `next` link, so that write overwrites the link. The next pop takes `head = node->next = \"DONE\"`. The pop after that dereferences it and crashes.\n- The other threads are idle in sleep, wait and IO-completion loops, and `codec.dll` is not on any crash stack. Neither `plugin.dll` nor the third-party module is involved. The bug is in `scenarios.exe`.\n- `scenarios.exe` has no symbols, so I worked from disassembly and have no source lines. The function names and offsets above are the ones to look at.\n\nRoot cause: In `scenarios.exe`, the function at `scenarios+0x96e0` releases a node to the global free list (push at `+0xa0a0`) and then writes the `\"DONE\"` marker into that node's first 8 bytes, which is the list's `next` pointer. This overwrites the list link, so the list head becomes `0x454e4f44`, and the next pop at `+0x90d0`/`+0x90f1` dereferences it.\n\nFix here: In the function at `scenarios+0x96e0`, write the \"DONE\" status before the push to the free list, or store it in a separate field rather than in the first word. Don't touch the node after the push at `+0xa0a0`. The pop at `+0x90d0` can also check the node before dereferencing it.",
+ "error": null
+}

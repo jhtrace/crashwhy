@@ -1,0 +1,58 @@
+{
+ "case": "case02",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 19.2,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "triage_threads",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "dq scenarios!g_poolHead L2; dps scenarios!g_poolHead L4; uf scenarios!AcquireOrder; uf scenarios!ReleaseOrder; db 0x454e4f44-8 L10",
+  "s -a scenarios.exe L?0x100000 \"DONE\"; x scenarios!*Order*; ln 00007ff7`ebb99c9b",
+  "uf scenarios!FinishOrder; uf scenarios!OrderWorker; uf scenarios!OrderIntake"
+ ],
+ "turns": 7,
+ "cost_usd": 0.0831816,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 14239,
+  "cache_read_input_tokens": 116836,
+  "output_tokens": 1451,
+  "output_tokens_details": {
+   "thinking_tokens": 251
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 14239,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 457,
+    "cache_read_input_tokens": 21841,
+    "cache_creation_input_tokens": 1479,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1479
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "FinishOrder calls ReleaseOrder, which puts the order back on the free list. It then writes the \"DONE\" marker (0x454E4F44) into the order's first 8 bytes. Those bytes are the free-list `next` pointer. The write happens after the order is already on the list and outside the lock. The next AcquireOrder pops that node and loads `g_poolHead = *node`, which is now \"DONE\". The AcquireOrder after that dereferences 0x454E4F44 and crashes.\n\nRoot cause: `FinishOrder` (app.cpp, called from `OrderWorker`) writes `*o = 'DONE'` after `ReleaseOrder(o)` has already linked the order into `g_poolHead`. This is a use-after-release. The write overwrites the free-list `next` pointer, so `g_poolHead` becomes 0x454E4F44. The next `AcquireOrder` (called from `OrderIntake`, thread 44, app.cpp:636) then reads through that bogus pointer and takes the access violation.\n\nFix here: In `FinishOrder`, write the \"DONE\" status before calling `ReleaseOrder`, and don't write to the order afterwards. Store the status in a field other than the first 8 bytes, which hold the free-list link. Optionally, make `AcquireOrder` check that `g_poolHead` is non-null and valid before it dereferences it.",
+ "error": null
+}

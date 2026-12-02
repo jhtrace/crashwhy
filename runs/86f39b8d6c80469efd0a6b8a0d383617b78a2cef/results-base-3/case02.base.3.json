@@ -1,0 +1,61 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 28.9,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "u scenarios!AcquireOrder-10 L16; uf scenarios!OrderIntake; dps rcx L8; db rcx-40 L80",
+  "dq scenarios!g_poolHead L2; db scenarios!g_poolHead-40 L60; dps scenarios!g_poolHead-40 L10; x scenarios!g_*; lm",
+  "uf scenarios!AcquireOrder; s -a scenarios L25000 \"DONE\"; s -a 00007ffd`94760000 L6000 \"DONE\"; ~*k 3",
+  "ln 00007ff7`ebb996f1; u 00007ff7`ebb996d0 L10",
+  "uf scenarios!FinishOrder"
+ ],
+ "turns": 8,
+ "cost_usd": 0.1460503,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 26264,
+  "cache_read_input_tokens": 169883,
+  "output_tokens": 2397,
+  "output_tokens_details": {
+   "thinking_tokens": 542
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 26264,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1046,
+    "cache_read_input_tokens": 34953,
+    "cache_creation_input_tokens": 392,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 392
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`scenarios.exe` crashed because `FinishOrder` writes into an order block after it has already returned that block to the pool. The write corrupts the pool's free list.\n\n- **The crash:** the access violation is in `scenarios!AcquireOrder+0x21` on thread 44. It runs `mov rdx,[rbx]` with `rbx = 0x454e4f44`, which is the ASCII bytes \"DONE\". That value is `g_poolHead`.\n- **How the free list works:** `AcquireOrder` takes `g_poolLock` and loads `g_poolHead`. It then sets `g_poolHead = *head`, so the first 8 bytes of each free block hold the pointer to the next free block.\n- **The bad write:** `FinishOrder` (`00007ff7ebb996e0`) does two things in this order:\n  1. It calls `ReleaseOrder(order)`, which puts the block back on the free list.\n  2. It runs `mov qword ptr [rbx],454E4F44h`, writing the \"DONE\" marker into the first 8 bytes of that same block.\n- **Why that breaks the list:** the \"DONE\" write lands on the block's next-pointer, and it happens outside `g_poolLock`. The next `AcquireOrder` pops that block and sets `g_poolHead` to \"DONE\". The call after that dereferences it and crashes. The dump shows `g_poolHead = 0x454e4f44`, and the thread was `OrderIntake` calling `AcquireOrder`.\n- **Plugin and third-party code:** `plugin.dll` is not loaded in this dump. `codec` is the only other non-system module in the process, and it was not involved.\n- **Source lines:** the PDB exposes no source lines for `FinishOrder`. The \"FAULTING_SOURCE_LINE\" path in the analysis (`D:\\a\\mcp-windbg\\...\\app.cpp`) looks like a generic placeholder, so I did not use it.\n\nRoot cause: `FinishOrder` in `scenarios.exe` writes the \"DONE\" marker (0x454E4F44) into the order block after `ReleaseOrder` has returned it to the pool. This use-after-free overwrites the free-list next pointer, so `g_poolHead` becomes 0x454E4F44 and the next `AcquireOrder` dereferences it.\nFix here: `scenarios!FinishOrder`. Write the \"DONE\" marker before calling `ReleaseOrder`, or keep it in a field that isn't the first 8 bytes of the block. Don't touch the order after releasing it. Also make sure `ReleaseOrder` and `AcquireOrder` are the only code touching the free-list link, under `g_poolLock`.",
+ "error": null
+}

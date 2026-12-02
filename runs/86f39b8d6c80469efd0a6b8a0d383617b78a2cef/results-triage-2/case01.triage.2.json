@@ -1,0 +1,62 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 47.9,
+ "tool_calls": 8,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "triage_threads",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".reload /f; lm; ub scenarios+0x90f1 L12; u scenarios+0x90f1 L10; dq scenarios+0x1ccd8 L2; db rcx L40; da rcx",
+  "db scenarios+0x1cc80 L80; x codec!*; s-a scenarios+0x1c000 L2000 \"DONE\"; ln poi(scenarios+0x1ccd0)",
+  "u scenarios+0x9c40 scenarios+0x9ca0; u scenarios+0xa0a0 L20; u codec!Codec_DecodeFrame L30",
+  "da 00007ffd`94762120; da 00007ffd`9476212d; s-d scenarios+0x9000 L2000 0x7ffd94761030; !address scenarios+0x1ccd8",
+  "s-a scenarios+0x20000 L5000 \"DONE\"; s-a scenarios+0x1c000 L1000 \"FABRIKAM\"; x scenarios!*; dps scenarios+0x21000 L40"
+ ],
+ "turns": 9,
+ "cost_usd": 0.13134610000000002,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 20752,
+  "cache_read_input_tokens": 164781,
+  "output_tokens": 3182,
+  "output_tokens_details": {
+   "thinking_tokens": 1213
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 20752,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1165,
+    "cache_read_input_tokens": 26470,
+    "cache_creation_input_tokens": 1699,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1699
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in our `scenarios.exe`. The free-list head was overwritten with the text \"DONE\", and I couldn't find what wrote it.\n\n**What the dump shows**\n- Thread 44 hit an access violation at `scenarios+0x90f1`, a `mov rdx,[rbx]` read.\n- That function (`scenarios+0x90d0`) pops a node off a global linked list. It takes the lock at `scenarios+0x1ccb0`, loads the list head from `scenarios+0x1ccd8`, then reads `[head]` to find the next node.\n- The head at `scenarios+0x1ccd8` holds `0x454e4f44`, which is the ASCII bytes `44 4f 4e 45`, \"DONE\". The head should be a node pointer or null, so the read faulted.\n- The lock is the same one the push routine (`scenarios+0xa0a0`) uses. Both paths take it correctly, so this isn't a locking race on the list itself.\n- All other threads are idle or in ordinary waits. No other thread is involved.\n- `codec.dll` is a third-party module. Its `Codec_DecodeFrame` writes a 21-byte `\"FABRIKAM-CODEC-FRAME:\"` header, the payload, then a NUL into the caller's buffer. It is a possible culprit, but I found no `FABRIKAM` header bytes next to the corrupted head, so I can't tie the \"DONE\" to it.\n- Our `scenarios` has no PDB, and the dump doesn't hold the module's data. I couldn't find the code that stores \"DONE\", so the writer is unconfirmed.\n\nRoot cause: Something wrote the 4-byte string \"DONE\" over the global free-list head at `scenarios+0x1ccd8`, probably a string or buffer write that ran past the end of the adjacent global at `scenarios+0x1ccd0`. The pop at `scenarios+0x90d0` then used it as a pointer and faulted at `scenarios+0x90f1` (read of 0x454e4f44).\n\nFix here: Find the code in `scenarios.exe` that writes \"DONE\" into the global next to `scenarios+0x1ccd8`, and bound it to its buffer. Look first at any `Codec_DecodeFrame` call whose output buffer is a small global, because it needs payload size + 22 bytes. Also rebuild with the `scenarios.pdb` so the writer can be named, and null-check the head in the pop at `scenarios+0x90d0`.",
+ "error": null
+}

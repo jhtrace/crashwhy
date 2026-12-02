@@ -1,0 +1,61 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 29.7,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "uf scenarios!AcquireOrder; uf scenarios!OrderIntake; .lines; ln rcx; dq rcx L4; ~* k 3",
+  "dq scenarios!g_poolHead L2; dps scenarios!g_poolLock-40 scenarios!g_poolHead+40; x scenarios!g_*; da 7ff7ebbaccd0; .ecxr; k",
+  "dt scenarios!Order; dq scenarios!g_orderSlots L20; .for (r $t0=0;@$t0<8;r $t0=@$t0+1) {}; s -a scenarios!g_orderSlots L2000 \"DONE\"; s -a 0x7ff7ebb90000 L25000 \"DONE\"",
+  "ln 7ff7ebb996f1; uf 7ff7ebb99680 L40; ub 7ff7ebb996f1 L8",
+  "uf scenarios!FinishOrder"
+ ],
+ "turns": 8,
+ "cost_usd": 0.1489503,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 26235,
+  "cache_read_input_tokens": 183043,
+  "output_tokens": 2567,
+  "output_tokens_details": {
+   "thinking_tokens": 702
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 26235,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 882,
+    "cache_read_input_tokens": 34866,
+    "cache_creation_input_tokens": 450,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 450
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-release on the order freelist in `scenarios.exe`. `plugin.dll` isn't loaded in the dump, and no third-party module is involved.\n\n**What happened**\n- Thread 44 faulted in `AcquireOrder` (app.cpp:636) at `mov rdx,[rbx]`. `rbx` was `0x454e4f44`, which is the ASCII text \"DONE\" (bytes 44 4f 4e 45).\n- `AcquireOrder` was called from `OrderIntake` (app.cpp:670). It pops the head of the freelist, `g_poolHead`, and sets `g_poolHead = head->next`. The next pointer is stored in the first 8 bytes of each `Order` slot (`state`).\n- `g_poolHead` itself holds `0x454e4f44`, so the freelist head is corrupted.\n- `FinishOrder` (app.cpp:651-653) calls `ReleaseOrder(order)`. That puts the slot back on the freelist and writes its next pointer into `order->state`. Then, at line 653, `FinishOrder` runs `*(uint64_t*)order = 'DONE'`, which writes the \"DONE\" status into that same word.\n- Once the slot is in the pool, that word is the freelist link. The write turns the link into `0x454e4f44`. That value becomes `g_poolHead` when the slot is popped, or a later node's next pointer. The next `AcquireOrder` then dereferences it.\n- The write also happens after the order has been released, with no lock held, so it races with other threads using the pool.\n\n**Fix:** In `FinishOrder`, write the \"DONE\" state before calling `ReleaseOrder`, and don't touch `order` afterwards. As a more robust design, keep the freelist link in a separate field from `state`, so a status write can never overwrite it.\n\nRoot cause: `FinishOrder` (app.cpp:653) writes \"DONE\" into `order->state` after `ReleaseOrder` has returned the slot to the pool. That word is the freelist next pointer, so the write corrupts the list. `AcquireOrder` then pops the bogus pointer `0x454e4f44` and crashes at app.cpp:636.\nFix here: `FinishOrder` in scenarios.exe (app.cpp:651-653). Set the state to \"DONE\" before `ReleaseOrder`, or remove the write after release. Ideally also give the freelist link its own field in `Order`.",
+ "error": null
+}

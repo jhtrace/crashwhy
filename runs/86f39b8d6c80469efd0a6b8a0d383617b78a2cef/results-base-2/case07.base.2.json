@@ -1,0 +1,55 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 17.7,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "~44s; !cs -l; !locks; ~*k",
+  "~44s; .frame 4; dv; u scenarios!ProcessJob; u scenarios!StopJobs; ~0s; .frame 4; dv"
+ ],
+ "turns": 5,
+ "cost_usd": 0.1206345,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 24914,
+  "cache_read_input_tokens": 88445,
+  "output_tokens": 1211,
+  "output_tokens_details": {
+   "thinking_tokens": 91
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 24914,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 640,
+    "cache_read_input_tokens": 32652,
+    "cache_creation_input_tokens": 1343,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1343
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Root cause: `StopJobs` in scenarios.exe takes `g_jobLock` and keeps it while it calls `WaitForThreadpoolWorkCallbacks`. Each queued `ProcessJob` callback needs that same lock, so the process deadlocks.\n\n- Thread 0 (main) is in `main` \u2192 `StopJobs+0x20`. The disassembly shows `EnterCriticalSection(&g_jobLock)` and then `WaitForThreadpoolWorkCallbacks(g_jobWork, FALSE)`. It never releases the lock before the wait.\n- Thread 44 is a threadpool worker running `ProcessJob`. It sleeps 200 ms, then calls `EnterCriticalSection(&g_jobLock)` at `ProcessJob+0x1c`. It is stuck in `RtlpWaitOnCriticalSection`.\n- The main thread is waiting for the callback to finish, and the callback is waiting for the lock the main thread holds. Neither can proceed, so the process hangs.\n- Every other thread is idle or in an unrelated wait, such as the `PollQueue` sleepers, the `CompletionLoop` waiters and the `WaitForShutdown` waiters. plugin.dll and third-party modules are not involved.\n- I didn't dump the critical section's owner field. The ownership comes from the `StopJobs` disassembly and the stacks. `!cs` failed because `RtlCriticalSectionList` was unreadable in this dump.\n\nFix here: In `scenarios!StopJobs` (it has no source line number in the dump), don't hold `g_jobLock` across `WaitForThreadpoolWorkCallbacks`. Call the wait first with no lock held, or release the lock before it, and take the lock only to touch shared state. `ProcessJob` still needs `g_jobLock` for `g_jobsDone`, so the wait must happen outside it.",
+ "error": null
+}

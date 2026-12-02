@@ -1,0 +1,61 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 28.1,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".ecxr; uf scenarios!AcquireOrder; ub scenarios!OrderIntake+0x1b; uf scenarios!OrderIntake; da 000000fd638ffa40; dps @rsp L10",
+  "x scenarios!g_pool*; dq scenarios!g_poolHead L2; db 00000244ed340b40 L40; s -a scenarios L25000 \"DONE\"; ~*k 3",
+  "ln 00007ff7ebb996f1; ub 00007ff7ebb996f1 L8; u 00007ff7ebb996f1-0x40 L12",
+  "uf scenarios!FinishOrder; ~28k; ~28 s; .frame /c 2; k",
+  "uf scenarios!ReleaseOrder; .cxr; .ecxr; !cs -s scenarios!g_poolLock"
+ ],
+ "turns": 8,
+ "cost_usd": 0.1447717,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 26168,
+  "cache_read_input_tokens": 176737,
+  "output_tokens": 2239,
+  "output_tokens_details": {
+   "thinking_tokens": 310
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 26168,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 897,
+    "cache_read_input_tokens": 33940,
+    "cache_creation_input_tokens": 1309,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1309
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free on the order pool's free list, and the cause is in our own code (scenarios.exe). plugin.dll isn't loaded in this dump, and no third-party module is involved.\n\n**What happened**\n- Thread 44 (`OrderIntake`) called `AcquireOrder`. That function takes `g_poolLock` and loads `g_poolHead`, then reads `[rbx]` to get the next free node. It faulted there at `scenarios!AcquireOrder+0x21` (`app.cpp:636`).\n- `g_poolHead` holds `0x454e4f44`, which is the ASCII text \"DONE\". That isn't a pointer, so the read hit invalid memory.\n- `FinishOrder` is the only code that writes that value. It calls `ReleaseOrder(order)`, which pushes the node onto the free list (`node->next = g_poolHead; g_poolHead = node`). It then writes `*(uint64*)order = 'DONE'` into the same node.\n- That write overwrites the node's `next` pointer after the node is already on the free list, and it happens outside `g_poolLock`. The node was the list head, so `g_poolHead` itself now points at a node whose `next` is \"DONE\".\n- The next `AcquireOrder` pops that node. It stores the garbage \"DONE\" value as the new head, and the call after it dereferences \"DONE\" and crashes.\n- A second problem: `AcquireOrder` has no empty-list check, so it would also crash on a null head. The crash also happens while thread 44 still holds `g_poolLock`, so it is never released. That only matters if the process survives the exception.\n\n**Fix**\n- In `FinishOrder`, do not write to the order after `ReleaseOrder`. Write the \"DONE\" marker before releasing it, and use a field other than the first 8 bytes, which are the free-list `next` pointer.\n- In `AcquireOrder`, handle an empty list by returning null or allocating a new node.\n- Release the lock with RAII (a lock guard) so an exception can't leave it held.\n\nRoot cause: `FinishOrder` writes the \"DONE\" marker (0x454e4f44) into an order after `ReleaseOrder` has returned it to the free list. That overwrites the node's `next` pointer, so `g_poolHead` becomes the bogus value \"DONE\", and the next `AcquireOrder` dereferences it and crashes.\nFix here: `scenarios!FinishOrder` (move the `*order = 'DONE'` write before `ReleaseOrder`, or write it to a field other than the first 8 bytes). Also add a null check on `g_poolHead` in `scenarios!AcquireOrder` (`app.cpp:636`).",
+ "error": null
+}
