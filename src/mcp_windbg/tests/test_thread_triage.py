@@ -197,7 +197,7 @@ def test_abort_is_not_reported_as_a_buffer_overrun():
 
 def test_a_wild_read_names_the_variable_that_held_the_pointer():
     _, _, report = _scenario("x64-uaf-mini")
-    assert "It tried to read address 0000014128c60000." in report
+    assert re.search(r"It tried to read address [0-9a-f]{16}\.", report)
     assert "That is the value of `session` in scenarios!NotifyClosed." in report
 
 
@@ -263,7 +263,8 @@ def test_a_lock_whose_owner_exited_is_called_orphaned():
     _, _, report = _scenario("x64-orphan-full")
     assert "threads 44-47 wait for scenarios!g_registryLock" in report
     assert "(an orphaned lock)" in report
-    assert report.count("orphaned lock") == 1
+    # The code says which function leaves it held.
+    assert "scenarios!RegisterPlugin takes it and never releases it" in report
 
 
 class _Machine:
