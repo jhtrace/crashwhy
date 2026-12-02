@@ -64,14 +64,27 @@ function Invoke-Hang($arch, $scenario, $threads) {
 }
 
 # Opaque scenario codes, so neither the file name nor argv tells the bug.
-foreach ($s in 'k1', 'k2', 'k3', 'k4', 'k5', 'k6') {
-    "crash $s"
-    Invoke-Crash 'x64' $s 'mini'
+if ($env:CASESET -eq 'hard') {
+    "crash k14 (race)"
+    Invoke-Crash 'x64' 'k14' 'mini'
+    "crash k15 (overrun)"
+    Invoke-Crash 'x64' 'k15' 'full'
+    "hang k12 400 (chain)"
+    Invoke-Hang 'x64' 'k12' 400
+    "hang k13 (starve)"
+    Invoke-Hang 'x64' 'k13' $null
+    "hang k9 (orphan, missed once in the first comparison)"
+    Invoke-Hang 'x64' 'k9' $null
+} else {
+    foreach ($s in 'k1', 'k2', 'k3', 'k4', 'k5', 'k6') {
+        "crash $s"
+        Invoke-Crash 'x64' $s 'mini'
+    }
+    foreach ($s in 'k7', 'k8', 'k9', 'k10', 'k11') {
+        "hang $s"
+        Invoke-Hang 'x64' $s $null
+    }
+    "hang k10 300"
+    Invoke-Hang 'x64' 'k10' 300
 }
-foreach ($s in 'k7', 'k8', 'k9', 'k10', 'k11') {
-    "hang $s"
-    Invoke-Hang 'x64' $s $null
-}
-"hang k10 300"
-Invoke-Hang 'x64' 'k10' 300
 Get-ChildItem $dumps | ForEach-Object { "{0,-40} {1,12}" -f $_.Name, $_.Length }

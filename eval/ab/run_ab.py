@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 PROMPT = """A Windows program crashed or stopped responding, and this dump was taken: {dump}
-The program's PDB is next to the dump. Open it with the windbg MCP tools (they run cdb.exe for you; you have no shell or file tools) and find the root cause.
+Any symbol files (PDB) the program has are next to the dump. Open it with the windbg MCP tools (they run cdb.exe for you; you have no shell or file tools) and find the root cause.
 Finish with a short answer in this form:
 - Kind: crash or hang
 - Threads: the thread(s) responsible

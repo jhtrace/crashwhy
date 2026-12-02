@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 NAMES = ["uaf", "heap", "overflow", "cppex", "nullcall", "abort", "hang", "spin", "orphan",
-         "deadlock3", "cvwait"]
+         "deadlock3", "cvwait", "chain", "starve", "race", "overrun"]
 src = Path("examples/thread-triage-scenarios.cpp").read_text(encoding="utf-8")
 src = re.sub(r"//[^\n]*", "", src)  # comments describe each bug
 for i, name in enumerate(NAMES, 1):

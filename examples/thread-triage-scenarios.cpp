@@ -21,6 +21,18 @@
 //   orphan     a thread exits while owning a critical section; 4 threads queue
 //   deadlock3  three threads, three critical sections, a cycle of three
 //   cvwait     workers wait on a condition variable nobody will signal; main joins them
+//
+// Harder ones, built so that the thread that shows the symptom is not the thread
+// with the bug, or the cause spans several kinds of synchronization:
+//
+//   chain      a three-way cycle through an SRW lock, an event and a critical section,
+//              among many readers queued on the SRW lock and a busy unrelated thread
+//   starve     every worker of a small pool runs a task that waits for another task
+//              queued to the same pool, so the queued tasks never run
+//   race       a reloader thread publishes nullptr while it rebuilds a shared config;
+//              a request thread crashes reading through it
+//   overrun    a packet builder writes past its heap block and stays alive; a janitor
+//              freeing the next block is where the heap notices
 
 #include <windows.h>
 
@@ -34,6 +46,10 @@
 #include <vector>
 #include <mutex>
 #include <condition_variable>
+#include <deque>
+#include <functional>
+#include <future>
+#include <memory>
 
 static HANDLE g_never;
 
@@ -64,6 +80,24 @@ static DWORD WINAPI WaitForShutdown(void*)
 
 static VOID CALLBACK OnTimer(PVOID, BOOLEAN) {}
 
+// A client session parked deep in a request: long, realistic stacks for big processes.
+static __declspec(noinline) int HandleFrame(int depth)
+{
+    volatile char frame[96];
+    frame[0] = static_cast<char>(depth);
+    if (depth > 0) {
+        int r = HandleFrame(depth - 1);
+        return r + frame[0];
+    }
+    WaitForSingleObject(g_never, INFINITE);
+    return frame[0];
+}
+
+static DWORD WINAPI ServeClient(void*)
+{
+    return static_cast<DWORD>(HandleFrame(18));
+}
+
 static void Spawn(LPTHREAD_START_ROUTINE routine, void* arg = nullptr)
 {
     HANDLE thread = CreateThread(nullptr, 0, routine, arg, 0, nullptr);
@@ -83,10 +117,11 @@ static void StartBackground(int total)
     HANDLE port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 0);
     int rest = total - pool;
     for (int i = 0; i < rest; ++i) {
-        switch (i % 3) {
+        switch (total > 100 ? i % 4 : i % 3) {
         case 0: Spawn(PollQueue); break;
         case 1: Spawn(CompletionLoop, port); break;
-        default: Spawn(WaitForShutdown); break;
+        case 2: Spawn(WaitForShutdown); break;
+        default: Spawn(ServeClient); break;
         }
     }
     HANDLE timer;
@@ -282,6 +317,176 @@ static void ConsumeQueue()
     g_queueReady.wait(lock);  // nobody notifies
 }
 
+// --- harder scenarios ----------------------------------------------------------------
+
+static SRWLOCK g_cacheLock = SRWLOCK_INIT;
+static CRITICAL_SECTION g_ioLock;
+static HANDLE g_journalDone;
+
+static DWORD WINAPI FlushCacheToDisk(void*)
+{
+    AcquireSRWLockExclusive(&g_cacheLock);
+    Sleep(200);
+    WaitForSingleObject(g_journalDone, INFINITE);  // waits for the journal while holding the cache
+    ReleaseSRWLockExclusive(&g_cacheLock);
+    return 0;
+}
+
+static DWORD WINAPI WriteJournal(void*)
+{
+    Sleep(100);
+    EnterCriticalSection(&g_ioLock);  // CompactSegments holds it
+    SetEvent(g_journalDone);
+    LeaveCriticalSection(&g_ioLock);
+    return 0;
+}
+
+static DWORD WINAPI CompactSegments(void*)
+{
+    EnterCriticalSection(&g_ioLock);
+    Sleep(300);
+    AcquireSRWLockShared(&g_cacheLock);  // FlushCacheToDisk holds it
+    ReleaseSRWLockShared(&g_cacheLock);
+    LeaveCriticalSection(&g_ioLock);
+    return 0;
+}
+
+static DWORD WINAPI ReadCache(void*)
+{
+    Sleep(400);
+    AcquireSRWLockShared(&g_cacheLock);
+    ReleaseSRWLockShared(&g_cacheLock);
+    return 0;
+}
+
+static DWORD WINAPI CompressBackups(void*)
+{
+    volatile unsigned long long x = 1;  // busy, unrelated to the hang
+    for (;;) {
+        x = x * 2862933555777941757ULL + 3037000493ULL;
+    }
+}
+
+class WorkQueue {
+public:
+    explicit WorkQueue(int n)
+    {
+        for (int i = 0; i < n; ++i) {
+            workers_.emplace_back([this] { Run(); });
+        }
+    }
+    std::future<int> Submit(std::function<int()> fn)
+    {
+        auto task = std::make_shared<std::packaged_task<int()>>(std::move(fn));
+        std::future<int> result = task->get_future();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            queue_.push_back([task] { (*task)(); });
+        }
+        ready_.notify_one();
+        return result;
+    }
+
+private:
+    void Run()
+    {
+        for (;;) {
+            std::function<void()> job;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                ready_.wait(lock, [this] { return !queue_.empty(); });
+                job = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            job();
+        }
+    }
+    std::mutex mutex_;
+    std::condition_variable ready_;
+    std::deque<std::function<void()>> queue_;
+    std::vector<std::thread> workers_;
+};
+
+static WorkQueue* g_pool;
+
+static __declspec(noinline) int LoadThumbnail(int page)
+{
+    return page * 2;
+}
+
+static __declspec(noinline) int RenderPage(int page)
+{
+    std::future<int> thumb = g_pool->Submit([page] { return LoadThumbnail(page); });
+    return thumb.get() + 1;  // waits on the same pool it runs on
+}
+
+struct Config {
+    int retries;
+    char name[32];
+    int timeoutMs;
+};
+static Config* volatile g_config;
+
+static __declspec(noinline) void ReloadConfig(int generation)
+{
+    Config* old = g_config;
+    g_config = nullptr;  // hide the config while it is rebuilt
+    Sleep(40);
+    Config* fresh = new Config{3, {}, 1000 + generation};
+    strcpy_s(fresh->name, "service");
+    g_config = fresh;
+    delete old;
+}
+
+static DWORD WINAPI ConfigWatcher(void*)
+{
+    for (int generation = 1;; ++generation) {
+        Sleep(5);
+        ReloadConfig(generation);
+    }
+}
+
+static __declspec(noinline) int HandleRequest(int id)
+{
+    return g_config->timeoutMs + id;
+}
+
+static DWORD WINAPI RequestLoop(void*)
+{
+    volatile int sink = 0;
+    for (int id = 0;; ++id) {
+        sink = sink + HandleRequest(id);
+        Sleep(1);
+    }
+}
+
+static HANDLE g_packetHeap;
+static char* g_packet;
+static char* g_entry;
+static HANDLE g_sent;
+
+static __declspec(noinline) void BuildPacket(const char* payload)
+{
+    strcpy(g_packet + 8, payload);  // the block holds 48 bytes; the payload is longer
+    WaitForSingleObject(g_sent, INFINITE);  // waits for the sender, still alive
+}
+
+static DWORD WINAPI PacketWriter(void*)
+{
+    BuildPacket("HELLO-FROM-PACKET-WRITER-THIS-PAYLOAD-IS-TOO-LONG-0123456789ABCDEF");
+    return 0;
+}
+
+static DWORD WINAPI CacheJanitor(void*)
+{
+    Sleep(300);
+    HeapFree(g_packetHeap, 0, g_entry);
+    for (int i = 0; i < 32; ++i) {
+        HeapFree(g_packetHeap, 0, HeapAlloc(g_packetHeap, 0, 48));
+    }
+    return 0;
+}
+
 static void Ready()
 {
     printf("READY %lu\n", GetCurrentProcessId());
@@ -334,6 +539,40 @@ int main(int argc, char** argv)
         Sleep(500);
         Ready();
         for (auto& w : workers) w.join();
+    }
+    else if (s == "chain") {
+        InitializeCriticalSection(&g_ioLock);
+        g_journalDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        Spawn(CompressBackups);
+        Spawn(FlushCacheToDisk);
+        Spawn(CompactSegments);
+        Spawn(WriteJournal);
+        for (int i = 0; i < 12; ++i) Spawn(ReadCache);
+        Sleep(1500);
+        Ready();
+    }
+    else if (s == "starve") {
+        g_pool = new WorkQueue(4);
+        std::vector<std::future<int>> pages;
+        for (int i = 0; i < 4; ++i) pages.push_back(g_pool->Submit([i] { return RenderPage(i); }));
+        Sleep(500);
+        Ready();
+        int total = 0;
+        for (auto& p : pages) total += p.get();
+        printf("%d\n", total);
+    }
+    else if (s == "race") {
+        g_config = new Config{3, {}, 1000};
+        Spawn(ConfigWatcher);
+        for (int i = 0; i < 3; ++i) Spawn(RequestLoop);
+    }
+    else if (s == "overrun") {
+        g_packetHeap = HeapCreate(0, 0, 0);
+        g_sent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        g_packet = static_cast<char*>(HeapAlloc(g_packetHeap, 0, 48));
+        g_entry = static_cast<char*>(HeapAlloc(g_packetHeap, 0, 48));
+        Spawn(PacketWriter);
+        Spawn(CacheJanitor);
     }
     else {
         fprintf(stderr, "unknown scenario %s\n", argv[1]);
