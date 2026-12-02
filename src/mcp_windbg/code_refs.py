@@ -859,6 +859,10 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
                             m = _DPS.match(line.strip())
                             if m and "!" in m.group(1):
                                 callee = _strip_offset(m.group(1))
+                    if action == "call" and callee:
+                        # No symbols for the caller: name the call by its
+                        # import slot, so it reads as a hand-off like any other.
+                        toucher.actions[toucher.actions.index(action)] = action = f"call {callee}"
                     toucher.calls[action] = (callee, args)
             if hit.source and action not in toucher.sources:
                 toucher.sources[action] = hit.source
