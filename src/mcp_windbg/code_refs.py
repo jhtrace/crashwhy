@@ -114,7 +114,9 @@ def parse_instructions(lines: Sequence[str]) -> List[Instruction]:
         line = raw.strip()
         header = _HEADER.match(line)
         if header and not _INSTR.match(line):
-            function = re.sub(r"\+0x[0-9a-f]+$", "", header.group(1), flags=re.IGNORECASE)
+            function = header.group(1)
+            if "!" in function:
+                function = re.sub(r"\+0x[0-9a-f]+$", "", function, flags=re.IGNORECASE)
             continue
         m = _INSTR.match(line)
         if m:
@@ -168,6 +170,9 @@ class Toucher:
     function: str
     actions: List[str] = field(default_factory=list)   # e.g. "enter", "write 0", "write", "read"
     threads: List[int] = field(default_factory=list)
+    #: Functions that call this one, with the threads inside them now.
+    callers: List[Tuple[str, List[int]]] = field(default_factory=list)
+    start: Optional[int] = None
 
 
 @dataclass
@@ -518,6 +523,7 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
                 toucher.actions.append(action)
             if module and begin is not None and end is not None:
                 ranges[name] = (begin, end)
+                toucher.start = module.start + begin
         for name, toucher in by_function.items():
             for t in threads:
                 for site in t.sites:
@@ -532,9 +538,68 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
                         if begin <= off[1] < end:
                             toucher.threads.append(t.index)
                             break
+        # Who calls a function that nulls the pointer: the writer may have
+        # returned (or been inlined) by the time the dump was written, but its
+        # caller is usually still on a stack.
+        if target.kind == "pointer":
+            for toucher in by_function.values():
+                if "write 0" in toucher.actions and toucher.start is not None:
+                    toucher.callers = callers_of(toucher.start)
         report = TargetReport(target, list(by_function.values()), bool(ranges_to_search()))
         _explain(report, event_index)
         return report
+
+    def function_of(address: int, header: Optional[str]) -> Tuple[str, Optional[Tuple[int, int]]]:
+        module = next((m for m in modules if m.start <= address < m.end), None)
+        begin = end = None
+        for line in run(f".fnent {address:x}"):
+            b = _FNENT_BEGIN.search(line)
+            e = _FNENT_END.search(line)
+            if b:
+                begin = _norm(b.group(1))
+            if e:
+                end = _norm(e.group(1))
+        if header and "!" in header:
+            name = header
+        elif module and begin is not None:
+            name = f"{module.name}+0x{begin:x}"
+        else:
+            name = header or f"{address:x}"
+        rng = (module.start + begin, module.start + end) if module and begin is not None and end is not None else None
+        return name, rng
+
+    def threads_in(name: str, rng: Optional[Tuple[int, int]]) -> List[int]:
+        inside = []
+        for t in threads:
+            for site in t.sites:
+                if "!" in site:
+                    if _strip_offset(site).lower() == name.lower():
+                        inside.append(t.index)
+                        break
+                    continue
+                off = _frame_offset(site)
+                module = next((m for m in modules if off and m.name.lower() == off[0]), None)
+                if off and rng and module and rng[0] <= module.start + off[1] < rng[1]:
+                    inside.append(t.index)
+                    break
+        return inside
+
+    def callers_of(start: int) -> List[Tuple[str, List[int]]]:
+        low = f"{start:016x}"[-8:]
+        found: List[Instruction] = []
+        for begin, size in ranges_to_search():
+            found.extend(h for h in parse_instructions(run(f"# *{low}* {begin:x} L?{size:x}"))
+                         if h.mnemonic in ("call", "jmp")
+                         and f"{start:016x}" in h.operands.replace("`", "").lower())
+        out: List[Tuple[str, List[int]]] = []
+        seen = set()
+        for hit in found[:6]:
+            name, rng = function_of(hit.address, hit.function)
+            if name in seen:
+                continue
+            seen.add(name)
+            out.append((name, threads_in(name, rng)))
+        return out
 
     # Search, then follow holders that are blocked themselves.
     for _ in range(4):
@@ -585,14 +650,31 @@ def _explain(report: TargetReport, event_index) -> None:
     facts = report.facts
     if target.kind == "pointer":
         writers = [t for t in report.touchers if any(a.startswith("write") for a in t.actions)]
+        writers.sort(key=lambda t: "write 0" not in t.actions)
         for w in writers:
+            if "write 0" not in w.actions:
+                facts.append(f"{w.function} also stores to it.")
+                continue
             inside = [i for i in w.threads if i != event_index]
-            what = "stores 0 (null) to it" if "write 0" in w.actions else "stores to it"
-            s, are = _plural(inside)
-            where = (f"; thread{s} {', '.join(map(str, inside))} {are} inside it now, so the "
-                     f"pointer can change while another thread reads it (a race)") if inside else ""
-            facts.append(f"{w.function} {what}{where}.")
-            report.holders.extend(inside)
+            via = [(name, [i for i in idx if i != event_index]) for name, idx in w.callers]
+            via = [(name, idx) for name, idx in via if idx]
+            text = f"{w.function} stores 0 (null) to it"
+            if inside:
+                s, are = _plural(inside)
+                text += f"; thread{s} {', '.join(map(str, inside))} {are} inside it now"
+            elif via:
+                parts = []
+                for name, idx in via:
+                    s, are = _plural(idx)
+                    parts.append(f"{name} (thread{s} {', '.join(map(str, idx))} {are} in it now)")
+                text += "; it is called from " + ", ".join(parts)
+            others = sorted({i for i in inside} | {i for _, idx in via for i in idx})
+            if others:
+                text += (". Another thread can null the pointer while this one reads it, with no "
+                         "lock between them: a race. The fix belongs where it is nulled, not only in "
+                         "a null check at the crash")
+                report.holders.extend(others)
+            facts.append(text + ".")
         if report.touchers and not writers:
             facts.append("No instruction in your modules stores to it directly; it may be set "
                          "through a pointer or by another module.")
@@ -605,7 +687,10 @@ def _explain(report: TargetReport, event_index) -> None:
         for t in leaky:
             facts.append(f"{t.function} takes it and never releases it in the same function: "
                          "it returns holding the lock, unless another function releases it.")
-        candidates = sorted({i for t in report.touchers if acquire in t.actions
+        # Through an import the dump cannot name, a call with the lock's
+        # address may be the acquire.
+        candidates = sorted({i for t in report.touchers
+                             if acquire in t.actions or "call" in t.actions
                              for i in t.threads if i not in waiters})
         report.holders.extend(candidates)
         if candidates:
