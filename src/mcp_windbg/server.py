@@ -619,6 +619,13 @@ def _create_server(
         analysis = session.send_command("!analyze -v", timeout=effective)
         results.append("### Crash Analysis\n```\n" + "\n".join(analysis) + "\n```\n\n")
         results.extend(_optional_sections(session, args, effective))
+        results.append(
+            "### Next\nRun `triage_threads` with this session_id before reading code by hand. "
+            "`!analyze` names only where the program failed; the triage also reads your code for "
+            "what led there (another thread that nulled the pointer, the copy that overran a heap "
+            "block, a cycle of locks and events, a lock never released) and names the source lines "
+            "to check.\n"
+        )
         return [TextContent(type="text", text="".join(results))]
 
     def _handle_open_cdb_remote(arguments, cdb_path, symbols_path, server_timeout, verbose, *, cleanup):

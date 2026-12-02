@@ -199,8 +199,14 @@ async def on_list_tools(ctx, params) -> ListToolsResult:
         Tool(
             name="triage_threads",
             description="""
-            Summarize every thread of a user-mode session (from open_cdb_dump or open_cdb_remote)
-            in one short report, instead of reading ~*k. Shows the faulting thread's stack at the
+            Find the likely cause of a crash or hang in a user-mode session (from open_cdb_dump or
+            open_cdb_remote). Run it right after opening any dump, crash or hang, before reading
+            code by hand: besides the stacks it reads your code for what led to the failure, which
+            !analyze and the crashing stack do not show (another thread that nulled the pointer a
+            crash read, the copy that overran a heap block, a cycle of threads waiting on locks and
+            events, a lock taken and never released, a thread pool whose workers all wait inside a
+            task), and opens with that cause and the source lines to check it against.
+            It also summarizes every thread in one short report, instead of reading ~*k. Shows the faulting thread's stack at the
             exception first, collapses threads with identical stacks into one entry with a count,
             classifies each group (idle thread pool, sleeping, waiting on a critical section or
             SRW lock, running in your code), joins critical section owners from !locks to the
