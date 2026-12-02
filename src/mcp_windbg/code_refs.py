@@ -457,13 +457,19 @@ def _plain_name(symbol: str) -> str:
     return name
 
 
+_MEM_RELEASE = 0x8000
+
+
 def call_arguments(instrs: Sequence[Instruction]) -> Dict[int, int]:
     """Constant arguments set before the call that ends ``instrs``: index (1-4) -> value."""
     out: Dict[int, int] = {}
     for n, family in enumerate(_ARGS, 1):
         for ins in reversed(instrs[:-1]):
             if _writes_register(ins, family):
-                if ins.mnemonic == "mov":
+                parts = [p.strip().lower() for p in ins.operands.split(",")]
+                if ins.mnemonic == "xor" and len(parts) == 2 and parts[0] == parts[1]:
+                    out[n] = 0
+                elif ins.mnemonic == "mov":
                     value = ins.operands.split(",", 1)[1].strip().lower()
                     m = re.fullmatch(r"([0-9a-f]+)h?", value)
                     if m:
@@ -828,6 +834,14 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
         for n, hit in enumerate(hits):
             after = parse_instructions(detail.get(f"u{n}", []))[1:]
             action = _classify_hit(hit, after, target.address, action_of)
+            if action == "call" and target.kind == "pointer":
+                # With no name for the import (a minidump without the import
+                # table), the arguments still tell VirtualFree(p, 0, MEM_RELEASE).
+                call = next((i for i in after if i.mnemonic == "call"), None)
+                if call is not None:
+                    args = call_arguments(parse_instructions(run(f"ub {call.address:x} L8")) + [call])
+                    if args.get(2) == 0 and args.get(3) == _MEM_RELEASE:
+                        action = "free"
             if action == "read" and target.kind == "buffer":
                 # A buffer handed to a call as a later argument can sit a
                 # dozen instructions before the call.
