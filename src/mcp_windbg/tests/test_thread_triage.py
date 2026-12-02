@@ -509,3 +509,11 @@ def test_the_hard_cases_open_with_their_cause(name):
     top = report.split("### Most likely cause", 1)[1].split("\n###", 1)[0]
     for text in _LIKELY[name]:
         assert text in top, (name, text, top)
+
+
+def test_unloaded_modules_are_read_apart_from_loaded_ones():
+    lines = ["start             end                 module name",
+             "00007ff6`5db20000 00007ff6`5db42000   scenarios  D:\\cases\\scenarios.exe",
+             "", "Unloaded modules:", "00007ffd`dac50000 00007ffd`dac5d000   plugin.dll"]
+    assert thread_triage.parse_unloaded(lines) == [("plugin.dll", 0x7FFDDAC50000, 0x7FFDDAC5D000)]
+    assert list(thread_triage.parse_modules(lines)) == ["scenarios"]

@@ -166,3 +166,74 @@ def test_a_pool_waiting_for_work_in_its_own_loop_is_not_a_stall():
     worker = ["msvcp140!_Cnd_wait", "scenarios+0x803c", "scenarios+0x94bc", "scenarios+0x4da3", "ucrtbase!thread_start"]
     threads = [c.ThreadView(i, worker, "cv_wait") for i in (44, 45)]
     assert c.find_pool_stalls(lambda cmd: [], threads, lambda s: s.startswith("scenarios")) == []
+
+
+def test_a_virtual_call_through_a_global_object_leads_back_to_the_global():
+    before = c.parse_instructions([
+        "scenarios!TouchSession [D:\\a\\build\\app.cpp @ 598]:",
+        "00007ff6`5db2a960 488b0de9120100  mov     rcx,qword ptr [scenarios!g_userSession (00007ff6`5db3bc50)]",
+        "00007ff6`5db2a967 488b01          mov     rax,qword ptr [rcx]",
+    ])
+    at = c.parse_instructions(["00007ff6`5db2a96a 48ff6008        jmp     qword ptr [rax+8]"])
+    assert c.decode_fault_chain(before, at) == (0x7FF65DB3BC50, "scenarios!g_userSession", 1)
+
+
+def test_deleting_through_the_virtual_destructor_is_a_free():
+    hit, *after = c.parse_instructions([
+        "00007ff6`5db2a940 488b0d09130100  mov     rcx,qword ptr [scenarios!g_userSession (00007ff6`5db3bc50)]",
+        "00007ff6`5db2a947 4885c9          test    rcx,rcx",
+        "00007ff6`5db2a94a 740b            je      scenarios!CloseSession+0x17 (00007ff6`5db2a957)",
+        "00007ff6`5db2a94c 488b01          mov     rax,qword ptr [rcx]",
+        "00007ff6`5db2a94f ba01000000      mov     edx,1",
+        "00007ff6`5db2a954 48ff20          jmp     qword ptr [rax]",
+    ])
+    assert c._classify_hit(hit, after, 0x7FF65DB3BC50, lambda t: None) == "free"
+    release = c.parse_instructions([
+        "00007ff6`5db2a9a0 488b0da1120100  mov     rcx,qword ptr [scenarios!g_scratch (00007ff6`5db3bc48)]",
+        "00007ff6`5db2a9a7 33d2            xor     edx,edx",
+        "00007ff6`5db2a9a9 41b800800000    mov     r8d,8000h",
+        "00007ff6`5db2a9af 48ff25ca350100  jmp     qword ptr [scenarios!_imp_VirtualFree (00007ff6`5db3df80)]",
+    ])
+    assert c._classify_hit(release[0], release[1:], 0x7FF65DB3BC48,
+                           lambda t: c._API.get(c.api_name(t))) == "free"
+
+
+def test_the_global_a_caller_handed_to_another_module_is_found():
+    before = c.parse_instructions([
+        "scenarios!UploadChunk [D:\\a\\build\\app.cpp @ 565]:",
+        "00007ff6`5db2a980 4883ec28        sub     rsp,28h",
+        "00007ff6`5db2a984 488b0dbd120100  mov     rcx,qword ptr [scenarios!g_scratch (00007ff6`5db3bc48)]",
+        "00007ff6`5db2a98b ba00100000      mov     edx,1000h",
+        "00007ff6`5db2a990 ff154a3e0100    call    qword ptr [scenarios!_imp_Codec_Checksum (00007ff6`5db3e7e0)]",
+    ])
+    assert c.decode_passed_global(before) == (0x7FF65DB3BC48, "scenarios!g_scratch", "Codec_Checksum")
+
+
+def test_a_redirected_import_on_the_crashing_stack_is_found():
+    outputs = {
+        "ub scenarios!OpenLog+0x38 L1": [
+            "00007ff6`5db299d2 ff15f8460100    call    qword ptr [scenarios!_imp_CreateFileW (00007ff6`5db3e0d0)]"],
+        "dps 7ff65db3e0d0 L1": ["00007ff6`5db3e0d0  00007ffd`e0a51000 shield+0x1000"],
+    }
+    modules = c.parse_module_ranges(["00007ffd`e0a50000 00007ffd`e0a57000   shield   (export symbols)"])
+    hooks = c.find_import_hooks(outputs.get, ["ucrtbase!wcslen+0x10", "shield+0x1022", "scenarios!OpenLog+0x38"],
+                                lambda s: s.startswith("scenarios"), ["shield"], modules)
+    assert hooks == [("scenarios!OpenLog", "CreateFileW", "shield+0x1000")]
+
+
+def test_freeing_what_a_global_points_to_reads_as_use_after_free():
+    target = c.Target(0x1BC50, "scenarios!g_userSession", "pointer", "why", [44])
+    reader = c.Toucher("scenarios!TouchSession", ["read"], [44], sources={"read": "app.cpp:598"})
+    freer = c.Toucher("scenarios!CloseSession", ["free"], [], sources={"free": "app.cpp:587"},
+                      callers=[("scenarios!SessionCleanup", [])])
+    report = c.TargetReport(target, [reader, freer], True)
+    c._explain(report, 44, null_fault=False)
+    assert report.summary.startswith("Use after free: thread 44")
+    assert "scenarios!CloseSession frees what it points to (app.cpp:587)" in report.summary
+    assert "the thread that ran it has finished" in report.summary
+
+
+def test_module_ranges_leave_out_unloaded_modules():
+    lines = ["00007ff6`5db20000 00007ff6`5db42000   scenarios C (private pdb symbols)  d:\\x.pdb",
+             "", "Unloaded modules:", "00007ffd`dac50000 00007ffd`dac5d000   plugin.dll"]
+    assert [m.name for m in c.parse_module_ranges(lines)] == ["scenarios"]
