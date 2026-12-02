@@ -1,0 +1,48 @@
+## Thread triage: 50 threads, 7 groups, 27 idle
+Your modules (frames marked `>`): scenarios
+- scenarios: built Wed Dec  2 00:46:48 2026 (6B0F6A78), D:\a\mcp-windbg\mcp-windbg\out\x64\scenarios.exe
+
+### Who else touches it, from the code
+- `scenarios!g_statsLock`: the critical section these threads wait for; threads 45-49 are on it.
+  - scenarios!ReadStats: enter, leave (threads 45-49 inside now)
+  - scenarios!RecomputeStats: enter (thread 44 inside now)
+  - scenarios!main: init (thread 0 inside now)
+  - scenarios!RecomputeStats takes it and never releases it in the same function: it returns holding the lock, unless another function releases it.
+  - Thread 44 is inside a function that takes it and not waiting for it: the likely holder.
+
+### Threads worth a look, most suspicious first
+1. 1 thread (44): running in your code, 5640 ms user CPU
+   - could release critical section scenarios!g_statsLock that threads 45-49 wait for: it is inside code that takes or signals it (read from the code, see below)
+   - thread 44 owns critical section scenarios!g_statsLock
+    > scenarios!RecomputeStats  (D:\a\mcp-windbg\mcp-windbg\eval\scenarios.cpp:237)
+          void * __formal = 0x00000000`00000000
+          unsigned int64 x = 0xad213a78`97849a99
+      kernel32!BaseThreadInitThunk
+      ntdll!RtlUserThreadStart
+2. 5 threads (45-49): waiting to enter a critical section
+   - threads 45-49 wait for scenarios!g_statsLock, owned by thread 44
+      ntdll!NtWaitForAlertByThreadId
+      ntdll!RtlpWaitOnCriticalSection
+      ntdll!RtlpEnterCriticalSectionContended
+      ntdll!RtlEnterCriticalSection
+    > scenarios!ReadStats  (D:\a\mcp-windbg\mcp-windbg\eval\scenarios.cpp:245)
+          void * __formal = 0x00000000`00000000
+      kernel32!BaseThreadInitThunk
+      ntdll!RtlUserThreadStart
+
+### Ordinary waits, one line each
+- 5 x waiting on a handle or event in scenarios!WaitForShutdown (D:\a\mcp-windbg\mcp-windbg\eval\scenarios.cpp:62) (30, 33, 36, 39, 42)
+- 6 x sleeping in scenarios!PollQueue (D:\a\mcp-windbg\mcp-windbg\eval\scenarios.cpp:45) (28, 31, 34, 37, 40, 43)
+- 5 x waiting for I/O completion in scenarios!CompletionLoop (D:\a\mcp-windbg\mcp-windbg\eval\scenarios.cpp:55) (29, 32, 35, 38, 41)
+- 1 x sleeping in scenarios!main (D:\a\mcp-windbg\mcp-windbg\eval\scenarios.cpp:343) (0)
+
+### Idle, collapsed
+- 27 x idle thread pool worker: ntdll!NtWaitForWorkViaWorkerFactory ... ntdll!TppWorkerThread (1-27)
+
+### Limits of this summary
+- No exception in this dump: it was taken from outside while the process ran (the last event is the debugger's wake-up). Treating it as a hang or snapshot dump; every thread, the main one included, is ranked like the others.
+
+### Next commands
+- `!cs -s 7ff61ee3f590` - scenarios!g_statsLock and its owner, thread 44
+- `~44s; kP` - running in your code (thread 44), with parameter values
+- `~45s; kP` - waiting to enter a critical section (thread 45), with parameter values
