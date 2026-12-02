@@ -1,0 +1,54 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 30.9,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "triage_threads",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "!address 000002245d510000; !address 000002245d50f000; dq scenarios+0x1bc48 L2; ub scenarios+0xa9a6 L12; u scenarios+0xded0 L20"
+ ],
+ "turns": 5,
+ "cost_usd": 0.0812718,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 14873,
+  "cache_read_input_tokens": 70358,
+  "output_tokens": 1472,
+  "output_tokens_details": {
+   "thinking_tokens": 197
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 14873,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 924,
+    "cache_read_input_tokens": 18355,
+    "cache_creation_input_tokens": 3935,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3935
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a read of freed memory. `scenarios.exe` passed a dangling buffer pointer to `codec.dll`, and `codec.dll` faulted when it read it.\n\n**What the dump shows**\n- Thread 44 (tid 214c) took an access violation (c0000005) at `codec!Codec_Checksum+0x10`. The instruction was `movzx r9d, byte ptr [rcx+r8]`, a read of the very first byte (`r8` = 0) at `0x000002245d510000`.\n- Our `scenarios.exe` called the checksum from the code at `scenarios+0xa990`, which was reached from thread 44's start routine at `scenarios+0xa9d9`. That code loads a global pointer from `scenarios+0x1bc48` into `rcx`, sets `edx` to 0x1000, and calls `Codec_Checksum`.\n- The global still holds `0x000002245d510000`. That address is page-aligned and has no memory behind it in the dump, so the 4 KB buffer was freed or decommitted while the global still pointed at it.\n- The codec only received the pointer and a length, so it isn't at fault.\n- `scenarios+0xded0` also stores to this global, and `scenarios+0x9eb0` calls the codec with it too. Neither shows how the buffer was released.\n- Every other thread is idle or in an ordinary wait, so this is not a deadlock or a hang.\n\nI could not tie the free to a specific line. `scenarios.exe` has no symbols, and the dump doesn't record who released the buffer. The code at `scenarios+0xded0` is the first place to check. The checksum thread is racing with whatever frees the buffer, or it runs after the buffer is already gone.\n\nRoot cause: `scenarios.exe` still held a global buffer pointer (`scenarios+0x1bc48`) after the memory behind it was freed. The checksum thread (`scenarios+0xa990`) then passed it to `codec!Codec_Checksum`, which read the unmapped page: a use-after-free with no synchronization or null-out.\n\nFix here: the code in `scenarios.exe` that owns and releases the buffer behind `scenarios+0x1bc48` (start with the store at `scenarios+0xded0` and the call sites at `scenarios+0x9eb0` and `scenarios+0xa990`). Don't free it while the checksum thread can still use it, and clear or guard the global under a lock or refcount. No change is needed in `codec.dll`.",
+ "error": null
+}

@@ -1,0 +1,54 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 26.9,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "triage_threads",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "!address 000002245d510000; dq scenarios+0x1bc48 L2; ub scenarios+0xa9a6 L12; u codec!Codec_Checksum L12"
+ ],
+ "turns": 5,
+ "cost_usd": 0.0747091,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 13677,
+  "cache_read_input_tokens": 69071,
+  "output_tokens": 1307,
+  "output_tokens_details": {
+   "thinking_tokens": 140
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 13677,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 840,
+    "cache_read_input_tokens": 17914,
+    "cache_creation_input_tokens": 3180,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3180
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free of a 4096-byte buffer. `codec.dll` only reports it, because our code gave it a stale pointer.\n\n- **Crash site:** Thread 44 (tid 214c) took an access violation in `codec!Codec_Checksum+0x10`. It was reading the first byte (index r8 = 0) of its buffer at `000002245d510000`. Nothing is mapped at that address in the dump.\n- **Caller:** `Codec_Checksum` is a plain FNV-1a hash over `(buf, len)`. It was called from `scenarios+0xa990`, which loads the global pointer at `scenarios+0x1bc48` and passes it with length `0x1000`. The call is `Codec_Checksum(g_buf, 0x1000)`, and `codec.dll` did nothing wrong.\n- **Stale pointer:** The global `scenarios+0x1bc48` still holds `000002245d510000`, so the buffer was freed or unmapped without the global being cleared. Thread 44 then read it anyway.\n- **Other users of the global:** `scenarios+0xded0` stores to it (the main thread, thread 0, is in that function). `scenarios+0x9eb0` also calls with it.\n- **Limits of this analysis:** `scenarios.exe` has no symbols, so I couldn't map these offsets to source lines or find the exact free site. The worker thread has no synchronization with whichever code frees or replaces the buffer.\n\nRoot cause: `scenarios.exe` has a use-after-free on a global 4 KB buffer pointer (`scenarios+0x1bc48`). One thread frees the buffer, or replaces it, in the code around `scenarios+0xded0`. Worker thread 44 (`scenarios+0xa990`/`0xa9a6`) still reads the old pointer, and `codec!Codec_Checksum` faults on the unmapped memory.\n\nFix here: In our code, not `codec.dll`. Look at the function at `scenarios+0xded0` that writes the global, and at the free of that buffer. Clear the pointer under a lock or atomically when freeing it. Make the reader at `scenarios+0xa990` (and `0x9eb0`) take the same lock, or hold a reference or its own copy, for the whole `Codec_Checksum` call. Also check for null before calling.",
+ "error": null
+}

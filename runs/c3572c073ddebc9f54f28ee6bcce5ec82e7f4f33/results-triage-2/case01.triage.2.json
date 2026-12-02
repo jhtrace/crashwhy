@@ -1,0 +1,56 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 25.2,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "triage_threads",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "!address 000002245d510000; dq scenarios+0x1bc48 L2; !address poi(scenarios+0x1bc48); ub scenarios+0xa9a6 L12; lm m scenarios",
+  "u scenarios+0xded0 L20; u scenarios+0x9eb0 L16; x scenarios!*; ~0k"
+ ],
+ "turns": 6,
+ "cost_usd": 0.089987,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 16149,
+  "cache_read_input_tokens": 91630,
+  "output_tokens": 1620,
+  "output_tokens_details": {
+   "thinking_tokens": 254
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 16149,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 870,
+    "cache_read_input_tokens": 21277,
+    "cache_creation_input_tokens": 2289,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2289
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've found the likely cause, so I'm writing it up now. `scenarios+0x9eb0` calls `VirtualFree(ptr, 0, MEM_RELEASE)`, and the crashing thread was still reading the same buffer.\n\n**What happened**\n- Thread 44 crashed with an access violation in `codec!Codec_Checksum+0x10`. It was reading address `0x2245d510000`, which is no longer mapped. The call came from a worker thread in `scenarios.exe`: `scenarios+0xa990` calls `Codec_Checksum(g_buf, 0x1000)`.\n- `g_buf` is a global at `scenarios+0x1bc48`. It still holds `0x2245d510000`.\n- Another function, `scenarios+0x9eb0`, loads that same global and tail-calls `VirtualFree(g_buf, 0, MEM_RELEASE)` (`0x8000`). I read this from the disassembly, since there are no PDBs for `scenarios.exe`. It doesn't set the global to NULL afterwards, and nothing in the code I read synchronizes it with the checksum thread.\n- The pages are gone but the pointer is still in the global. The checksum thread then reads the freed buffer, which is a use-after-free. `codec.dll` only received the stale pointer and read from it as asked.\n\nI didn't see the free actually run, and thread 0 (sleeping in `scenarios+0xec39`) is the likely caller. Treat that as an inference from the code, not something I observed.\n\nRoot cause: Our `scenarios.exe` releases the shared buffer `g_buf` (`scenarios+0x1bc48`) with `VirtualFree` in `scenarios+0x9eb0`. It leaves the global pointing at the freed memory, so the worker thread's `Codec_Checksum(g_buf, 0x1000)` call at `scenarios+0xa990` reads unmapped memory.\n\nFix here: In `scenarios.exe`, at the free in `scenarios+0x9eb0` and the checksum caller in `scenarios+0xa990`, make the release thread-safe. Stop or join the checksum thread before freeing, or guard both with a lock or refcount. Then set `g_buf = NULL` after freeing, and have the caller check for NULL before calling `Codec_Checksum`. `codec.dll` needs no change.",
+ "error": null
+}
