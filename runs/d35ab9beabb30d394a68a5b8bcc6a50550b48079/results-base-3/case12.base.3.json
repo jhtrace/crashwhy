@@ -1,0 +1,55 @@
+{
+ "case": "case12",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 16.9,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "~*k 6",
+  "x scenarios!*RenderPage*; x scenarios!WorkQueue*"
+ ],
+ "turns": 5,
+ "cost_usd": 0.13082729999999998,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 27452,
+  "cache_read_input_tokens": 56693,
+  "output_tokens": 1533,
+  "output_tokens_details": {
+   "thinking_tokens": 202
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 27452,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 972,
+    "cache_read_input_tokens": 20765,
+    "cache_creation_input_tokens": 15769,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 15769
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The process hung because of a thread-pool deadlock. It was not a crash.\n\n**Evidence**\n- The exception code 80000007 is only the debugger wake-up, so the dump was taken from a hung process.\n- The main thread (0) is blocked in `main` \u2192 `std::future<int>::get` \u2192 `_Cnd_wait`. It is waiting for a result from a `WorkQueue` task.\n- `WorkQueue` has four worker threads (44, 45, 46 and 47). All four are stuck in `std::condition_variable::wait` \u2192 `_Cnd_wait`, at the same return address `scenarios+0x...fac8e` in `_Associated_state<int>::_Get_value`.\n- Thread 44's full stack is `WorkQueue::Run` \u2192 `_Packaged_state::_Call_immediate` \u2192 `RenderPage` \u2192 `future::get` \u2192 `_Cnd_wait`. The `RenderPage` task is blocking on a future inside a worker.\n- I only printed six frames for threads 45\u201347. I took them to be the same `RenderPage` wait because their `_Cnd_wait` return address matches thread 44's. I did not check their full stacks.\n- No idle worker is left to run the work that `RenderPage` is waiting for. The other threads are unrelated: the system thread-pool workers are idle, and the `PollQueue`, `CompletionLoop` and `WaitForShutdown` threads are just sleeping or waiting.\n\n**Why it happens**\n- `RenderPage` runs as a task on the fixed-size `WorkQueue`. It submits further work to the same queue and then blocks on `future::get()`.\n- Once four `RenderPage` tasks are running, they hold all four workers. Their child tasks sit in the queue and nothing can run them.\n- Each worker waits on a task that can't start until a worker frees up, and the main thread waits on those workers. This is classic thread-pool starvation.\n\nRoot cause: `RenderPage` tasks run on the fixed-size (4-thread) `WorkQueue` and block on `future::get()` for sub-tasks submitted to that same queue. When all 4 workers are in `RenderPage`, the sub-tasks never run, so the workers and the main thread wait forever.\n\nFix here: `scenarios!RenderPage` (called from `WorkQueue::Run`, with the `future::get` in `main`). Don't block inside a worker on work queued to the same pool. Run the sub-work inline in `RenderPage`, use a separate pool for it, or make the code continuation-based. Alternatively, have `WorkQueue::Run` or `get` help drain the queue while it waits.",
+ "error": null
+}

@@ -1,0 +1,51 @@
+{
+ "case": "case12",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 14.5,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "triage_threads"
+ ],
+ "commands": [],
+ "turns": 4,
+ "cost_usd": 0.058451499999999997,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 11091,
+  "cache_read_input_tokens": 53875,
+  "output_tokens": 868,
+  "output_tokens_details": {
+   "thinking_tokens": 0
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 11091,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 540,
+    "cache_read_input_tokens": 17706,
+    "cache_creation_input_tokens": 2464,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2464
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The hang is thread-pool starvation, a self-deadlock in `WorkQueue`. I didn't open the source. The triage output shows the call chain and the line numbers.\n\n- Threads 44\u201347 are all four workers of the `WorkQueue` pool. Each is running `WorkQueue::Run`, which runs a packaged task that calls `RenderPage`. `RenderPage` (app.cpp:420) calls `std::future<int>::get()` and blocks on a condition variable.\n- None of the four workers is free to take new work. If the future that `RenderPage` waits on comes from a task queued to this same pool, that task can never start, so the wait never ends.\n- The main thread (thread 0) is blocked in `future.get()` at app.cpp:561, waiting on the queued work. The whole program is therefore stuck.\n- The dump has no exception. It is a hang snapshot taken from outside the process, and the wake-up code 0x80000007 is just the debugger attaching.\n\nRoot cause: Thread-pool starvation deadlock. All 4 `WorkQueue` workers run `RenderPage` tasks that block in `future::get()` (app.cpp:420) on sub-tasks queued to the same pool. Those sub-tasks can't run, and main is waiting on the result at app.cpp:561.\n\nFix here: `RenderPage` at app.cpp:420. Stop blocking a pool worker on a future from the same pool. Either run the sub-work inline, chain it as a continuation, or submit it to a separate pool. Alternatively, make the pool grow, or cap the number of in-flight `RenderPage` tasks below the worker count.",
+ "error": null
+}

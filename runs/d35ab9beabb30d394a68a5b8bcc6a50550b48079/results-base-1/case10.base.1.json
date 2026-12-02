@@ -1,0 +1,63 @@
+{
+ "case": "case10",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 44.8,
+ "tool_calls": 8,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "!uniqstack",
+  "~2k 4; ~100k 4; ~243k 4; ~300k 4; ~419k 4; ~403k 6; ~409k 6; ~244k 3",
+  "u scenarios+0x8f50 L12; u scenarios+0x8f70 L16; u scenarios+0x9dd0 L16; u scenarios+0x8cb0 L20",
+  "dq scenarios+0x1ab58 L1; !cs scenarios+0x1aba8; u scenarios+0x9da0 L12; u scenarios+0x89d0 L10; u scenarios+0x8930 L12",
+  "dps scenarios+0x1d0e0 L4; dps scenarios+0x1d098 L2; u scenarios+0x1721 L8; ub scenarios+0xd5ec L8; !locks",
+  "u scenarios+0x8ff0 L30; u scenarios+0x8900 L10"
+ ],
+ "turns": 9,
+ "cost_usd": 0.23185190000000003,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 41834,
+  "cache_read_input_tokens": 293159,
+  "output_tokens": 3516,
+  "output_tokens_details": {
+   "thinking_tokens": 1141
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 41834,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1466,
+    "cache_read_input_tokens": 48848,
+    "cache_creation_input_tokens": 2068,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2068
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The process is hung, not crashed. The dump shows several separate problems, and I could not fully pin down which one caused the user-visible hang. There was no PDB, so everything below comes from raw `scenarios.exe` offsets. The globals and import table aren't in the dump, so I couldn't read the lock owners directly.\n\n**What the threads are doing (420 in total)**\n- **Main thread (0):** it starts the worker threads and then sleeps. Its start function is at `+0x1721` and it calls `Sleep` from `+0xd5ec`. The sleep is not the fault.\n- **About 240 threads:** idle thread-pool workers (`TppWorkerThread`). They are harmless but show a lot of threads being created.\n- **Lock waiters on `+0x1ab58`:** many threads (for example 408, 409 and 419) are blocked in `RtlAcquireSRWLockShared` at `+0x8f8c`. A shared acquire only blocks if the lock is held or queued for exclusive access. No live thread is shown holding it exclusively, so it was likely acquired exclusively and never released.\n- **Critical-section deadlock on `+0x1aba8`:**\n  - Thread 406 (`+0x8930`) takes the critical section, then waits on the SRW lock at `+0x1ab58`, so it holds the critical section indefinitely.\n  - Thread 407 (`+0x9dd0`) is blocked on that critical section.\n- **Two threads that never finish:**\n  - Thread 404 (`+0x89d0`) runs a loop with no exit condition, so it burns CPU forever.\n  - The function at `+0x9030` takes the critical section at `+0x1aa90` and then enters the same kind of infinite loop. Anything else that needs that critical section would block forever.\n- **Wait on a handle that is never signalled:** threads 246 and 405 wait on the handle at `+0x1aa60` with an infinite timeout.\n- **Runaway recursion:** thread 247 recurses at `+0x8cc0`. It uses about 0x90 bytes of stack per level and waits on the same handle at the bottom.\n\n**Root cause:** Threads take locks in an inconsistent order and never release them. One thread holds the critical section at `+0x1aba8` while waiting on the SRW lock at `+0x1ab58`. That SRW lock is never released, because its holder is stuck or has gone. Other threads then block forever behind the critical section and the lock. The infinite-loop worker threads, which hold a lock or never exit, add to the hang.\n\n**Fix here:** Rebuild `scenarios.exe` with PDBs and fix the lock handling around the functions at `scenarios+0x8930` and `scenarios+0x8f70`, and the critical section at `+0x1aba8` and SRW lock at `+0x1ab58`. Always take the locks in the same order, release them on every path, and don't hold a lock across a wait or an unbounded loop. Also give the loop at `+0x89d0` and the loop at `+0x9030` an exit condition. With symbols, `!locks` and `dps` on the globals would confirm which thread holds the SRW lock.\n\nRoot cause: Lock-ordering deadlock in `scenarios.exe`. A thread holds the critical section at `+0x1aba8` while waiting on the SRW lock at `+0x1ab58`, and nothing ever releases that lock. Other threads block forever behind them, and loops with no exit hold further locks.\nFix here: `scenarios+0x8930` and `scenarios+0x8f70`, which take the critical section and SRW lock in inconsistent order. Use one lock order, always release the locks, and remove the infinite loops at `+0x89d0` and `+0x9030`.",
+ "error": null
+}

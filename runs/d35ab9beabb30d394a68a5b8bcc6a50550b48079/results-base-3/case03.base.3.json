@@ -1,0 +1,53 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 17.9,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "~*k 12"
+ ],
+ "turns": 4,
+ "cost_usd": 0.1259089,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 27176,
+  "cache_read_input_tokens": 55849,
+  "output_tokens": 1160,
+  "output_tokens_details": {
+   "thinking_tokens": 65
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 27176,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 755,
+    "cache_read_input_tokens": 20327,
+    "cache_creation_input_tokens": 15931,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 15931
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "This is a hang. It is a thread-pool deadlock: every worker thread is blocked waiting on work that only another worker could run.\n\n**What the dump shows**\n- Main thread 0 is blocked in `main+0x8e8` \u2192 `std::future<int>::get()`. It is waiting for a work-queue task to finish.\n- All four `WorkQueue` worker threads (44, 45, 46 and 47) are blocked in the same place. Each one is inside `WorkQueue::Run` \u2192 `_Packaged_state::_Call_immediate` \u2192 `RenderPage+0x78` \u2192 `std::future<int>::get()` \u2192 `_Cnd_wait`.\n- So `RenderPage` is a task that runs on the pool and submits a child task to the same pool. It then blocks on that child's future.\n- The child task sits in the queue, because no worker is free to run it. The workers are all waiting on children, so nothing can finish and the pool is deadlocked.\n- The other threads are not involved:\n  - Threads 1\u201327 are idle system thread-pool workers.\n  - Threads 28, 31, 34, 37, 40 and 43 sit in `PollQueue` sleep loops.\n  - Threads 29, 32, 35, 38 and 41 are in `CompletionLoop`, waiting on I/O completion.\n  - Threads 30, 33, 36, 39 and 42 are in `WaitForShutdown`.\n\nI didn't confirm the queue contents or the worker count in code. The stacks are consistent with this cause, and there is no lock-ordering cycle or crash.\n\nRoot cause: `RenderPage` runs on the fixed-size `WorkQueue` pool and blocks on `future.get()` for a sub-task submitted to that same pool. Once all 4 workers are inside `RenderPage`, none is free to run the sub-tasks, so the workers and `main`'s `future.get()` wait forever.\n\nFix here: `scenarios!RenderPage` (the blocking `future::get` at about `RenderPage+0x78`), together with how `WorkQueue::Run` schedules its sub-tasks. Do one of these:\n- Don't block a pool worker on work queued to the same pool. Use continuations or callbacks instead.\n- Run the sub-task inline.\n- Give the nested work its own pool.",
+ "error": null
+}

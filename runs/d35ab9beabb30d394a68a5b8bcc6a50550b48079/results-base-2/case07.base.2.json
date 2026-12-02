@@ -1,0 +1,57 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 17.2,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "u scenarios!HandleRequest-0 L6; u scenarios!RequestLoop L12",
+  "dq scenarios!g_config L1; x scenarios!*config*",
+  "uf scenarios!ReloadConfig"
+ ],
+ "turns": 6,
+ "cost_usd": 0.0720422,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 12149,
+  "cache_read_input_tokens": 91482,
+  "output_tokens": 1427,
+  "output_tokens_details": {
+   "thinking_tokens": 47
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 12149,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 762,
+    "cache_read_input_tokens": 19369,
+    "cache_creation_input_tokens": 1860,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1860
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a race on the global config pointer. `ReloadConfig` clears `g_config` while it rebuilds the config, and a request thread reads it during that gap.\n\n- **The crash:** Thread 46 hit an access violation (0xc0000005) in `scenarios!HandleRequest+7`, at `app.cpp:451`. The instruction is `mov eax,[rax+24h]` with `rax = 0`, so it read address 0x24. `RequestLoop` calls `HandleRequest` in a loop with `Sleep(1)`, and `HandleRequest` loads the global `g_config` and reads the field at offset 0x24 with no NULL check and no lock.\n- **The cause:** `g_config` is NULL in the dump. `ReloadConfig` does these steps in order:\n  1. It saves the old pointer.\n  2. It sets `g_config = 0`.\n  3. It calls `Sleep`.\n  4. It allocates a new 0x28-byte config.\n  5. It publishes the new pointer.\n  6. It frees the old config.\n- **The race:** While `g_config` is NULL, any request thread that calls `HandleRequest` dereferences NULL. There is a `g_configLock` SRWLOCK in the binary, but neither `HandleRequest` nor the swap in `ReloadConfig` uses it.\n- **A second problem:** `ReloadConfig` doesn't check for a failed allocation. It runs `strcpy_s` on `rbx+4` even when `rbx` is NULL. Separately, `HandleRequest` can read an old config after it has been freed.\n\nRoot cause: `ReloadConfig` sets the global `g_config` to NULL, sleeps, then allocates and publishes a new config, with no synchronization. A `RequestLoop` thread calling `HandleRequest` in that window dereferences NULL (`g_config->field_0x24`).\n\nFix here: In `ReloadConfig`, build the new config completely, check the allocation, then swap `g_config` in one step under `g_configLock` (or with an atomic or `shared_ptr` swap). Never set it to NULL in between. Have `HandleRequest` take the same lock (shared) or a reference and NULL-check `g_config` (`app.cpp:451`). Free the old config only after readers are done with it.",
+ "error": null
+}

@@ -1,0 +1,61 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 29.9,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "~*kc 8",
+  "lmvm scenarios; .sympath; ~44s; kb 12; ~45s; kb 12; ~47s; kb 12; ~0s; kb 12; dps 20a4bbc5f70 L20",
+  ".sympath D:\\cases\\case05; .reload /f scenarios.exe; lmvm scenarios",
+  "~0s; kb 10; ~44s; kb 10; ~45s; kb 10; ~47s; kb 10",
+  "dq 20a4bbc5f70 L10; dq 20a4bbc57a0 L10; dq 20a4bbfafb0 L8; dq 20a4bbd94e0 L8; ~44s; ub scenarios+0xac8e L6; u scenarios+0x9230 L20"
+ ],
+ "turns": 8,
+ "cost_usd": 0.14639049999999998,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 25807,
+  "cache_read_input_tokens": 142805,
+  "output_tokens": 2885,
+  "output_tokens_details": {
+   "thinking_tokens": 813
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25807,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1423,
+    "cache_read_input_tokens": 32236,
+    "cache_creation_input_tokens": 2653,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2653
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The program is hung. The dump has no usable PDB for `scenarios.exe`, so I could only partly confirm the cause.\n\n**What the dump shows**\n- The dump is a hang snapshot (exception code 0x80000007), not a crash. WER says \"APPLICATION_HANG, `msvcp140!_Cnd_wait`\".\n- The main thread (0) and four worker threads (44, 45, 46, 47) are all blocked in `msvcp140!_Cnd_wait`. That is `std::condition_variable::wait` with no timeout.\n- Threads 44\u201347 share one call path: `scenarios+0x4da3 \u2192 0x5b69 \u2192 0x803c \u2192 0x94bc \u2192 0xa204 \u2192 0x9278 \u2192 0xac8e (Cnd_wait)`.\n  - The frame at `scenarios+0x9278` is a virtual call at `[vtbl+0x10]` that waits for a result. This looks like a blocking wait on a future or task result.\n  - Each worker is waiting on a different object. Their wait arguments are `0x20a4bbfafb0`, `0x20a4bbd94e0` and `0x20a4bbc57a0`. All of them were created from the same parent object, `0x20a4bbc5f70`.\n  - The main thread is blocked in a wait on that same `0x20a4bbc57a0`.\n- Nothing is running. Threads 1\u201327 are idle Windows thread-pool workers. Threads 28\u201343 are sleeping or waiting on I/O.\n- Because every thread that could signal those condition variables is itself blocked on one, nothing can wake the waiters.\n\n**Cause**\nThe task workers block while waiting for results of other tasks. I believe those are sub-tasks queued to the same pool. The pool's workers are all stuck waiting, so none can run the sub-tasks. This is nested-wait starvation, a deadlock. The wait also has no timeout and no check for a stop request.\n\nThe dump has no heap contents, and I found no PDB for `scenarios.exe`, so I couldn't read the object state. That means I couldn't prove which task each worker waits on. The shared parent object and the identical stacks are what point to this cause.\n\nRoot cause: Worker threads 44\u201347 and the main thread each block forever in `std::condition_variable::wait` (`msvcp140!_Cnd_wait`, called from `scenarios+0x9278` and `scenarios+0xac8e`). They wait on results that only another blocked thread could produce, so the app deadlocks. This is likely thread-pool starvation from tasks waiting on sub-tasks queued to the same pool.\n\nFix here: In `scenarios.exe`, the wait routine at `scenarios+0xac8e`, called from the task code at `scenarios+0x9278`/`0xa204`. A worker must never block on a result that has to be computed by the same pool. Run the sub-task inline, use continuations or callbacks instead of a blocking wait, or give the sub-tasks a separate or larger pool. Also switch to a timed `wait_for` with a predicate so a stall can be detected.",
+ "error": null
+}

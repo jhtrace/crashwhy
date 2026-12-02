@@ -1,0 +1,59 @@
+{
+ "case": "case09",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 21.2,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "uf scenarios!CacheJanitor; !heap -p -a 00000173`d71808a0; db 00000173`d7180880 L60",
+  "x scenarios!*; dq scenarios!g_entry L1; s -a 0 L?0x7fffffffffff \"THIS-PAYLOAD\"; ~*k 3",
+  "dq scenarios!g_entry L1; x scenarios!*Packet*; x scenarios!*Cache*; x scenarios!*Fill*; x scenarios!*Copy*",
+  "uf scenarios!BuildPacket; uf scenarios!PacketWriter"
+ ],
+ "turns": 7,
+ "cost_usd": 0.1085672,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 19862,
+  "cache_read_input_tokens": 124172,
+  "output_tokens": 1667,
+  "output_tokens_details": {
+   "thinking_tokens": 174
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 19862,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 793,
+    "cache_read_input_tokens": 28099,
+    "cache_creation_input_tokens": 845,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 845
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The heap was corrupted by an unbounded `strcpy` in `BuildPacket`. The crash is only reported later, when `CacheJanitor` frees the damaged neighbouring block.\n\n- **Crash:** Thread 45 died with `0xc0000374` (heap corruption). It was inside `HeapFree` called from `scenarios!CacheJanitor+0x27`, which frees `g_entry` (`0x173d71808a0`) from `g_packetHeap`. The heap manager found the block header at `0x173d7180890` invalid.\n- **Evidence of an overwrite:** The memory around that header holds ASCII text, `-THIS-PAYLOAD-IS-TOO-LONG-0A23456789ABCDEF`. That text sits where the `g_entry` block header should be. It is a string overrun, not a double free.\n- **The writer:** `BuildPacket(char*)` does `strcpy(g_packet + 8, src)` with no length check. `g_packet` is at `0x173d7180860`, so the copy starts at `\u2026868`. `PacketWriter` calls it with a constant string literal. That string is longer than the space left in the `g_packet` allocation. The excess spills into the next heap block, which is `g_entry`'s header and data.\n- **Why it looks like a `CacheJanitor` bug:** `CacheJanitor` is only the victim. It sleeps 300 ms and then frees the block that was already damaged.\n\nRoot cause: `BuildPacket` in scenarios.exe copies a payload that is too long into the small `g_packet` heap buffer with an unbounded `strcpy` at offset +8. The overflow overwrites the next block's heap header (`g_entry`). `HeapFree` in `CacheJanitor` then detects the damage and raises `0xc0000374`.\nFix here: `scenarios!BuildPacket`, at the `strcpy(g_packet + 8, \u2026)` call. Replace it with a bounded copy such as `strncpy_s` or `memcpy` that checks against the real buffer size. Alternatively, allocate `g_packet` large enough for the longest payload plus the 8-byte header. `PacketWriter` should also reject payloads that don't fit.",
+ "error": null
+}

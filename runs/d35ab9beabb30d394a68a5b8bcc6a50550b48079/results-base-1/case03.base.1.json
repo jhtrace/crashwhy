@@ -1,0 +1,55 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 21.4,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "~*k 6",
+  "x scenarios!WorkQueue::*"
+ ],
+ "turns": 5,
+ "cost_usd": 0.12729780000000002,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 27043,
+  "cache_read_input_tokens": 56658,
+  "output_tokens": 1344,
+  "output_tokens_details": {
+   "thinking_tokens": 225
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 27043,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 798,
+    "cache_read_input_tokens": 20730,
+    "cache_creation_input_tokens": 15395,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 15395
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The process hung because the work queue ran out of worker threads. All of its workers were blocked waiting on tasks that could only run on those same workers.\n\n- **Main thread (0):** `main` calls `std::future<int>::get`, which waits in `_Cnd_wait` for a result from the queue.\n- **Queue workers (44\u201347):** these are `WorkQueue::Run` threads. In `WorkQueue::Run` \u2192 `_Packaged_state::_Call_immediate` \u2192 `RenderPage`, each worker calls `future::get` and waits in `_Cnd_wait`. I read the full stack only for thread 44. For threads 45\u201347, the top frames show the same wait and the same return address (`scenarios+0xfac8e`).\n- **Other threads:** the remaining threads are idle thread-pool workers and the `PollQueue`, `CompletionLoop` and `WaitForShutdown` helper threads. None of them can run queued `WorkQueue` tasks.\n\n`RenderPage` runs on a `WorkQueue` worker and blocks on a future for a sub-task. That sub-task is presumably submitted to the same fixed-size queue, but I didn't confirm this. With four workers all inside `RenderPage`, nothing is left to run the queued sub-tasks. The futures never complete, and the main thread's `get` never returns. This is a thread-pool starvation deadlock.\n\nRoot cause: `RenderPage` is a `WorkQueue` task that blocks on `future::get` for work queued on the same fixed-size pool. All four workers (threads 44\u201347) end up blocked in `RenderPage`, so the pool deadlocks and the main thread hangs in `future::get`.\n\nFix here: `scenarios!RenderPage`, which is called from `WorkQueue::Run`. Don't wait on futures from inside a pool task. Run the sub-work inline, or chain it as a continuation. Otherwise submit it to a separate queue, or make `WorkQueue` run queued tasks while a worker waits.",
+ "error": null
+}

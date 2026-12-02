@@ -1,0 +1,55 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 18.9,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".reload /f scenarios.exe; lmvm scenarios; ub scenarios+0x8887 L20; !heap -p -a 00000173`d71808a0",
+  "!heap -x 00000173`d7180890; db 00000173`d7180860 L80; u scenarios+0x8860 L20; dps scenarios+0x1abe8 L2; dps scenarios+0x1abf8 L1"
+ ],
+ "turns": 5,
+ "cost_usd": 0.0817059,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 14319,
+  "cache_read_input_tokens": 76959,
+  "output_tokens": 1671,
+  "output_tokens_details": {
+   "thinking_tokens": 211
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 14319,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1043,
+    "cache_read_input_tokens": 21477,
+    "cache_creation_input_tokens": 1924,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1924
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The process aborted with a heap corruption fail-fast (0xC0000374). A buffer overrun in a heap block corrupted the header of the next block, and the next `HeapFree` detected it.\n\n**Evidence**\n- Thread 45 crashed in `RtlFreeHeap`, called from `scenarios+0x8887`. It was freeing block `0x173d71808a0` in heap `0x173d7180000`.\n- `!heap -x` reports the header of that block as invalid: \"previous size 97a4 does not match previous block size 4\".\n- The bytes just before the block are ASCII text: `HELLO-FROM-PACKET-WRITER-THIS-PAYLOAD-IS-TOO-LONG-0123456789ABCDEF`. The string starts at `0x173d7180868`, inside the buffer at `0x173d7180860` (saved in the global at `scenarios+0x1abf0`). It runs about 0x38 bytes past the end of that small allocation. That overwrote the next block's `_HEAP_ENTRY` header at `\u2026890`/`\u20268a0`, which is why `HeapFree` fails its header check.\n- The caller is the thread routine at `scenarios+0x8860`. It allocates a block and frees it, then runs a loop of 0x20 alloc/free pairs of 0x30 bytes. It is a fixed-size heap buffer that was overrun by an unbounded string write, a `strcpy`/`memcpy` with no length check.\n- The crash site only reports the damage. The write that caused it happened earlier, in the \"packet writer\" code that fills that buffer.\n- No PDB was found, so I had no function names or line numbers for `scenarios.exe`. This is based on disassembly and heap contents.\n\nRoot cause: A \"packet writer\" copied a payload string of about 64 bytes (`HELLO-FROM-PACKET-WRITER-THIS-PAYLOAD-IS-TOO-LONG-0123456789ABCDEF`) into a much smaller heap buffer, with no length check. The overflow corrupted the header of the adjacent heap block, and the `HeapFree` of that block in `scenarios.exe` (`scenarios+0x8887`) hit the corrupted header and raised 0xC0000374.\n\nFix here: In `scenarios.exe`, find the code that fills the buffer at the global pointer `scenarios+0x1abf0` (allocated through `scenarios+0x1abe8`). Allocate enough space for the payload, or bound the copy to the buffer size (`memcpy_s`, `strncpy_s`, or `std::string`). To catch the bad write at the offending instruction, run with Page Heap enabled (`gflags +hpa`) or AppVerifier.",
+ "error": null
+}

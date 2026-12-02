@@ -1,0 +1,67 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 36.8,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "~*k 8",
+  "lm m scenarios; .sympath; ln scenarios+0xac8e; ln scenarios+0x9278; ln scenarios+0xa204; ln scenarios+0x94bc; ln scenarios+0x803c; ln scenarios+0xc767; ln scenarios+0x9db6; ln scenarios+0x89c0; ln scenarios+0x8f5f",
+  ".sympath D:\\cases\\case05",
+  ".reload /f scenarios.exe",
+  "ub scenarios+0xac8e L30; u scenarios+0xac8e L20",
+  "ub scenarios+0x9278 L30; u scenarios+0x9278 L20",
+  "dq 0000020a4bbc57a0-10 L28; ~30s; kb 4; ~28s; dq @rsp L0; !locks",
+  "ub scenarios+0x9db6 L12; u scenarios+0x9db6 L8; .echo ---; ub scenarios+0x8f5f L10; .echo ---; ub scenarios+0x89c0 L10; u scenarios+0x89c0 L10; .echo; !handle 0 f Event"
+ ],
+ "turns": 11,
+ "cost_usd": 0.20620420000000003,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 37226,
+  "cache_read_input_tokens": 244002,
+  "output_tokens": 3286,
+  "output_tokens_details": {
+   "thinking_tokens": 740
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 37226,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1387,
+    "cache_read_input_tokens": 42482,
+    "cache_creation_input_tokens": 3824,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3824
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The process is hung. It isn't a crash: the dump was taken because the process stopped responding, and the exception is only the debugger wake-up code `0x80000007`. I couldn't find the exact code line, because there is no `scenarios.pdb` next to the dump and `scenarios.exe` has no symbols.\n\n**What the threads are doing**\n- The main thread (0) and four worker threads (44, 45, 46, 47) are all blocked in the same place. Each is in `msvcp140!_Cnd_wait`, called from `scenarios+0xac8e`. That function is part of the C++ standard library's shared state for `std::promise` and `std::future`.\n- It is a wait loop on a flag at offset `0xBC` of the shared-state object: `cmp [rbx+0BCh],0; je` goes back to `_Cnd_wait`. The flag is the \"ready\" flag, and the threads are waiting for it to become non-zero.\n- The next frame up, `scenarios+0x9278`, is the `future.get()` or `wait()` call on that object. It is reached from `scenarios+0xa204` and then from `scenarios+0x94bc`, `scenarios+0x803c` and `scenarios+0x5b69`.\n- None of the other threads can set that flag. Threads 1\u201327 are idle system thread-pool workers in `TppWorkerThread`. Threads 28, 31, 34, 37, 40 and 43 are in `Sleep(1000)` loops, and threads 29, 32, 35, 38 and 41 are in `GetQueuedCompletionStatus`. Threads 30, 33, 36, 39 and 42 are in `WaitForSingleObject(INFINITE)` on one shared manual-reset event, handle `0xC4`. That event is not signaled.\n- So five threads are waiting on futures, and nothing running in the process will ever fulfil them. The waits have no timeout, so the hang is permanent.\n\n**Limits of this analysis**\n- The heap wasn't captured in the dump, so I couldn't read the promise or future objects. I also couldn't tell which task owns each promise.\n- The most likely cause is that tasks submitted by the worker threads (44\u201347 and main) never run or never call `set_value`. The five threads parked on the unsignaled event `0xC4` are probably the task consumers, which fits that picture.\n\nRoot cause: Five threads (main and workers 44\u201347) block forever in `std::future` waits (`_Cnd_wait` at `scenarios+0xac8e`, via the `get()` or `wait()` wrapper at `scenarios+0x9278`). The promise side is never fulfilled, because the tasks that should set the value never run or never complete. The task consumers in the app are themselves parked in an infinite `WaitForSingleObject` on unsignaled event `0xC4`. This is a self-inflicted deadlock or lost-completion bug in the app's own task and future handling, not a bug in the CRT.\n\nFix here: In `scenarios.exe`, the future-wait code around `scenarios+0x9278` and `scenarios+0xa204`. Find who is meant to fulfil those promises and signal event `0xC4`. Make sure worker threads never block on futures that depend on tasks queued behind them. Make sure every promise is always set, including on error paths, for example by setting an exception or using `std::packaged_task`. Replace the unbounded `future.get()` calls with `wait_for` and a timeout. Rebuild with PDBs and keep them with the dump so the exact source line can be confirmed.",
+ "error": null
+}

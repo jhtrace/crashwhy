@@ -1,0 +1,54 @@
+{
+ "case": "case09",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 16.6,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "triage_threads"
+ ],
+ "commands": [
+  "uf scenarios!CacheJanitor; !heap -p -a 00000173`d71808a0; dd 00000173`d7180880 L12"
+ ],
+ "turns": 5,
+ "cost_usd": 0.0708133,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 12764,
+  "cache_read_input_tokens": 54873,
+  "output_tokens": 1425,
+  "output_tokens_details": {
+   "thinking_tokens": 164
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 12764,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 980,
+    "cache_read_input_tokens": 18694,
+    "cache_creation_input_tokens": 3151,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3151
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The process died on a heap-corruption failure fast-fail (`0xc0000374`) when `CacheJanitor` freed a block whose heap header had already been overwritten. The overwrite came from `PacketWriter`, which copied too much data into the block before it.\n\n- **Where it crashed:** thread 45 (`scenarios!CacheJanitor`, `app.cpp:483`) called `HeapFree(g_packetHeap, 0, g_entry)`. `RtlpFreeHeap` found the header of block `0x173d7180890` damaged and reported `HEAP_FAILURE_BUFFER_OVERRUN`.\n- **What overwrote the header:** the bytes sitting across that header are the ASCII text `HELLO-FROM-PACKET-WRITER-THIS-PAYLOAD-IS-TOO-LONG-0A23456789ABCDEF`. That is a string literal written by `PacketWriter`, not random corruption.\n- **How it got there:** `scenarios!BuildPacket` (`app.cpp:470`, called from `PacketWriter` at `app.cpp:476`) uses an unbounded `strcpy` to copy that string into `g_packet`. The `g_packet` block starts at `0x173d7180850` and holds 0x30 bytes. The string is longer than that, so it ran past the end of the block and over the header of the next block, `g_entry`.\n- **Why it showed up late:** nothing checks the heap at the time of the overflow. The damage was only found when `CacheJanitor` freed the neighbouring block.\n- **Thread 44:** it is still inside `PacketWriter`, which fits it being the writer.\n\nThe code and block layout were read from the dump. I didn't open the source.\n\nRoot cause: `PacketWriter` calls `BuildPacket`, which does an unbounded `strcpy` of a payload longer than the 0x30-byte `g_packet` heap block (`app.cpp:470/476`). The overflow overwrote the heap header of the next block (`g_entry`). `CacheJanitor`'s `HeapFree` of that block (`app.cpp:483`) then hit the heap-corruption fast-fail.\nFix here: `scenarios!BuildPacket` at `app.cpp:470`. Replace the `strcpy` with a bounded copy (`strcpy_s` or `memcpy` with a length check), or allocate `g_packet` large enough for the longest payload (`strlen + 1`). To catch similar bugs earlier, run with page heap (`gflags /p /enable scenarios.exe /full`).",
+ "error": null
+}

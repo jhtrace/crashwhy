@@ -1,0 +1,59 @@
+{
+ "case": "case09",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 18.9,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "uf scenarios!CacheJanitor; db 173d71808a0-20 L60; !heap -p -a 173d71808a0",
+  "x scenarios!*; s -a 0 L?7fffffffffff \"THIS-PAYLOAD\"",
+  "x scenarios!*Packet*; x scenarios!*Entry*; dq scenarios!g_entry L1; dq scenarios!g_packetHeap L1",
+  "uf scenarios!BuildPacket"
+ ],
+ "turns": 7,
+ "cost_usd": 0.0863068,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 14453,
+  "cache_read_input_tokens": 122528,
+  "output_tokens": 1621,
+  "output_tokens_details": {
+   "thinking_tokens": 162
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 14453,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 684,
+    "cache_read_input_tokens": 22898,
+    "cache_creation_input_tokens": 637,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 637
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "BuildPacket is the overflow. `CacheJanitor` is only where the corruption was detected.\n\n**What happened:** The process aborted with `0xc0000374` (heap corruption) on thread 45. The stack is `scenarios!CacheJanitor+0x27` \u2192 `HeapFree` \u2192 `RtlpFreeHeap` \u2192 `RtlpAnalyzeHeapFailure`. `CacheJanitor` sleeps 300 ms, then frees `g_entry`, which is a block in `g_packetHeap`. The heap's validation of that block failed.\n\n**Evidence:** The heap bytes just before the freed block are the ASCII text `-THIS-PAYLOAD-IS-TOO-LONG-0A23456789ABCDEF`. That is string data written over the block's heap header. `g_packet` is at `0x173d7180860`, and `BuildPacket` copies into `g_packet+8` with an unbounded `strcpy`. The string is longer than the packet buffer, so it runs past the end into the neighboring allocation (`g_entry`, `0x...8a0`) and overwrites its header. `g_entry` is the block that `CacheJanitor` later frees, so the free fails. I read this from the disassembly and the heap bytes. I didn't find the call site that passes the long string to `BuildPacket`.\n\nRoot cause: `BuildPacket` uses an unbounded `strcpy` of a caller-supplied string into the fixed-size `g_packet` heap buffer. The overrun corrupts the adjacent `g_entry` block's heap header, and `CacheJanitor`'s `HeapFree(g_packetHeap, 0, g_entry)` then hits the corruption and aborts.\n\nFix here: `BuildPacket` (`scenarios.exe`, `app.cpp`). Replace the `strcpy` with a bounded copy such as `strncpy_s` or `memcpy` with a length check against the real size of `g_packet`, and reject or truncate input that is too long. Also allocate `g_packet` with enough room for the payload.",
+ "error": null
+}

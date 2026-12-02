@@ -1,0 +1,75 @@
+{
+ "case": "case11",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 48.3,
+ "tool_calls": 14,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "~*k",
+  ".lines; ln scenarios!main; uf scenarios!main",
+  "!cs -l; ~44s; kb 6; uf scenarios!LookupPlugin",
+  "dt ntdll!_RTL_CRITICAL_SECTION scenarios!g_registryLock; ~~[@$owner]k 1",
+  "dt ntdll!_RTL_CRITICAL_SECTION 00007ff6`31a0aab8",
+  "uf scenarios!main",
+  "u scenarios!main+0x340 L24; x scenarios!*Lock*; x scenarios!*Registry*",
+  "dq 00007ff6`31a0aab8 L5; !locks; .frame /r 3; ~44s; r rcx; !address 00007ff6`31a0aab8",
+  "s-b 00007ff6`319f1000 L?0xd000 48 8d 0d",
+  "uf scenarios!Stage",
+  "ln 00007ff6`319f90b4; uf 00007ff6`319f9090",
+  "uf scenarios!RegisterPlugin"
+ ],
+ "turns": 15,
+ "cost_usd": 0.25605,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 41836,
+  "cache_read_input_tokens": 450860,
+  "output_tokens": 4356,
+  "output_tokens_details": {
+   "thinking_tokens": 1927
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 41836,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 719,
+    "cache_read_input_tokens": 50492,
+    "cache_creation_input_tokens": 426,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 426
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Found it. `RegisterPlugin` enters `g_registryLock` and returns without calling `LeaveCriticalSection`.\n\n**What the dump shows**\n- The dump is a hang, not a crash. Exception code 80000007 is just the debugger being woken.\n- The main thread is in `Sleep` (`scenarios!main+0x3e0`, app.cpp:582). It is not the cause.\n- Threads 44\u201347 are all blocked in `RtlEnterCriticalSection` at `LookupPlugin+0x1c` (app.cpp:296), waiting on `scenarios!g_registryLock`.\n- No live thread holds that lock. The other threads are idle in the thread pool, polling, or waiting on completion ports and shutdown events.\n- I couldn't read the lock's owner field because `.data` isn't in the minidump. The conclusion comes from the code: `RegisterPlugin` (app.cpp:287\u2013290) calls `EnterCriticalSection(&g_registryLock)` and returns with no matching `LeaveCriticalSection`.\n- The thread that called `RegisterPlugin` took the lock and never released it. Every later `LookupPlugin` call blocks forever.\n\n**Second bug in the same file**\n- `Stage` (app.cpp:303\u2013309) takes `g_locks[i]`, sleeps 300 ms, then takes `g_locks[(i+1)%3]`, and never releases either.\n- The three `Stage` threads take the locks in a circular order, so they can deadlock each other. They are also leaking the locks.\n- The 300 ms sleep makes that deadlock likely. It isn't what the four threads in this dump are blocked on.\n\nRoot cause: `RegisterPlugin` acquires `g_registryLock` and returns without releasing it, so the `LookupPlugin` threads (44\u201347) wait on it forever.\nFix here: `RegisterPlugin` in app.cpp, around line 288. Add `LeaveCriticalSection(&g_registryLock)` before it returns, or wrap the lock in an RAII guard. In `Stage` (app.cpp:303\u2013309), also release the locks and use one fixed lock order.",
+ "error": null
+}
