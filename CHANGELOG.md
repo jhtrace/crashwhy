@@ -38,6 +38,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in a loop whose counter is too narrow to reach its bound, and code in memory
   that differs from its file (`!chkimg`). The most likely cause opens the
   report, with the source lines to check it against.
+- `triage_threads` also works on kernel dumps opened with `open_kd_dump`. For a
+  blue screen it reads past the module `!analyze` blames: the pool block whose
+  overrun a later free tripped on, and the code that copies the overrunning text;
+  a spin lock held across a call that allocates paged pool; a pointer your driver
+  passed another vendor's driver after it unmapped or freed it; a call in loaded
+  code that lands one bit away from its function, with `!chkimg`'s byte; and, in
+  an NMI hang dump, the ERESOURCE cycle between your threads (a minidump of a
+  hang is reported as unable to show it). It tells your drivers (PDB present)
+  from another vendor's.
+- `examples/kernel-scenarios/` holds the test driver behind those kernel cases.
 - `examples/thread-triage-scenarios.cpp` reproduces eleven crash and hang patterns behind a
   service-like background of 40 threads, to check the triage on dumps that
   Windows Error Reporting and an outside debugger write.
