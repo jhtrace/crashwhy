@@ -1,0 +1,65 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 33.7,
+ "tool_calls": 9,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "!heap -p -a 0000019dd49c0890; db 0000019dd49c0860 L80; lmv m codec; ub scenarios+0x9197 L12; .lines; ln scenarios+0x9197",
+  ".sympath+ D:\\cases\\case08; .reload /f scenarios.exe; .reload codec.dll; lm; ~*k; x scenarios!*; x codec!*",
+  ".reload /f",
+  "lm",
+  "kc 8",
+  "x codec!*; s -a 00007ff7521e0000 L22000 \"HELLO-FROM\"; s -a 00007fff50e60000 L6000 \"HELLO\"; !heap -x 0000019dd49c0890; dq 0000019dd49c0840 L8",
+  "da 00007ff7521f7140; u scenarios+0x8f00 scenarios+0x9170"
+ ],
+ "turns": 10,
+ "cost_usd": 0.141531,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 24041,
+  "cache_read_input_tokens": 151410,
+  "output_tokens": 3019,
+  "output_tokens_details": {
+   "thinking_tokens": 874
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 24041,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1269,
+    "cache_read_input_tokens": 25335,
+    "cache_creation_input_tokens": 7786,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 7786
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The process died with a heap-corruption failure fast-fail (0xc0000374). The cause is a string copy into a fixed-size buffer in our own code, `scenarios.exe`. I had no PDB for `scenarios.exe`, so I worked from disassembly and memory. Code addresses below are offsets into `scenarios.exe`, not source lines.\n\n**What the dump shows**\n- Thread 45 was calling `HeapFree` from `scenarios+0x9197`. This is a small thread function at `scenarios+0x9170`: it waits 300 ms, then frees a global object. The heap manager checked the block header of the block being freed (`0x19dd49c0890`) and found it damaged. It reported \"previous size e670 does not match previous block size 4\".\n- The bytes just before that block hold a plain ASCII string, `HELLO-FROM-PACKET-WRITER-THIS-PAYLOAD-IS-TOO-LONG-0123456789ABCDEF`. It is about 67 bytes with its terminator.\n- That string is a literal in `scenarios.exe`, at `scenarios+0x16140`.\n- The object it was copied into looks like a 0x28-byte object: a vtable pointer, then a buffer at +8 that holds roughly 32 bytes. The 67 bytes overran it. They wrote over the next block's heap header, and the later `HeapFree` caught that.\n- The writer is the function at `scenarios+0x9130`. It takes a string in `rcx` and copies it into the global object (`[scenarios+0x1bc18]` + 8) through the unchecked copy routine at `scenarios+0x115e5`. It does no length check.\n- `plugin.dll` is not loaded in this dump. The only other modules from outside our code are `codec.dll` and the system DLLs. Neither of them is on the failing path.\n\n**Caveat:** I didn't see the copy happen, because the dump was taken at the free. I also couldn't confirm the buffer is exactly 32 bytes. The stack, the string and the damaged header all point at the same place.\n\nRoot cause: The packet-writer function at `scenarios+0x9130` copies a 67-byte string (\"HELLO-FROM-PACKET-WRITER-THIS-PAYLOAD-IS-TOO-LONG-\u2026\") into a fixed buffer of about 32 bytes inside a heap object, with no length check. This overwrites the next heap block's header, so the later `HeapFree` in the thread at `scenarios+0x9170` fails with 0xc0000374.\n\nFix here: In the `scenarios.exe` packet-writer function at `scenarios+0x9130` (the unchecked copy via `scenarios+0x115e5`), use a bounded copy that truncates or rejects input longer than the buffer. Alternatively, enlarge the buffer or switch it to `std::string`. Also check the source for the \"HELLO-FROM-PACKET-WRITER\u2026\" call site that supplies the oversized payload.",
+ "error": null
+}

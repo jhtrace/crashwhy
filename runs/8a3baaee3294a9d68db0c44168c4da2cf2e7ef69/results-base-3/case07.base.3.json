@@ -1,0 +1,59 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 18.1,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".ecxr; ub scenarios!UploadChunk+0x16 L8; uf scenarios!UploadChunk; uf scenarios!Uploader; !address 0000025814420000; lm m codec",
+  "dq scenarios!g_scratch L1; x scenarios!*; uf scenarios!TouchSession; ~*k",
+  "dq scenarios!g_scratch L1; uf scenarios!TouchSession; x scenarios!*Scratch*; x scenarios!*Session*; x scenarios!*Reset*",
+  "uf scenarios!ResetScratch; ~*k 3"
+ ],
+ "turns": 7,
+ "cost_usd": 0.1306159,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 25559,
+  "cache_read_input_tokens": 123579,
+  "output_tokens": 1599,
+  "output_tokens_details": {
+   "thinking_tokens": 191
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25559,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 704,
+    "cache_read_input_tokens": 25684,
+    "cache_creation_input_tokens": 8955,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 8955
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in `codec.dll`, but the bug is in our code. The upload thread reads a scratch buffer that another thread has already freed.\n\n- **Crash:** Thread 44 (`Uploader`) took an access violation in `codec!Codec_Checksum+0x10`. It was reading byte 0 of a 0x1000-byte buffer at `0x0000025814420000`.\n- **Call path:** `Uploader` loops forever (`UploadChunk`, then `Sleep(5)`). `UploadChunk` passes the global `g_scratch` and length 0x1000 to `Codec_Checksum`.\n- **Dangling pointer:** `g_scratch` still holds `0x25814420000`, but that memory is no longer mapped. `scenarios!ResetScratch` frees it with `VirtualFree(g_scratch, 0, MEM_RELEASE)` and never sets `g_scratch` to null or a new buffer. It also takes no lock, so the uploader can still be using the buffer. I didn't find the thread that called `ResetScratch`. This is inferred from the disassembly, not from a live call.\n- **Not `codec.dll`:** It only dereferences the pointer it was given and has no symbols, so it isn't at fault.\n\nRoot cause: `ResetScratch` frees the global `g_scratch` buffer without clearing it or synchronizing with `Uploader`. `UploadChunk` then passes the freed pointer to `Codec_Checksum`, which faults reading it.\n\nFix here: `scenarios!ResetScratch` and `scenarios!UploadChunk` (the `g_scratch` use). Guard `g_scratch` with a lock, or swap it atomically, so it is never freed while the uploader uses it. Set it to null or a new buffer right after the free. Have `UploadChunk` take a local copy under the lock and skip the call if it is null.",
+ "error": null
+}

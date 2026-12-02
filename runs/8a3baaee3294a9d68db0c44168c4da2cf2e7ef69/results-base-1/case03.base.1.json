@@ -1,0 +1,61 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 25.6,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "u scenarios!TouchSession-10 L8; dq rcx L4; !heap -p -a rcx; lm m plugin; lm m codec",
+  "uf scenarios!TouchSession; dq 00000155356fc930 L6; !heap -p -a 00000155356fc930; ~* k 3",
+  "x scenarios!*; x codec!*; dq scenarios!g_userSession L1; !address 00000155356fc930",
+  "x codec!*; x scenarios!*Session*; x scenarios!*Shutdown*; x scenarios!*Release*; x scenarios!*Free*; dq scenarios!g_userSession L1",
+  "uf scenarios!CloseSession; uf scenarios!SessionCleanup; uf scenarios!SessionWorker; uf scenarios!Session::Close"
+ ],
+ "turns": 8,
+ "cost_usd": 0.1469997,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 27509,
+  "cache_read_input_tokens": 172877,
+  "output_tokens": 1964,
+  "output_tokens_details": {
+   "thinking_tokens": 250
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 27509,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 707,
+    "cache_read_input_tokens": 35383,
+    "cache_creation_input_tokens": 1204,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1204
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I have enough to explain the crash.\n\n**What happened:** The crash is an access violation on thread 44 (c0000005, read of `ffffffffffffffff`). It happened in `scenarios!TouchSession+0xa`, at `jmp [rax+8]`, which is a virtual call to `UserSession::Touch`. `TouchSession` loads the global `g_userSession` and uses its vtable without checking it. `g_userSession` still holds `0x00000155356fc930`, but the memory there is filled with `0x52` bytes. That makes the vtable pointer `0x5252525252525252`, which means the object was already deleted.\n\n**Who deleted it:** `SessionCleanup` sleeps 100 ms and then calls `CloseSession`. `CloseSession` calls the object's deleting destructor (`call [vtable+0]` with `edx=1`). It never sets `g_userSession` to null. `SessionWorker` sleeps 400 ms and then calls `TouchSession`, so it uses the global after the cleanup thread has deleted the object. Nothing locks or refcounts the object, and nothing nulls the pointer.\n\n**What I didn't check:** I didn't find a `plugin.dll` in the loaded modules. The only non-Microsoft module is `codec`, and it isn't on the faulting stack. The fault is entirely in our code.\n\nRoot cause: `g_userSession` is deleted by `CloseSession` (called from the `SessionCleanup` thread) while `SessionWorker` still uses it through `TouchSession`. The global is left dangling and there is no synchronization or lifetime control, so the worker makes a virtual call through freed memory.\n\nFix here: In `scenarios.exe`, change `CloseSession` and `TouchSession` (called from `SessionCleanup` and `SessionWorker`). Make the session's lifetime safe, for example with `std::shared_ptr`/atomic exchange or a lock around the delete and use. Null `g_userSession` when it is closed, and have `TouchSession` check for null. Better still, join or stop `SessionWorker` before `SessionCleanup` deletes the session.",
+ "error": null
+}

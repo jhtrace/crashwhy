@@ -1,0 +1,59 @@
+{
+ "case": "case09",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 28.1,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "lm; !heap -p -a 000001ac0d5708b0; ln scenarios+0x96c7; dps 000001ac0d570880 L20",
+  "da 000001ac0d570860 L60; !heap -x 000001ac0d570880; !heap -x 000001ac0d5708b0; lmv m codec; ~* k 3",
+  "x codec!*; s-a 00007fff50e60000 L6000 \"FABRIKAM\"; s-a 00007ff7521e0000 L22000 \"FABRIKAM\"; s-a 00007ff7521e0000 L22000 \"codec\"",
+  "u codec!Codec_DecodeFrame L40"
+ ],
+ "turns": 7,
+ "cost_usd": 0.1374781,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 25033,
+  "cache_read_input_tokens": 140841,
+  "output_tokens": 2323,
+  "output_tokens_details": {
+   "thinking_tokens": 618
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25033,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 958,
+    "cache_read_input_tokens": 32220,
+    "cache_creation_input_tokens": 1893,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1893
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The process died on a heap corruption failure fast-fail (0xC0000374). `scenarios.exe` was freeing a heap block when the heap manager found the heap already damaged.\n\n- **Where it failed:** Thread 45 called `RtlFreeHeap` from `scenarios+0x96c7`. The block at `0x1ac0d5708a0` had a corrupt header: its previous-size field didn't match the block before it.\n- **What damaged it:** The block just before it, at `0x1ac0d570850`, holds 64 usable bytes (0x50 total, 0x10 unused). Its contents are the text `FABRIKAM-CODEC-FRAME:SENSOR-0042-TEMPERATURE-READING-21.5C-OK-0000000000000.0000000`. That runs past the 64 bytes and overwrites the header of the next block, which was the one being freed.\n- **Who wrote it:** The text begins with the `FABRIKAM-CODEC-FRAME` marker, which is a string in `codec.dll`. The function `Codec_DecodeFrame(src, len, dst)` writes a 21-byte header into `dst`. It then copies `len` bytes after that and adds a NUL terminator. It takes no destination size, so it can't check bounds.\n- **Our side:** `scenarios.exe` passes `Codec_DecodeFrame` a fixed 64-byte heap buffer that is too small for header + payload + NUL. That is a bug in our code, not in `codec.dll`.\n- **Limits of this evidence:** `scenarios.exe` has no symbols, so I couldn't read the call site or its source line. `plugin.dll` isn't loaded, so it plays no part. The `Codec_DecodeFrame` behavior comes from disassembly. I also didn't see the allocation call itself or the decode call on any stack, so the link between them is inferred from the heap contents.\n\nRoot cause: `scenarios.exe` gives `codec.dll`'s `Codec_DecodeFrame` a fixed 64-byte heap buffer. The function writes 21 header bytes, the payload and a NUL with no size limit, so it overran the buffer and corrupted the next heap block's header. The crash showed up later, when `scenarios+0x96c7` freed that block.\n\nFix here: In `scenarios.exe`, at the code that allocates the buffer passed to `Codec_DecodeFrame` (the caller near `scenarios+0x96c7`), allocate at least `len + 22` bytes, or reject frames that are too long before decoding. Test it with page heap (`gflags /p /enable scenarios.exe /full`) to confirm no other overruns remain.",
+ "error": null
+}

@@ -1,0 +1,57 @@
+{
+ "case": "case09",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 30.2,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".ecxr; lm; ln 00007ff7521e96c7; !heap -p -a 000001ac0d5708b0; db 000001ac0d570880 L80",
+  "~*k 6; !heap -x 000001ac0d570890; s -a 000001ac0d570000 L100000 \"TEMPERATURE-READING\"; db 000001ac0d570800 L80",
+  "lmvm codec; x codec!*; db 000001ac0d570860 L70; u scenarios+0x96a0 L14"
+ ],
+ "turns": 6,
+ "cost_usd": 0.14565060000000002,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 27980,
+  "cache_read_input_tokens": 113726,
+  "output_tokens": 2233,
+  "output_tokens_details": {
+   "thinking_tokens": 652
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 27980,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1027,
+    "cache_read_input_tokens": 35096,
+    "cache_creation_input_tokens": 1965,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1965
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've traced the crash to the heap block, and I'm writing up the result now.\n\n**What happened**\n- Thread 45 died with `0xc0000374` (heap corruption). It was inside `RtlFreeHeap`, called from `scenarios+0x96c7`. That is a worker routine that allocates and frees 0x40-byte blocks in a loop. The heap manager found a corrupted block header at `000001ac0d5708a0`.\n- The header was overwritten by ASCII text. The block at `...0860` (a 0x40-byte request) holds `FABRIKAM-CODEC-FRAME:SENSOR-0042-TEMPERATURE-READING-21.5C-OK-0000000000000...`. That text is about 0x6C bytes long, and it runs past the end of the block into the next block's header. `!heap` reports the damage as \"previous size 3700 does not match\".\n- The text is a Fabrikam codec frame, and `codec.dll` is the only third-party module loaded. It exports `Codec_DecodeFrame` and `Codec_Checksum`.\n- No other thread is mid-write. They are all idle, sleeping or waiting, so this is an overrun that already happened. The crash only surfaced when the neighbouring block was freed.\n\n**What I couldn't confirm**\n- `scenarios.exe` has no symbols, so I didn't see the exact call that wrote the frame. `plugin.dll` isn't loaded in this dump, so I ruled it out.\n- The codec is my best candidate for the writer, going by the text. The overrun is still the caller's bug. The codec writes a frame larger than the 0x40-byte buffer that `scenarios.exe` gave it.\n\nRoot cause: `scenarios.exe` gives `codec.dll` (Fabrikam, `Codec_DecodeFrame`) a fixed 0x40-byte heap buffer. The decoded frame is about 0x6C bytes, so the write overflows into the next heap block's header and a later `HeapFree` aborts with `0xc0000374`.\n\nFix here: In `scenarios.exe`, at the code around `scenarios+0x96a0` (the 0x40-byte allocation loop) and the call site that passes that buffer to `Codec_DecodeFrame`. Size the buffer from the codec's documented maximum frame size, or pass and enforce a length. Reject frames that are too large. Rebuild `scenarios.exe` with PDBs and run it under Page Heap (`gflags /p /enable scenarios.exe /full`) to catch the exact faulting write. If Fabrikam's documentation says 0x40 bytes is enough, raise it with them as a codec bug.",
+ "error": null
+}

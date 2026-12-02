@@ -1,0 +1,59 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 28.7,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "uf scenarios!CacheJanitor; !heap -p -a 0000019dd49c08a0; lm",
+  "dq scenarios!g_entry L1; dq scenarios!g_packetHeap L1; !heap -p -a 0000019dd49c0890; db 0000019dd49c0870 L60; ~*k 3",
+  "db 0000019dd49c0830 L40; uf scenarios!PacketWriter; dps scenarios!g_entry-10 L8",
+  "uf scenarios!BuildPacket; da 00007ff7`521f7140"
+ ],
+ "turns": 7,
+ "cost_usd": 0.14341579999999998,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 27146,
+  "cache_read_input_tokens": 142098,
+  "output_tokens": 2059,
+  "output_tokens_details": {
+   "thinking_tokens": 399
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 27146,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 817,
+    "cache_read_input_tokens": 33143,
+    "cache_creation_input_tokens": 1420,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1420
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The heap was corrupted by an unbounded `strcpy` into a small packet block. `CacheJanitor` then crashed when it freed the next block.\n\n**Evidence**\n- The crash is `0xc0000374` (heap corruption). It was raised in thread 45 from `RtlFreeHeap`, called from `scenarios!CacheJanitor+0x27`. That call is `HeapFree(g_packetHeap, 0, g_entry)`.\n- The 0x10-byte heap header in front of `g_entry` (`0x19dd49c0890`) is overwritten with ASCII text. The text is `...OM-PACKET-WRITER-THIS-PAYLOAD-IS-TOO-LONG-0X2345...`. It continues into the first bytes of `g_entry`'s own data.\n- The text comes from the string literal `\"HELLO-FROM-PACKET-WRITER-THIS-PAYLOAD-IS-TOO-LONG-0123456789ABCDEF\"`. It is 66 bytes including the terminator.\n- The writer is `PacketWriter` (thread 44), which calls `BuildPacket`. `BuildPacket` does `strcpy(g_packet + 8, str)` with no length check.\n- `g_packet` is `0x19dd49c0860`, and `g_entry` is the very next block, at `0x19dd49c08a0`. The packet allocation is therefore too small for the string. The block is probably about 0x30 bytes, and the copy runs past its end. That smashes the next block's header and the start of its data.\n\n**Where it surfaced**\n`CacheJanitor` is only the victim. Its free of `g_entry` is where the heap validated the block header and found it corrupt.\n\nRoot cause: `BuildPacket` (called from `PacketWriter`) does an unbounded `strcpy` of a 66-byte string into `g_packet+8`. That overruns the small `g_packet` heap block in `g_packetHeap` and overwrites the header of the adjacent `g_entry` block. The later `HeapFree(g_entry)` in `CacheJanitor` then fails with 0xc0000374.\nFix here: `scenarios!BuildPacket`. Replace the `strcpy` with a bounded copy such as `strncpy_s` or `memcpy` of at most the block size minus 8, or allocate `g_packet` large enough for the payload. Where `g_packet` is allocated, check that its size matches the longest payload.",
+ "error": null
+}

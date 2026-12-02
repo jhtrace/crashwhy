@@ -1,0 +1,57 @@
+{
+ "case": "case09",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 27.6,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "!heap -p -a 000001ac0d5708b0; db 000001ac0d5708a0-20 L80; u scenarios+96a0 L16; lmv m codec; ~*k 3",
+  "!heap -x 000001ac0d570880; !heap -p -a 000001ac0d570830; s-a 000001ac0d570000 L?2000 \"TEMPERATURE\"; dc 000001ac0d570850 L20; x codec!*; lm",
+  "u codec!Codec_DecodeFrame L30; da codec L0; s-a codec L6000 \"FABRIKAM\""
+ ],
+ "turns": 6,
+ "cost_usd": 0.1279594,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 23574,
+  "cache_read_input_tokens": 114454,
+  "output_tokens": 2219,
+  "output_tokens_details": {
+   "thinking_tokens": 684
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 23574,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1055,
+    "cache_read_input_tokens": 30965,
+    "cache_creation_input_tokens": 1687,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1687
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm confirming who overran the heap block. The `codec.dll` disassembly shows the culprit.\n\n`codec!Codec_DecodeFrame` takes a destination pointer and an input length. It writes a 21-byte `FABRIKAM-CODEC-FRAME:` header, then copies the input to `dest+0x15`. It then writes a terminating NUL at `dest+0x15+len`. It never receives the destination capacity, so it can't check bounds.\n\n**Why it crashed**\n- The process died with `0xc0000374` (heap corruption) on thread 45, inside `RtlFreeHeap`. That call came from `scenarios+0x96c7`, and the heap manager caught the damage while freeing the block at `0x1ac0d5708a0`.\n- The block just before it (`0x1ac0d570850`) holds 0x40 usable bytes. It contains `FABRIKAM-CODEC-FRAME:SENSOR-0042-TEMPERATURE-READING-21.5C-OK-0000\u2026`. That text runs past the end of the block and overwrites the next block's heap header. The header's previous-size field reads `0x3700`, which is ASCII `\"00\"`, where the block before it is 5.\n- The 0x40-byte allocation matches the `HeapAlloc(\u2026, 0x40)` I saw in `scenarios` near `+0x96d0`.\n- The frame text is longer than 64 \u2212 21 bytes, so the codec wrote past the end of the buffer.\n\nI couldn't confirm the exact call site in `scenarios`. It has no PDB, and `plugin.dll` isn't loaded in this dump.\n\nRoot cause: `codec.dll` (Fabrikam, third-party) `Codec_DecodeFrame` has no destination-size parameter. It writes a 21-byte header, the frame data and a NUL into the caller's buffer without any bounds check. `scenarios.exe` passes it a fixed 64-byte heap block, and the sensor frame overflows that block. The overflow corrupts the next heap block's header, and the corruption is detected when that block is freed.\n\nFix here: in `scenarios.exe`, at the code that allocates the 0x40-byte buffer and calls `Codec_DecodeFrame` (the allocation sits next to `scenarios+0x96c7`). Size the buffer as `0x15 + input_len + 1`, and reject or clamp inputs that would exceed it. Also ask Fabrikam for a decode API that takes the output buffer size.",
+ "error": null
+}

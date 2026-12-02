@@ -1,0 +1,54 @@
+{
+ "case": "case07",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 15.5,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "triage_threads",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "dq scenarios!g_scratch L1; !address 0000025814420000"
+ ],
+ "turns": 5,
+ "cost_usd": 0.0626724,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 11198,
+  "cache_read_input_tokens": 71664,
+  "output_tokens": 1069,
+  "output_tokens_details": {
+   "thinking_tokens": 60
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 11198,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 620,
+    "cache_read_input_tokens": 18317,
+    "cache_creation_input_tokens": 1961,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1961
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The dump shows a use-after-free of a global scratch buffer in our own code. The triage and the `g_scratch` check support this. I did not read the source.\n\n**What happened:** Thread 44 crashed with an access violation (c0000005) at `codec!Codec_Checksum+0x10`. The call chain is `scenarios!Uploader` \u2192 `scenarios!UploadChunk` (`app.cpp:566`) \u2192 `Codec_Checksum`. It read address `0x0000025814420000` with a length of `0x1000`.\n\n**Why the address is bad:**\n- `scenarios!g_scratch` still holds that same address, `0x0000025814420000`, so `UploadChunk` passed the stale global to the checksum.\n- The debugger has no memory mapped at that address, which fits a freed block.\n- `scenarios!ResetScratch` (`app.cpp:553`) frees the buffer and leaves `g_scratch` pointing at it. Nothing synchronizes it with the uploader thread.\n- `main` also writes to `g_scratch`.\n- No thread was inside `ResetScratch` when the dump was taken, so the free happened earlier.\n- `codec.dll` is a victim here. It only read the pointer it was given.\n\nRoot cause: `scenarios!ResetScratch` frees the `g_scratch` buffer without clearing the pointer or coordinating with the uploader thread. `UploadChunk` then passed the dangling pointer to `codec!Codec_Checksum`, which read freed memory.\n\nFix here: `ResetScratch` in `scenarios.exe` (`app.cpp:553`). Set `g_scratch` to null or a new buffer when freeing, and guard it with a lock or ownership so `UploadChunk` (`app.cpp:566`) never uses a buffer that is being freed. `UploadChunk` should also check for null before calling the codec.",
+ "error": null
+}

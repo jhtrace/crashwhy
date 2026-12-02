@@ -1,0 +1,57 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 26.5,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".ecxr; ub scenarios!FrameJanitor+27; uf scenarios!FrameJanitor; db 1ac0d5708a0-20 L60; !heap -p -a 1ac0d5708b0; ~*k 3",
+  "db 1ac0d570800 L80; x scenarios!g_frame*; dq scenarios!g_frameMeta L1; uf scenarios!DecodeIncoming; lmvm codec; ~44k",
+  "x codec!*; uf codec!Codec_DecodeFrame; da 00007ff7`521f7190"
+ ],
+ "turns": 6,
+ "cost_usd": 0.1368045,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 25446,
+  "cache_read_input_tokens": 118625,
+  "output_tokens": 2313,
+  "output_tokens_details": {
+   "thinking_tokens": 782
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25446,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 972,
+    "cache_read_input_tokens": 33094,
+    "cache_creation_input_tokens": 1432,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1432
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Heap corruption: `FrameJanitor` crashed with `0xc0000374` when it freed a heap block whose header had already been overwritten. The overwrite came from `codec.dll`, called by `DecodeIncoming`. I'm confident in the diagnosis, though I didn't open the source.\n\n- **The crash:** `scenarios!FrameJanitor+0x27` calls `HeapFree(g_frameHeap, 0, g_frameMeta)`. `g_frameMeta` is the block at `0x1ac0d5708b0`, and its heap header at `\u20268a0` holds ASCII `\"0000\u2026\"`.\n- **The buffer before it:** `g_frame` is a 64-byte block at `\u2026860`, with its own header at `\u2026850`. Its contents run past byte 64 and into the next block's header: `FABRIKAM-CODEC-FRAME:SENSOR-0042-TEMPERATURE-READING-21.5C-OK-0000\u2026`.\n- **Where the overrun comes from:** `DecodeIncoming` calls `Codec_DecodeFrame(input, 0x40, g_frame, 0x40)`. Disassembly of `Codec_DecodeFrame` shows it:\n  - writes a fixed 21-byte prefix, `FABRIKAM-CODEC-FRAME:`, into the output;\n  - copies `len` (64) bytes at offset +21;\n  - writes a NUL at `[out + 0x15 + len]`.\n- **Why it overflows:** the codec writes up to 86 bytes into a 64-byte buffer. The 22 extra bytes overwrite the next block's heap header, which is `g_frameMeta`.\n- **Why the stack is misleading:** the corruption was silent. It only showed up when `FrameJanitor` (a different thread) freed the neighbouring block.\n\nRoot cause: `DecodeIncoming` in scenarios.exe allocates `g_frame` at exactly 64 bytes and passes 64 as the length. `codec.dll` (Fabrikam, third party) adds a 21-byte prefix and a terminator, so it writes up to 86 bytes. That overruns the heap block and corrupts the next block's header, which `FrameJanitor` then frees.\nFix here: in scenarios.exe, allocate `g_frame` as at least `len + 22` bytes (for example 128). Do this where `g_frame` is allocated and called from `DecodeIncoming`. Also check the codec's documented output-size contract, and ask Fabrikam to document it or bound its writes.",
+ "error": null
+}

@@ -1,0 +1,51 @@
+{
+ "case": "case09",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 17.7,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "triage_threads"
+ ],
+ "commands": [],
+ "turns": 4,
+ "cost_usd": 0.05731120000000001,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 10158,
+  "cache_read_input_tokens": 53792,
+  "output_tokens": 1128,
+  "output_tokens_details": {
+   "thinking_tokens": 85
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 10158,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 856,
+    "cache_read_input_tokens": 17378,
+    "cache_creation_input_tokens": 1860,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1860
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The heap corruption comes from the third-party `codec.dll`. `codec!Codec_DecodeFrame` writes past the end of a 64-byte buffer that our code gave it. I read this from the triage output and didn't disassemble `Codec_DecodeFrame` to confirm it.\n\n- **The crash:** the process died with a heap-corruption failure (0xc0000374, `HEAP_FAILURE_BUFFER_OVERRUN`). The failure was caught on thread 45 when `scenarios+0x96c7` called `RtlFreeHeap` on the block at `000001ac0d5708a0`. That header was already damaged.\n- **The damage:** the data across the damaged header is the text `FABRIKAM-CODEC-FRAME:SENSOR-0042-TEMPERATURE-READING-21.5C-OK-000\u2026`. That text is codec's own frame payload, so codec wrote it. It is longer than the 64-byte block just before the damaged one (`000001ac0d570850`), so it ran into the next block's header.\n- **The call:** `scenarios+0x93f0` calls `codec!Codec_DecodeFrame` with that 64-byte block as the output buffer. It passes 64 as argument 4, which looks like the buffer capacity. Thread 44 is inside the call in the dump. The overrun was done there, and thread 45 only hit the damaged header later, when it freed the neighbouring block.\n\nPage heap (`gflags /p /enable scenarios.exe /full`) would stop the program at the bad write itself, if you want to confirm.\n\nRoot cause: `codec!Codec_DecodeFrame` (third-party Fabrikam codec.dll) writes a frame payload longer than the 64-byte capacity our code passed it from `scenarios+0x93f0`. That overruns the heap block and corrupts the next block's header, and the heap detects it when `scenarios+0x96c7` frees that block.\n\nFix here: Report the overrun to the codec vendor and ask for a fixed `codec.dll`. Until then, change the call at `scenarios+0x93f0` (the thread-44 worker, around `scenarios+0x9460`) to allocate an output buffer large enough for the biggest frame the codec can produce, not a fixed 64 bytes. Also check the frame size before calling the codec.",
+ "error": null
+}

@@ -1,0 +1,57 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 23.3,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "u scenarios!FrameJanitor L20; db 1ac0d5708a0-20 L80; !heap -p -a 1ac0d5708b0; lm",
+  "!heap -p -a 1ac0d570850; ln scenarios!g_frameMeta; dq scenarios!g_frameMeta L1; ~* k 6; x codec!*; du 1ac0d570840",
+  "uf scenarios!DecodeIncoming; uf codec!Codec_DecodeFrame; dq scenarios!g_scratch L2"
+ ],
+ "turns": 6,
+ "cost_usd": 0.1443846,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 28289,
+  "cache_read_input_tokens": 113506,
+  "output_tokens": 1985,
+  "output_tokens_details": {
+   "thinking_tokens": 511
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 28289,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1020,
+    "cache_read_input_tokens": 35181,
+    "cache_creation_input_tokens": 2189,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2189
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm closing in on the cause. `FrameJanitor` fails when it frees the block `g_frameMeta` points to. The 3rd-party `codec.dll` writes past the end of the `g_frame` buffer that `DecodeIncoming` hands it, and the overrun is what damaged that block.\n\nFindings:\n- **Crash:** Thread 45 aborted with c0000374 (heap corruption) inside `HeapFree` in `scenarios!FrameJanitor+0x27`. It was freeing `g_frameMeta` (0x1ac0d5708b0). The heap block header just before it holds ASCII text (`-TEMPERATURE-READING-21.5C-OK-0000...`) instead of header data.\n- **Writer:** Thread 44 (`SensorReader` \u2192 `DecodeIncoming`) calls `Codec_DecodeFrame(src, 0x40, g_frame)`.\n  - `Codec_DecodeFrame` writes a 0x15-byte prefix at the start of the buffer.\n  - It then decodes the 0x40 bytes at offset 0x15 and writes a NUL at `[buf + 0x40 + 0x15]`.\n  - So it writes 0x56 bytes in total.\n- **Mismatch:** `DecodeIncoming` passes 0x40 as if it were the buffer capacity, and `g_frame` is only about 0x40 bytes. The extra 0x16 bytes spill into the next heap block, which is `g_frameMeta`'s header. I didn't confirm `g_frame`'s allocation size in the dump, so that part is inferred from the size argument and the damaged header.\n\nRoot cause: `scenarios!DecodeIncoming` gives `codec!Codec_DecodeFrame` a 0x40-byte `g_frame` buffer with length 0x40. The codec writes a 0x15-byte prefix, the 0x40 payload bytes and a terminator, which is 0x16 bytes more than the buffer holds. That corrupts the neighbouring heap block's header, and `FrameJanitor` crashes when it frees that block.\nFix here: `scenarios!DecodeIncoming` (and wherever `g_frame` is allocated). Make `g_frame` at least payload + 0x16 bytes (for example 0x56 or more). If the codec treats the length as the output capacity, pass `capacity - 0x16` instead. Also ask the `codec.dll` vendor to document or bounds-check this length contract.",
+ "error": null
+}

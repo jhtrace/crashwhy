@@ -1,0 +1,51 @@
+{
+ "case": "case02",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 14.3,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "triage_threads"
+ ],
+ "commands": [],
+ "turns": 4,
+ "cost_usd": 0.058167199999999995,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 10267,
+  "cache_read_input_tokens": 54492,
+  "output_tokens": 1163,
+  "output_tokens_details": {
+   "thinking_tokens": 0
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 10267,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 874,
+    "cache_read_input_tokens": 17667,
+    "cache_creation_input_tokens": 1681,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1681
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-unload: a threadpool timer callback in plugin.dll fired after the DLL was freed.\n\n**What the dump shows**\n- Thread 44 hit an access violation (c0000005) while executing at `plugin!FlushStats` (plugin.cpp:10), at address 00007fff508e1330. The faulting instruction was `lock inc [g_flushes]`.\n- That address is inside plugin.dll's old range, 7fff508e0000\u20137fff508ed000. The module is no longer loaded, so the page isn't executable. The fault is an instruction fetch (parameter 0 = 8, execute).\n- The stack is `FlushStats` \u2190 `ntdll!TppTimerpExecuteCallback` \u2190 `TppWorkerThread`. So `FlushStats` is a callback for a thread pool timer, set up with `CreateThreadpoolTimer` or `SetThreadpoolTimer`. The timer's `_TP_TIMER` is 0x29a0a6397c0.\n- The timer was still armed when `FreeLibrary` unloaded plugin.dll. When it next fired, the pool called into unmapped code.\n- Thread 45 is the same fault, already in WER (crash reporting).\n\n**Fix**\nIn plugin.dll's shutdown path, which runs before the DLL is unloaded, do this:\n1. Call `SetThreadpoolTimer(timer, NULL, 0, 0)` to stop the timer.\n2. Call `WaitForThreadpoolTimerCallbacks(timer, TRUE)` to cancel pending callbacks and wait for any running ones.\n3. Call `CloseThreadpoolTimer(timer)`.\n\nAlternatively, create the timer with a callback environment that holds the module with `SetThreadpoolCallbackLibrary`. Another option is to have `FlushStats` call `FreeLibraryWhenCallbackReturns`. The host also shouldn't call `FreeLibrary` on plugin.dll until the plugin has finished this teardown.\n\nRoot cause: plugin.dll was unloaded while its threadpool timer for `FlushStats` (plugin.cpp:10) was still armed. The timer later fired and the pool jumped into the unmapped DLL, which caused an execute access violation.\nFix here: plugin.dll's shutdown/unload path. Disarm the timer, call `WaitForThreadpoolTimerCallbacks(timer, TRUE)` and `CloseThreadpoolTimer` before the DLL can be freed. Also make scenarios.exe wait for that teardown before it calls `FreeLibrary`.",
+ "error": null
+}

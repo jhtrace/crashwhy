@@ -1,0 +1,55 @@
+{
+ "case": "case04",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 19.2,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "uf scenarios!OpenLog; ub shield+0x1022; u shield+0x1000 L12; dq scenarios+0x171e0 L4",
+  "dq shield+0x30c0 L2; du scenarios+0x171e0; dps scenarios+0xe0d0 L1; x shield!*; ~* k 3"
+ ],
+ "turns": 5,
+ "cost_usd": 0.1032037,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 20130,
+  "cache_read_input_tokens": 74797,
+  "output_tokens": 1518,
+  "output_tokens_details": {
+   "thinking_tokens": 228
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 20130,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 871,
+    "cache_read_input_tokens": 20313,
+    "cache_creation_input_tokens": 8897,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 8897
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in `shield.dll`, which is third-party. `shield.dll` is hooking `CreateFileW` and dereferences a global pointer that was never set.\n\n- **Crash:** The faulting thread is 44, the `LogWriter` thread. It died with a read access violation at address 0 in `ucrtbase!wcslen`.\n- **Stack:** `LogWriter` \u2192 `scenarios!OpenLog+0x38` \u2192 `shield+0x1022` \u2192 `wcslen`.\n- **Our code is fine:** `OpenLog` calls `CreateFileW` with a valid literal, `C:\\ProgramData\\scenarios\\service\u2026.log`. That call lands inside `shield` instead of kernel32, so `shield` is intercepting `CreateFileW`.\n- **Where it breaks:** The hook at `shield+0x1000` loads the global at `shield+0x30c0` and passes it to its internal string-length helper, which calls `wcslen`. That global holds 0 in the dump. The slot next to it holds a kernel32 pointer, probably the original `CreateFileW`.\n- **Why it's null:** The hook is live, but `shield`'s own state (its path or filter string) was never initialized. This is likely an init race or a failed init. `LogWriter` opened the log before `shield` finished setting up, or `shield`'s init failed and nobody checked.\n- **Limits of the evidence:** `shield` has no symbols, so I can't see what is meant to fill that global. I didn't confirm whether init failed or hadn't run yet.\n\nRoot cause: `shield.dll` (third party) hooks `CreateFileW`. Its hook passes an uninitialized, null global at `shield+0x30c0` to `wcslen`. `scenarios!OpenLog` on the `LogWriter` thread triggers it with a valid path, which causes the access violation.\n\nFix here: Update or reconfigure `shield.dll`, or get a fix from its vendor, so its state is initialized before the hook goes live. In `scenarios.exe`, make sure `shield`'s init has completed, and its return value is checked, before `LogWriter` starts and calls `OpenLog` (`scenarios!OpenLog`). Alternatively, don't load `shield` into this process.",
+ "error": null
+}

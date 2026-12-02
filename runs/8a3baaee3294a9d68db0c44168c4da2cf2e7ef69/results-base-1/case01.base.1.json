@@ -1,0 +1,61 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 33.3,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".ecxr; !heap -p -a 0000019dd49c08a0; u scenarios!CacheJanitor; dps 0000019dd49c0860 L20; ~* k 3",
+  "uf scenarios!PacketWriter; db 0000019dd49c0868 L48; dq scenarios!g_entry L1; dq scenarios!g_packetHeap L1; ln 00007ff7521e9a30",
+  "uf scenarios!BuildPacket; da 00007ff7`521f7140",
+  "dq scenarios!g_packet L1; !heap -x 0000019dd49c0868; uf scenarios!main",
+  "dq scenarios!g_packet L1; !heap -x 0000019dd49c0868"
+ ],
+ "turns": 8,
+ "cost_usd": 0.1458479,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 26035,
+  "cache_read_input_tokens": 178919,
+  "output_tokens": 2378,
+  "output_tokens_details": {
+   "thinking_tokens": 547
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 26035,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1055,
+    "cache_read_input_tokens": 33062,
+    "cache_creation_input_tokens": 390,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 390
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The process died with a heap-corruption fast-fail (`c0000374`). Thread 45, a `CacheJanitor` worker, hit it inside `HeapFree` on `g_entry`. That free only detected the damage. The corruption happened earlier, when the `PacketWriter` thread (thread 44) overran a heap buffer.\n\n- **The overrun:** `PacketWriter` calls `BuildPacket` with a hard-coded 66-character string, `\"HELLO-FROM-PACKET-WRITER-THIS-PAYLOAD-IS-TOO-LONG-0123456789ABCDEF\"`. `BuildPacket` does an unbounded `strcpy(g_packet + 8, str)`.\n- **The buffer:** `g_packet` is a heap block at `0x19dd49c0860`. It is 0x40 bytes including the heap header, so roughly 0x30 usable, and the copy starts 8 bytes in. The 67 bytes written (string plus NUL) run about 0x1B bytes past the end of the block.\n- **The damage:** The overflow overwrote the next block's heap header at `\u20260890`. It also overwrote the start of that block's user data at `\u202608a0`, which is `g_entry`. Memory at `\u20260868` holds the ASCII text, and `!heap -x` reports \"invalid block Previous\" at `\u20260890`.\n- **The detection:** `CacheJanitor` later calls `HeapFree(g_packetHeap, 0, g_entry)`. The heap checks that block's now-garbage header and fast-fails.\n- **Third-party code:** None of it is involved. `plugin.dll` isn't in the dump's module list, and the only other non-system module, `codec`, doesn't appear on any stack.\n\nRoot cause: `BuildPacket` in scenarios.exe copies a string into the `g_packet` heap block (offset 8) with an unbounded `strcpy`. The string, passed by `PacketWriter`, is longer than the block, so it overwrites the adjacent heap block's header and data. The later `HeapFree` in `CacheJanitor` (`scenarios!CacheJanitor+0x27`) then detects the damage and crashes.\n\nFix here: `scenarios!BuildPacket`, at the `strcpy(g_packet + 8, str)` call. Replace it with a bounded copy such as `strncpy_s` or `memcpy` with a length check against the allocated size minus 8. Alternatively, allocate `g_packet` large enough for the longest payload, and reject or truncate input that doesn't fit. Check `PacketWriter`'s payload string too.",
+ "error": null
+}

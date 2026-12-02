@@ -1,0 +1,55 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 18.4,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "!address 0000025814420000; !address 0000025814410000; u scenarios+0xa980 scenarios+0xa9d9; ub codec!Codec_Checksum; ~*k 3",
+  "dq scenarios+0x1bc48 L2; !heap -p -a 0000025814420000; !address 0000025814420000 -f:VAR; .exr -1; dd scenarios+0x1bb78 L1; dps scenarios+0x1bc40 L8"
+ ],
+ "turns": 5,
+ "cost_usd": 0.11184949999999999,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 22039,
+  "cache_read_input_tokens": 84595,
+  "output_tokens": 1521,
+  "output_tokens_details": {
+   "thinking_tokens": 221
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 22039,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 786,
+    "cache_read_input_tokens": 30413,
+    "cache_creation_input_tokens": 706,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 706
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a read access violation in `codec!Codec_Checksum+0x10`, in codec.dll. That module is third-party, but the bad argument comes from our code.\n\n- **Faulting instruction:** `movzx r9d, byte ptr [rcx+r8]` reads address `0x0000025814420000`. That page isn't mapped in the dump. The fault is at offset 0, the very first byte.\n- **Caller:** the call comes from scenarios.exe at `scenarios+0xa990`. It loads the global at `scenarios+0x1bc48` into `rcx`, sets `rdx=0x1000`, and calls `Codec_Checksum` through an import. It then adds the result to the global at `scenarios+0x1bb78`.\n- **The global buffer pointer:** the global at `scenarios+0x1bc48` holds `0x25814420000`, which is page-aligned. It sits in a region that is no longer mapped. That makes it a stale pointer to a buffer that was freed or unmapped, or one that was never valid. It is not null.\n- **Codec's behavior:** `Codec_Checksum` takes a pointer and a length and trusts both. It did what it was told.\n\nI couldn't tell who released the buffer. scenarios.exe has no symbols, and `!heap -p` returned nothing for that address. Treat \"freed\" as the most likely explanation, not a confirmed one.\n\nRoot cause: scenarios.exe (worker thread 44, function at `scenarios+0xa990`) passes the global buffer pointer at `scenarios+0x1bc48` to `codec!Codec_Checksum` with length 0x1000. That pointer refers to memory that is no longer mapped (`0x25814420000`), so the checksum's first read faults.\nFix here: in scenarios.exe, around `scenarios+0xa990` and wherever the global at `scenarios+0x1bc48` is allocated and freed. Make the buffer's lifetime cover every use, by synchronizing or reference-counting it. Set the pointer to null when it is released, and check it before calling `Codec_Checksum`. No change is needed in codec.dll.",
+ "error": null
+}

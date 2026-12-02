@@ -1,0 +1,55 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 18.1,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "!address 0000025814420000; !address 0000025814410000; u scenarios+0xa970 scenarios+0xa9e0; ~*k",
+  "dq scenarios+0x1bc48 L2; u codec!Codec_Checksum L14; !heap -s"
+ ],
+ "turns": 5,
+ "cost_usd": 0.1249015,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 25557,
+  "cache_read_input_tokens": 87795,
+  "output_tokens": 1387,
+  "output_tokens_details": {
+   "thinking_tokens": 210
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25557,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 730,
+    "cache_read_input_tokens": 33612,
+    "cache_creation_input_tokens": 1026,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1026
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in our code, not in codec.dll. `scenarios.exe` calls `Codec_Checksum` on a buffer that is no longer mapped.\n\n- **Crash:** Thread 44 took an access violation reading `0x25814420000`. The faulting instruction was in `codec!Codec_Checksum+0x10`, the first byte read of the loop, with the index at 0.\n- **Call site:** The caller is `scenarios+0xa990`, which loads the global pointer at `scenarios+0x1bc48` and passes it with a length of `0x1000`. That global still holds `0x25814420000`, so a stale pointer is being used.\n- **Memory state:** That page is not mapped in the dump. It sits outside every heap and the other committed regions. The buffer was most likely freed or decommitted by another part of the program while the global kept pointing at it.\n- **Why not codec.dll:** `Codec_Checksum` is a plain FNV-1a hash loop. It does exactly what it is told with the pointer and length it receives.\n- **Limits:** There are no PDBs for `scenarios.exe`, so I can't name the source line. I also haven't identified which code released the buffer.\n\nRoot cause: The worker thread in `scenarios.exe` (`scenarios+0xa990`) checksums a 0x1000-byte buffer through a global pointer (`scenarios+0x1bc48`) that has gone stale. The memory behind it is unmapped, so the first read in `codec!Codec_Checksum` faults. This is a use-after-free or lifetime bug in our code.\n\nFix here: In `scenarios.exe`, find where the buffer behind the global at `scenarios+0x1bc48` is freed or unmapped, and where the checksum function at `scenarios+0xa990` reads it. Either keep the buffer alive until all users are done, or guard the pointer with a lock or ownership. Clear the global when the buffer is released, and check it for null before calling `Codec_Checksum`.",
+ "error": null
+}

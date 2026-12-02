@@ -1,0 +1,75 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 54.7,
+ "tool_calls": 14,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "Bash",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "!heap -p -a 0000019dd49c08a0; db 0000019dd49c0840 L90; ub scenarios+0x9197 L12; lm m codec; ~*k 3",
+  "lmvm codec; x codec!*; x scenarios!*; s -a 0 L?0x7fffffffffff \"PACKET-WRITER\"",
+  "u scenarios+0x9197 L8; ub scenarios+0x9166 L0; u scenarios+0x9060 L40",
+  "u scenarios+0x9197 L30",
+  "s -b scenarios L0x22000 4b f7 1f 52 f7 7f; s -b scenarios L0x22000 20 40 54 4b f7",
+  ".logopen /u C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\u.txt; u scenarios+0x1000 L1800; .logclose; .shell -i - findstr /C:\"1714b\" /C:\"f714b\" C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\u.txt",
+  "grep -n -B12 -A12 \"521f714b\\|521f7148\" \"C:\\Users\\runneradmin\\.claude\\projects\\C--Users-RUNNER-1-AppData-Local-Temp-tmpkairohca\\de658c2a-9e25-4943-905f-d255ad39a521\\tool-results\\mcp-windbg-run_cdb_command-1796185850868-w3cx5x.txt\" | head -80",
+  ".shell -ci \"u scenarios+0x8000 L1000\" findstr /C:\"1f714b\" /C:\"scenarios+0x1714b\"",
+  ".shell -ci \"u scenarios+0x8000 L1000\" findstr 714b",
+  "u scenarios+0x9bd0 L50; u scenarios+0x9300 L40",
+  "u scenarios+0x9d00 L50",
+  "u codec!Codec_Checksum L14; u codec!Codec_DecodeFrame L30; db scenarios+0x17130 L60"
+ ],
+ "turns": 15,
+ "cost_usd": 0.2443726,
+ "usage": {
+  "input_tokens": 32,
+  "cache_creation_input_tokens": 37527,
+  "cache_read_input_tokens": 445906,
+  "output_tokens": 4961,
+  "output_tokens_details": {
+   "thinking_tokens": 2038
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 37527,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1276,
+    "cache_read_input_tokens": 44017,
+    "cache_creation_input_tokens": 2588,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2588
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The process crashed because a block on the heap was overrun, and the corruption was caught later when a neighbouring block was freed. I didn't find the exact caller that made the bad copy.\n\n**What happened**\n- Thread 45 raised `0xc0000374` (heap corruption) from `RtlFreeHeap`. It was freeing a 0x30-byte block at `0x19dd49c08a0` from a free loop in `scenarios+0x9197`. That loop allocates and frees 0x30-byte blocks in a tight cycle, and it is only where the damage showed up.\n- The heap header in front of that block had been overwritten with text. The bytes at `0x19dd49c0868` through `0x19dd49c08aa` read `HELLO-FROM-PACKET-WRITER-THIS-PAYLOAD-IS-TOO-LONG-0X23456789ABCDEF`, which is 67 bytes. The block before it only had room for about 0x28 bytes.\n- That string is a literal in `scenarios.exe`, at `scenarios+0x17140`. So our code supplied an oversized payload, and it was copied into a fixed-size heap block without a size check.\n- The copy appears to go through `codec.dll`, which comes from someone else. `Codec_DecodeFrame(src, len, dst)` writes a 0x15-byte header into `dst`. It then copies `len` bytes to `dst+0x15` and writes a terminating NUL, and it takes no destination size. It can't tell how big `dst` is, so it trusts the caller's `len`.\n- `codec.dll` has no PDB and I couldn't confirm which function in `scenarios.exe` called it. The link to `codec.dll` is an inference from its disassembly and the payload text, not something I traced through a call stack.\n\n**Fix**\n- Find the code in `scenarios.exe` that builds the packet and calls `Codec_DecodeFrame`.\n- Allocate at least `len + 0x15 + 1` bytes for the destination. Alternatively, reject any payload longer than the buffer allows before the call.\n- To catch the writer directly on the next run, enable page heap with `gflags /p /enable scenarios.exe /full`.\n\nRoot cause: A payload of about 67 bytes was copied through `codec.dll`'s `Codec_DecodeFrame` into a heap block holding roughly 0x28 bytes of data. The copy has no destination bound, and it wrote over the next block's heap header, so `RtlFreeHeap` failed with `0xc0000374` on the next free.\nFix here: In `scenarios.exe`, at the call site of `codec!Codec_DecodeFrame`, size the destination buffer to at least `len + 0x15 + 1` or reject a `len` that is too big. The `scenarios+0x9197` free loop is only where the corruption was detected.",
+ "error": null
+}

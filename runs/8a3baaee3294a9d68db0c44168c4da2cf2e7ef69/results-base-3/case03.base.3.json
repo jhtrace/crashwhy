@@ -1,0 +1,57 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 22.3,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".ecxr; u scenarios!TouchSession-10 L8; ub scenarios!TouchSession+a; dps rcx L6; !heap -p -a rcx; ~*k 3",
+  "lmvm codec; x codec!*; x scenarios!*Session*; ln 00007ff7521eedd8; ln 00007ff7521e9a8f; s-b 00007ff7521e0000 00007ff752202000 52 52 52 52 52 52 52 52; !address 00000155356fc930",
+  "uf scenarios!SessionCleanup; uf scenarios!SessionWorker; uf scenarios!CloseSession; uf scenarios!ExpireSessions"
+ ],
+ "turns": 6,
+ "cost_usd": 0.1333427,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 25470,
+  "cache_read_input_tokens": 114447,
+  "output_tokens": 1999,
+  "output_tokens_details": {
+   "thinking_tokens": 386
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25470,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 972,
+    "cache_read_input_tokens": 32320,
+    "cache_creation_input_tokens": 2230,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2230
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've got enough from the dump to explain the crash, so I'm writing it up now.\n\n**What happened**\n\n- Thread 44 crashed in `scenarios!TouchSession+0xa` with an access violation. The instruction is `jmp [rax+8]`, a virtual call, and `rax` is `0x5252525252525252`.\n- `g_userSession` (`scenarios.exe`) still points to `0x155356fc930`. That block is filled with `0x52` bytes, so the object is already freed and poisoned. Its vtable pointer is garbage, and the virtual call jumped through it.\n- Two of our own thread routines race on that global, and nothing synchronizes them:\n  - `SessionCleanup` sleeps 100 ms, then calls `CloseSession`. That calls the virtual deleting destructor (`call [vtable+0]`, with `edx=1`) on `g_userSession`. The global is never set to null afterward.\n  - `SessionWorker` sleeps 400 ms, then calls `TouchSession`. That loads `g_userSession` and calls the virtual `Touch` (`[vtable+8]`).\n- The cleanup thread always wins the race, because 100 ms is shorter than 400 ms. The worker then uses a dangling pointer. `CloseSession` checks the pointer for null, but that doesn't help, because the pointer is never cleared.\n- This is our own bug. `codec.dll` is loaded but isn't on any relevant stack. `plugin.dll` isn't loaded at all.\n- I didn't read the source and didn't run `triage_threads`. The diagnosis comes from the disassembly of `SessionCleanup`, `SessionWorker`, `CloseSession` and `TouchSession`, plus the freed-memory contents.\n\nRoot cause: `SessionCleanup` deletes the `g_userSession` object through `CloseSession` while `SessionWorker` is still going to call `TouchSession` on it. `g_userSession` is never nulled or protected by a lock or refcount, so `TouchSession` makes a virtual call through a freed, poisoned object (use-after-free).\n\nFix here: `scenarios.exe`, in `CloseSession` (`SessionCleanup`) and `TouchSession` (`SessionWorker`). Make the delete and the use mutually exclusive. Either guard both with a lock, with `CloseSession` setting `g_userSession = nullptr` under that lock and `TouchSession` null-checking under it, or hold the session in a `shared_ptr`/refcount. Alternatively, join the worker thread before closing the session.",
+ "error": null
+}

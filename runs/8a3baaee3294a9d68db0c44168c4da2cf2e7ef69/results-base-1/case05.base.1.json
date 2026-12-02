@@ -1,0 +1,55 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 20.6,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "!address 0000025814420000; ub 00007ff7521ea9a6 L12; u 00007ff7521ea9a6 L10; !heap -p -a 0000025814420000",
+  "dq scenarios+0x1bc48 L1; !address 0000025814410000; .lastevent; ~*k 3"
+ ],
+ "turns": 5,
+ "cost_usd": 0.1055572,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 20675,
+  "cache_read_input_tokens": 74032,
+  "output_tokens": 1543,
+  "output_tokens_details": {
+   "thinking_tokens": 286
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 20675,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 853,
+    "cache_read_input_tokens": 20680,
+    "cache_creation_input_tokens": 9073,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 9073
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is an access violation in `codec.dll!Codec_Checksum`, called from our `scenarios.exe`. The bug is in our code, not in codec.\n\n- **Fault:** thread 44 faulted on its first read, `movzx r9d, byte ptr [rcx+r8]`. At that point `rcx` was `0x25814420000` and `r8` was 0, so the address was `0x25814420000`.\n- **Caller:** `scenarios+0xa990` loads the global at `scenarios+0x1bc48` into `rcx`, sets `edx` to `0x1000`, and calls `Codec_Checksum` through the import table. It then adds the result to a running total at `scenarios+0x1bb78`.\n- **Buffer state:** the global still holds `0x25814420000`, so the pointer was never nulled. The dump has no mapping for that page, and `!address` reports no memory there. The buffer was most likely freed or decommitted, or it never pointed to a committed 4 KB region.\n- **Not codec's fault:** codec only reads the 4096 bytes it was handed. The checksum thread, a worker started at `scenarios+0xa9d9`, is working from a stale or invalid buffer pointer.\n- **What I couldn't see:** there are no symbols for `scenarios.exe`, so I have no source lines. I also didn't find which thread freed the buffer. The other threads are idle in sleeps or waits (`SleepEx`, `GetQueuedCompletionStatus`, `WaitForSingleObject`).\n\nRoot cause: `scenarios.exe` passes `Codec_Checksum` a global buffer pointer (`scenarios+0x1bc48`) that refers to unmapped memory, probably freed or never committed. The checksum worker reads it with no synchronization or lifetime guarantee, so the read faults.\n\nFix here: in `scenarios.exe`, in the checksum routine at `scenarios+0xa990` and in whatever code allocates and frees the global at `scenarios+0x1bc48`. Keep the buffer alive and valid for as long as the checksum thread uses it. Either synchronize the free with the worker or give the worker its own reference. Check the pointer and size before calling codec.",
+ "error": null
+}

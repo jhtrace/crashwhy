@@ -1,0 +1,61 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 25.4,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "!address 0000025814420000; ub scenarios!UploadChunk+0x16 L8; uf scenarios!UploadChunk; uf scenarios!Uploader; lm m codec",
+  "dq scenarios!g_scratch L1; x scenarios!*; ~* k 3",
+  "dq scenarios!g_scratch L1; x scenarios!*Scratch*; x scenarios!*Free*; x scenarios!*Reset*; x scenarios!*Release*",
+  "uf scenarios!ResetScratch; uf scenarios!ReleaseBuffer; uf scenarios!RenderPage",
+  ".foreach (a {s-b scenarios L?0x15000 e8}) {}; ~* k 4"
+ ],
+ "turns": 8,
+ "cost_usd": 0.1769769,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 35463,
+  "cache_read_input_tokens": 162789,
+  "output_tokens": 1881,
+  "output_tokens_details": {
+   "thinking_tokens": 199
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 35463,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 706,
+    "cache_read_input_tokens": 33883,
+    "cache_creation_input_tokens": 10661,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 10661
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free of a global scratch buffer. The caller, `scenarios.exe`, is at fault. `codec.dll` only faulted on the bad pointer it was handed.\n\n**What the dump shows**\n- Thread 44 hit an access violation (c0000005) at `codec!Codec_Checksum+0x10`. It was reading address `0x25814420000`.\n- The call chain is `Uploader` \u2192 `UploadChunk` \u2192 `Codec_Checksum`. `UploadChunk` loads the global `scenarios!g_scratch` and passes it to `Codec_Checksum` with length 0x1000. `Uploader` calls it in an endless loop with a 5 ms sleep.\n- `g_scratch` still holds `0x25814420000`, but that page is no longer mapped. The memory map shows nothing there.\n- `scenarios!ResetScratch` calls `VirtualFree(g_scratch, 0, MEM_RELEASE)` and never sets `g_scratch` to NULL. It also takes no lock and doesn't stop the uploader first.\n- The uploader thread keeps running while the buffer is released. Its next `UploadChunk` reads the dangling pointer and faults.\n\nI didn't find which thread called `ResetScratch`. I tried one search for callers and got no usable result. The dangling global and the unsynchronized free explain the crash on their own.\n\nRoot cause: `ResetScratch` in `scenarios.exe` releases the `g_scratch` buffer with `VirtualFree` but leaves the global pointing at it. The `Uploader` thread then passes that freed pointer to `codec.dll!Codec_Checksum` through `UploadChunk`, which faults.\n\nFix here: `scenarios!ResetScratch`, which is the `VirtualFree` of `g_scratch`. Make it null `g_scratch` and stop the uploader from using the buffer at the same time. For example, guard `g_scratch` with a lock or an atomic swap, and have `UploadChunk` skip its work when the pointer is NULL. Alternatively, stop or join the `Uploader` thread before resetting.",
+ "error": null
+}

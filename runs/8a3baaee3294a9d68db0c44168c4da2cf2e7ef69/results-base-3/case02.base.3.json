@@ -1,0 +1,55 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 15.4,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "~*k 6",
+  "x plugin!*; x scenarios!*"
+ ],
+ "turns": 5,
+ "cost_usd": 0.1112938,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 22946,
+  "cache_read_input_tokens": 54798,
+  "output_tokens": 1401,
+  "output_tokens_details": {
+   "thinking_tokens": 59
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 22946,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 888,
+    "cache_read_input_tokens": 18820,
+    "cache_creation_input_tokens": 13206,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 13206
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The evidence is enough to answer, so I'm skipping that large symbol dump.\n\n**What happened**\n- The crash is an access violation on an *execute* (parameter 0 = 8) at `00007fff508e1330`, which is `plugin!FlushStats`.\n- The module list shows `plugin.dll` under \"Unloaded modules\" at `7fff508e0000-7fff508ed000`. The DLL was unloaded, so that address range no longer holds code. The debugger resolves the address only because the PDB matches the old image.\n- The faulting thread (44) is a thread-pool worker. The stack is `ntdll!TppWorkerThread` \u2192 `TppTimerpExecuteCallback` \u2192 `plugin!FlushStats`. A thread-pool timer created by plugin.dll (a `CreateThreadpoolTimer` or timer-queue callback) was still armed or in flight after the DLL was freed. When the timer fired, it jumped into unmapped plugin code.\n- Nothing from the third-party `codec` module is involved.\n\n**Root cause:** `plugin.dll` was unloaded (`FreeLibrary`) while its thread-pool timer for `FlushStats` was still active. The timer fired and executed code in the unloaded image, which caused the access violation.\n\n**Fix here:** Fix the plugin's shutdown and unload path (`plugin.dll`, the code that creates the `FlushStats` timer, `plugin.cpp`). Before the DLL can be unloaded, cancel the timer (`SetThreadpoolTimer(timer, nullptr, 0, 0)`). Then call `WaitForThreadpoolTimerCallbacks(timer, TRUE)` and `CloseThreadpoolTimer`. If you use a timer queue, use `DeleteTimerQueueTimer` or `DeleteTimerQueueEx` with `INVALID_HANDLE_VALUE` so it blocks until callbacks finish. In `scenarios.exe`, call the plugin's shutdown function before `FreeLibrary`.\n\nRoot cause: plugin.dll was unloaded while its thread-pool timer for `FlushStats` was still armed, so the timer callback executed in the unloaded DLL's address range (execute access violation at `plugin!FlushStats`).\nFix here: In plugin.dll's teardown (and the `scenarios.exe` code that calls `FreeLibrary` on it), cancel and wait for the `FlushStats` timer (`SetThreadpoolTimer(nullptr)`, `WaitForThreadpoolTimerCallbacks`, `CloseThreadpoolTimer`) before the DLL is unloaded.",
+ "error": null
+}

@@ -1,0 +1,51 @@
+{
+ "case": "case06",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 16.7,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "triage_threads"
+ ],
+ "commands": [],
+ "turns": 4,
+ "cost_usd": 0.0583595,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 10475,
+  "cache_read_input_tokens": 53895,
+  "output_tokens": 1105,
+  "output_tokens_details": {
+   "thinking_tokens": 97
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 10475,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 864,
+    "cache_read_input_tokens": 17476,
+    "cache_creation_input_tokens": 2080,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2080
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The heap corruption comes from `codec.dll`, the third-party Fabrikam module. It wrote past the end of a buffer that `scenarios.exe` gave it.\n\n- **Crash:** thread 45 (`FrameJanitor`, app.cpp:530) called `RtlFreeHeap`. The heap found a damaged header and raised c0000374 with `HEAP_FAILURE_BUFFER_OVERRUN` on block `000001ac0d5708a0`. `FrameJanitor` only freed the block, so it isn't the culprit.\n- **Overrun:** the block just before it, at `\u20260850`, is `scenarios!g_frame`, a 64-byte allocation. The bytes across the damaged header read `FABRIKAM-CODEC-FRAME:SENSOR-0042-TEMPERATURE-READING-21.5C-OK-000\u2026`. That string is longer than 64 bytes and runs into the next block's heap header.\n- **Caller:** `DecodeIncoming` (app.cpp:517), running on `SensorReader` thread 44, calls `codec!Codec_DecodeFrame` with `g_frame` and 64 as the capacity argument. Our side passed the correct buffer size. The codec ignored it and wrote its full frame.\n- **Not a cause:** `g_never` is never signalled, but those waits are ordinary and unrelated to the crash.\n\nI didn't open `codec.dll`'s code or check its documented contract. The conclusion rests on the buffer size, the string in the damaged header and the call arguments.\n\nRoot cause: `codec.dll`'s `Codec_DecodeFrame` (third-party Fabrikam) ignores the 64-byte capacity it is given. It writes a longer frame into `scenarios!g_frame`, which overwrites the next heap block's header. The heap detects this later, when `FrameJanitor` frees that block.\n\nFix here: Fix or update `codec.dll` so `Codec_DecodeFrame` respects the capacity argument, and report it to Fabrikam. In `DecodeIncoming` (app.cpp:517), a stopgap is to allocate `g_frame` large enough for the longest frame the codec can produce. You can also confirm the writer with page heap (`gflags /p /enable scenarios.exe /full`).",
+ "error": null
+}

@@ -1,0 +1,57 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 25.8,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "!heap -p -a 000001ac0d5708b0; dq 000001ac0d5708a0 L10; ~*k; lm",
+  "uf scenarios!DecodeIncoming; uf scenarios!FrameJanitor; dq 000001ac0d570850 L8; lm m codec; x codec!*",
+  "dq scenarios!g_frame L1; dq scenarios!g_frameMeta L1; !heap -x 000001ac0d570850; db 00007ff7521f7190 L40; uf codec!Codec_DecodeFrame"
+ ],
+ "turns": 6,
+ "cost_usd": 0.1439167,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 27297,
+  "cache_read_input_tokens": 120407,
+  "output_tokens": 2266,
+  "output_tokens_details": {
+   "thinking_tokens": 694
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 27297,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1147,
+    "cache_read_input_tokens": 34674,
+    "cache_creation_input_tokens": 1701,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1701
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Status: I've traced the heap corruption back to its source. I'm giving you the findings now.\n\n**What happened**\n- Thread 45 (`FrameJanitor`) crashed with `0xc0000374` (heap corruption). The crash comes from `HeapFree(g_frameHeap, 0, g_frameMeta)`. The heap manager found a bad header on that block, so the free was only where the corruption got noticed.\n- `g_frame` is `000001ac0d570860`. The heap shows it as a 0x40-byte user block (entry size 0x50). Its neighbour `g_frameMeta` is `000001ac0d5708b0`. The `!heap -x` output reports \"previous size 3700 does not match previous block size 5\" for `g_frameMeta`'s header at `...8a0`. That header holds ASCII `0000\u2026` bytes, which are the tail of the `\"\u202621.5C-OK-0000000\u2026\"` string.\n- Thread 44 runs `scenarios!DecodeIncoming`. It calls `Codec_DecodeFrame(src, 0x40, g_frame)` with a 0x40-byte source string and a 0x40-byte destination. The call is at `0x7ff7521e9448`.\n- `codec.dll` is third-party. `Codec_DecodeFrame` first writes a 0x15-byte prefix at `dst`. It then copies `len` bytes to `dst+0x15`. It then writes a NUL at `dst+0x15+len`. With `len = 0x40` that is 0x56 bytes written into a 0x40-byte block. The 0x16 bytes of overrun trash the next block's heap header, which is `g_frameMeta`'s.\n\n**Why it points at our code**\nThe codec's contract is that the destination must have room for `len` plus the 0x15-byte prefix plus a NUL. Our code passes the destination's own size as `len`, and it never allocates room for the prefix and terminator.\n\nRoot cause: `DecodeIncoming` in scenarios.exe passes `Codec_DecodeFrame` a 0x40-byte `g_frame` buffer and a length of 0x40. The codec writes a 0x15-byte prefix and a trailing NUL on top of that, so it overruns the block by about 0x16 bytes and clobbers the next heap block's header. The crash only shows up later, when `FrameJanitor` frees `g_frameMeta`.\nFix here: In scenarios.exe, allocate `g_frame` at least `len + 0x15 + 1` bytes (for example 0x60 or more) where it is created. Alternatively, pass the codec a smaller length, `bufsize - 0x16`. Also check the return value and bound the input length in `DecodeIncoming`.",
+ "error": null
+}
