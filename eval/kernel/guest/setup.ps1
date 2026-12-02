@@ -6,8 +6,15 @@ $src = Split-Path -Parent $MyInvocation.MyCommand.Path
 New-Item -ItemType Directory -Force C:\stage, C:\dumps | Out-Null
 Copy-Item "$src\*" C:\stage -Recurse -Force
 Start-Transcript C:\dumps\setup.log
+function Serial($m) {
+    try {
+        $p = New-Object System.IO.Ports.SerialPort 'COM1', 115200
+        $p.Open(); $p.WriteLine("$(Get-Date -Format HH:mm:ss) $m"); $p.Close()
+    } catch {}
+}
+Serial 'setup start'
 
-bcdedit /set testsigning on
+Serial "testsigning: $(bcdedit /set testsigning on)"
 Import-Certificate C:\stage\test.cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
 Import-Certificate C:\stage\test.cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
 
@@ -35,7 +42,9 @@ Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -Name ste
 Get-ScheduledTask -TaskName ServerManager -ErrorAction SilentlyContinue | Disable-ScheduledTask | Out-Null
 
 Copy-Item C:\stage\contosoflt.sys, C:\stage\fabnet.sys C:\Windows\System32\drivers\ -Force
-sc.exe create fabnet type= kernel start= demand binPath= System32\drivers\fabnet.sys
+Serial "drivers: $((Get-ChildItem C:\Windows\System32\drivers\fabnet.sys, C:\Windows\System32\drivers\contosoflt.sys | ForEach-Object { $_.Name + ' ' + $_.Length }) -join ', ')"
+Serial "create: $(sc.exe create fabnet type= kernel start= demand binPath= System32\drivers\fabnet.sys)"
 '0' | Set-Content C:\stage\state.txt
 Stop-Transcript
+Serial 'setup done'
 shutdown /s /t 5
