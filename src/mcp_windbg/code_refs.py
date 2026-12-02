@@ -69,6 +69,9 @@ _API = {
     "createevent": "create", "createeventw": "create", "createeventa": "create",
     "createmutex": "create", "createmutexw": "create", "createsemaphorew": "create",
     "closehandle": "close",
+    "free": "free", "free_base": "free", "_free_base": "free", "heapfree": "free",
+    "rtlfreeheap": "free", "virtualfree": "free", "localfree": "free", "globalfree": "free",
+    "operator delete": "free", "operator delete[]": "free",
 }
 _KIND_BY_ACTION = {"enter": "critical section", "leave": "critical section",
                    "acquire": "SRW lock", "release": "SRW lock",
@@ -152,6 +155,8 @@ class Module:
 def parse_module_ranges(lines: Sequence[str]) -> List[Module]:
     out = []
     for raw in lines:
+        if raw.strip().lower().startswith("unloaded modules"):
+            break
         m = _MODULE_RANGE.match(raw.strip())
         if m and not raw.strip().lower().startswith("start"):
             out.append(Module(m.group(3), _norm(m.group(1)), _norm(m.group(2))))
@@ -165,6 +170,8 @@ class Target:
     kind: str             # "pointer", "critical section", "SRW lock", "handle"
     why: str
     waiters: List[int] = field(default_factory=list)
+    #: For a heap block: how many bytes of data it holds, when the heap says.
+    capacity: Optional[int] = None
 
 
 @dataclass
@@ -179,6 +186,9 @@ class Toucher:
     sources: Dict[str, str] = field(default_factory=dict)
     #: caller name -> "file:line" of its call, when known.
     caller_sources: Dict[str, str] = field(default_factory=dict)
+    #: action -> (the function called, as the import slot names it, and the
+    #: constant arguments set for that call: index 1-4 -> value).
+    calls: Dict[str, Tuple[str, Dict[int, int]]] = field(default_factory=dict)
 
 
 @dataclass
@@ -204,6 +214,9 @@ class RefsResult:
     #: Pools whose every worker is blocked inside a task, found from the code
     #: when the module has no symbols (see :func:`find_pool_stalls`).
     pools: List["PoolStall"] = field(default_factory=list)
+    #: (caller frame, import name, where its slot points) for calls on the
+    #: crashing stack whose import was redirected into another product.
+    import_hooks: List[Tuple[str, str, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -315,19 +328,64 @@ _REG_FAMILY = {
 
 
 def decode_fault_load(before: Sequence[Instruction], at: Sequence[Instruction]) -> Optional[Tuple[int, str]]:
-    """The global the faulting instruction's pointer was loaded from, if any."""
+    """The global the faulting instruction's pointer was loaded from, if any.
+
+    The pointer may come one or two loads away from the global: through the
+    object the global points to (its vtable, a field), as a virtual call does.
+    """
+    found = decode_fault_chain(before, at)
+    return (found[0], found[1]) if found else None
+
+
+def decode_fault_chain(before: Sequence[Instruction], at: Sequence[Instruction]) -> Optional[Tuple[int, str, int]]:
+    """(global address, label, loads between the global and the fault)."""
     if not at:
         return None
     reg = _base_register(at[0].operands)
-    if reg is None:
-        return None
-    family = _REG_FAMILY.get(reg, (reg,))
-    for ins in reversed(before):
-        if _writes_register(ins, family):
+    depth = 0
+    remaining = list(before)
+    while reg is not None and depth < 3:
+        family = _REG_FAMILY.get(reg, (reg,))
+        for i in range(len(remaining) - 1, -1, -1):
+            ins = remaining[i]
+            if not _writes_register(ins, family):
+                continue
+            if ins.mnemonic != "mov":
+                return None
             refs = ins.memrefs
-            if ins.mnemonic == "mov" and refs:
-                return refs[0][1], refs[0][0]
+            if refs:
+                return refs[0][1], refs[0][0], depth
+            reg = _base_register(ins.operands.split(",", 1)[1] if "," in ins.operands else "")
+            remaining = remaining[:i]
+            depth += 1
+            break
+        else:
             return None
+    return None
+
+
+_ARGS = (("rcx", "ecx"), ("rdx", "edx"), ("r8", "r8d"), ("r9", "r9d"))
+
+
+def decode_passed_global(before: Sequence[Instruction]) -> Optional[Tuple[int, str, str]]:
+    """A global loaded into an argument register for the call that ends ``before``.
+
+    Returns (address, label, callee) for the first argument, in order, that
+    holds a pointer read from a global.
+    """
+    if not before or before[-1].mnemonic != "call":
+        return None
+    callee = _call_target(before[-1]) or ""
+    if callee.startswith("@"):
+        callee = ""
+    body = before[:-1]
+    for family in _ARGS:
+        for ins in reversed(body):
+            if _writes_register(ins, family):
+                if ins.mnemonic == "mov" and ins.memrefs and "ptr" in ins.operands.lower():
+                    address, label = ins.memrefs[0][1], ins.memrefs[0][0]
+                    return address, label, callee.split("!", 1)[-1].replace("_imp_", "")
+                break
     return None
 
 
@@ -345,6 +403,35 @@ def _classify_hit(hit: Instruction, after: Sequence[Instruction], address: int,
         return "write"
     loads_arg = _writes_register(hit, _ARG0) or hit.mnemonic == "push"
     if loads_arg:
+        # `delete p` on a class with a virtual destructor: the object's vtable
+        # slot 0 (the deleting destructor) called with 1 in edx.
+        vtable = None
+        deleting = False
+        for ins in after:
+            if ins.mnemonic == "mov" and re.fullmatch(r"(\w+),qwordptr\[rcx\]", ins.operands.replace(" ", ""), re.I):
+                vtable = ins.operands.split(",", 1)[0].strip().lower()
+            elif ins.mnemonic == "mov" and ins.operands.replace(" ", "").lower() == "edx,1":
+                deleting = True
+            elif ins.mnemonic in ("call", "jmp") and vtable and deleting and \
+                    ins.operands.replace(" ", "").lower() == f"qwordptr[{vtable}]":
+                return "free"
+            elif ins.mnemonic in ("call", "jmp"):
+                break
+    family = next((f for f in _ARGS if _writes_register(hit, f)), None)
+    if family is not None and family != _ARG0:
+        # The pointer goes in as a later argument (a destination buffer).
+        for ins in after:
+            if ins.mnemonic in ("call", "jmp") and _call_target(Instruction(ins.address, "call", ins.operands)):
+                target = _call_target(Instruction(ins.address, "call", ins.operands))
+                action = action_of(target) if target else None
+                if action == "free":
+                    return action
+                if target and not target.startswith("@"):
+                    return "call " + _plain_name(target)
+                return "call"
+            if _writes_register(ins, family):
+                break
+    if loads_arg:
         for ins in after:
             if ins.mnemonic in ("call", "jmp") and _call_target(Instruction(ins.address, "call", ins.operands)):
                 target = _call_target(Instruction(ins.address, "call", ins.operands))
@@ -352,7 +439,7 @@ def _classify_hit(hit: Instruction, after: Sequence[Instruction], address: int,
                 if action:
                     return action
                 if target and not target.startswith("@"):
-                    return "call " + target.split("!", 1)[-1]
+                    return "call " + _plain_name(target)
                 return "call"
             # Pointer arithmetic on the argument keeps it the same object.
             if _writes_register(ins, _ARG0) and not (
@@ -360,6 +447,32 @@ def _classify_hit(hit: Instruction, after: Sequence[Instruction], address: int,
                     or ins.mnemonic == "lea" and re.search(r"\[[re]cx", ins.operands, re.IGNORECASE)):
                 break
     return "read"
+
+
+def _plain_name(symbol: str) -> str:
+    name = symbol.split("!", 1)[-1]
+    for prefix in ("__imp_", "_imp_"):
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+    return name
+
+
+def call_arguments(instrs: Sequence[Instruction]) -> Dict[int, int]:
+    """Constant arguments set before the call that ends ``instrs``: index (1-4) -> value."""
+    out: Dict[int, int] = {}
+    for n, family in enumerate(_ARGS, 1):
+        for ins in reversed(instrs[:-1]):
+            if _writes_register(ins, family):
+                if ins.mnemonic == "mov":
+                    value = ins.operands.split(",", 1)[1].strip().lower()
+                    m = re.fullmatch(r"([0-9a-f]+)h?", value)
+                    if m:
+                        try:
+                            out[n] = int(m.group(1), 16) if value.endswith("h") or re.search("[a-f]", value) else int(value, 16)
+                        except ValueError:
+                            pass
+                break
+    return out
 
 
 def _frame_offset(site: str) -> Optional[Tuple[str, int]]:
@@ -508,7 +621,9 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
                  user_modules: Sequence[str], module_lines: Sequence[str],
                  fault_site: Optional[str], event_index: Optional[int],
                  waits_owner: Dict[int, Tuple[str, Optional[int]]],
-                 heap_error: bool = False, pointer_size: int = 8) -> RefsResult:
+                 heap_error: bool = False, pointer_size: int = 8,
+                 exception_sites: Sequence[str] = (), third_party: Sequence[str] = (),
+                 null_fault: bool = True) -> RefsResult:
     """Decode waits, search the code for each object, and build the wait graph.
 
     ``waits_owner`` carries what `!locks` proved: waiter -> (section address,
@@ -569,13 +684,36 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
                 targets[address].waiters.append(w)
 
     # The crash's pointer, when it came from a global.
+    loaded = None
     if fault_site and in_user(fault_site):
         before = parse_instructions(run(f"ub {fault_site} L8"))
         at = parse_instructions(run(f"u {fault_site} L1"))
-        loaded = decode_fault_load(before, at)
+        loaded = decode_fault_chain(before, at)
         if loaded:
-            add_target(loaded[0], loaded[1], "pointer", "the pointer the faulting instruction read through",
+            why = ("the pointer the faulting instruction read through" if loaded[2] == 0 else
+                   "it points to the object the faulting instruction read through (its vtable or a field)")
+            add_target(loaded[0], loaded[1], "pointer", why,
                        [event_index] if event_index is not None else [])
+    if loaded is None and event_index is not None and fault_site and exception_sites:
+        # The crash may be inside a function that was handed a bad pointer:
+        # look at what your frames below it passed, nearest first.
+        def module_of(site: str) -> str:
+            return site.split("!", 1)[0].split("+", 1)[0].lower()
+
+        for n, site in enumerate(exception_sites[1:4], 1):
+            # Only where your code called into another module: a function of
+            # another module was handed the pointer it crashed on.
+            inner = exception_sites[n - 1]
+            if (not fault_site or not in_user(site) or not in_user(inner)
+                    or module_of(site) == module_of(inner)):
+                continue
+            passed = decode_passed_global(parse_instructions(run(f"ub {site} L8")))
+            if passed:
+                callee = passed[2] or _strip_offset(inner)
+                add_target(passed[0], passed[1], "pointer",
+                           f"the pointer {_strip_offset(site)} passed to {callee}, where the crash is",
+                           [event_index])
+                break
 
     heap_facts: List[str] = []
     if heap_error:
@@ -617,6 +755,8 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
                                             run(f"ln {address:x}")[:1]).strip() or f"{address:x}"
                                         add_target(address, _ln_name(label) or f"{module.name}+0x{address - module.start:x}", "buffer",
                                                    "holds a pointer into the block before the damaged one", [])
+                                        # The heap entry header is two pointers.
+                                        targets[address].capacity = hi - lo - 2 * pointer_size
 
     groups: Dict[Tuple[str, ...], List[ThreadView]] = {}
     for t in threads:
@@ -703,6 +843,17 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
             toucher = by_function.setdefault(name, Toucher(name))
             if action not in toucher.actions:
                 toucher.actions.append(action)
+            if target.kind == "buffer" and action.startswith("call") and action not in toucher.calls:
+                call = next((i for i in after if i.mnemonic in ("call", "jmp")), None)
+                if call is not None:
+                    args = call_arguments(parse_instructions(run(f"ub {call.address:x} L6")) + [call])
+                    callee = action[5:] if action.startswith("call ") else ""
+                    if call.memrefs:
+                        for line in run(f"dps {call.memrefs[0][1]:x} L1"):
+                            m = _DPS.match(line.strip())
+                            if m and "!" in m.group(1):
+                                callee = _strip_offset(m.group(1))
+                    toucher.calls[action] = (callee, args)
             if hit.source and action not in toucher.sources:
                 toucher.sources[action] = hit.source
             if module and begin is not None and end is not None:
@@ -726,13 +877,13 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
         # returned (or been inlined) by the time the dump was written, but its
         # caller is usually still on a stack.
         for toucher in by_function.values():
-            wanted = ("write 0" in toucher.actions if target.kind == "pointer" else
+            wanted = ("write 0" in toucher.actions or "free" in toucher.actions if target.kind == "pointer" else
                       target.kind == "buffer" and not toucher.threads
                       and any(a != "write" for a in toucher.actions))
             if wanted and toucher.start is not None:
                 toucher.callers = callers_of(toucher.start, toucher.caller_sources)
         report = TargetReport(target, list(by_function.values()), bool(ranges_to_search()))
-        _explain(report, event_index)
+        _explain(report, event_index, null_fault)
         return report
 
     def function_of(address: int, header: Optional[str]) -> Tuple[str, Optional[Tuple[int, int]]]:
@@ -810,6 +961,8 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
 
     result = RefsResult(reports=[reports[a] for a in order if a in reports], heap_facts=heap_facts)
     result.pools = find_pool_stalls(run, threads, in_user)
+    result.import_hooks = find_import_hooks(run, exception_sites, in_user, third_party,
+                                            parse_module_ranges(module_lines))
     for report in result.reports:
         for waiter in report.target.waiters:
             if waiter == event_index:
@@ -827,6 +980,35 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
         result.edges.setdefault(waiter, []).append((address, "critical section", [owner]))
     result.cycles = find_cycles({w: [h for _, _, hs in e for h in hs] for w, e in result.edges.items()})
     return result
+
+
+def find_import_hooks(run, exception_sites: Sequence[str], in_user, third_party: Sequence[str],
+                      modules: Sequence[Module]) -> List[Tuple[str, str, str]]:
+    """Calls of your frames on the crashing stack that went into another product.
+
+    A frame of your own that called into another product's module did so
+    through an import slot: when that slot points into the other module
+    rather than the DLL it names, the other product redirected it (a hook).
+    """
+    others = {name.lower() for name in third_party}
+    if not others:
+        return []
+    hooks = []
+    for n in range(1, len(exception_sites)):
+        callee, site = exception_sites[n - 1], exception_sites[n]
+        if not in_user(site) or callee.split("!", 1)[0].split("+", 1)[0].lower() not in others:
+            continue
+        call = parse_instructions(run(f"ub {site} L1"))
+        if not call or call[-1].mnemonic != "call" or not call[-1].memrefs:
+            continue
+        symbol, slot = call[-1].memrefs[0]
+        for line in run(f"dps {slot:x} L1"):
+            m = _DPS.match(line.strip())
+            if m:
+                imported = symbol.split("!", 1)[-1].replace("__imp_", "").replace("_imp_", "")
+                hooks.append((_strip_offset(site), imported, m.group(1)))
+                break
+    return hooks
 
 
 _WAITING = ("cv_wait", "wait", "srw_wait", "cs_wait")
@@ -913,15 +1095,37 @@ def _threads(indexes: Sequence[int]) -> str:
     return f"thread{s} {', '.join(map(str, indexes))}"
 
 
-def _explain(report: TargetReport, event_index) -> None:
+def _explain(report: TargetReport, event_index, null_fault: bool = True) -> None:
     target = report.target
     waiters = set(target.waiters)
     facts = report.facts
     if target.kind == "pointer":
-        reader = next((t for t in report.touchers if event_index in t.threads and "read" in t.actions), None)
-        crashed = (f"thread {event_index} crashed using the null it read from `{target.label}`"
-                   + (f" in {reader.function}{_at(reader.sources.get('read'))}" if reader else "")
-                   + "; the null came from this variable, not from a parameter or a local")
+        reader = next((t for t in report.touchers if event_index in t.threads), None)
+        crashed = ((f"thread {event_index} crashed using the null it read from `{target.label}`" if null_fault
+                    else f"thread {event_index} crashed using the pointer in `{target.label}`")
+                   + (f" in {reader.function}{_at(next(iter(reader.sources.values()), None))}" if reader else "")
+                   + ("; the null came from this variable, not from a parameter or a local" if null_fault else ""))
+        freers = [t for t in report.touchers if "free" in t.actions]
+        if freers and event_index in waiters:
+            w = freers[0]
+            via = [(name, [i for i in idx if i != event_index]) for name, idx in w.callers]
+            inside = [i for i in w.threads if i != event_index]
+            where = (f"{_threads(inside)} {_plural(inside)[1]} in it now" if inside else
+                     "it is called from " + ", ".join(
+                         f"{name}{_at(w.caller_sources.get(name))}"
+                         + (f" ({_threads(idx)} in it now)" if idx else " (no thread is in it now: "
+                            "the thread that ran it has finished)") for name, idx in via)
+                     if via else "no thread is in it now")
+            report.summary = (
+                f"Use after free: thread {event_index} crashed using memory reached through "
+                f"`{target.label}`" + (f" in {reader.function}{_at(next(iter(reader.sources.values()), None))}"
+                                       if reader else "")
+                + f". {w.function} frees what it points to{_at(w.sources.get('free'))} and leaves the "
+                f"pointer as it was; {where}. The crash happened later, in code that still trusted the "
+                "pointer, so the bug is in the code that frees it: clear or replace the pointer when "
+                "freeing, and make sure nothing still uses the object then.")
+            facts.append(f"{w.function} frees what it points to and does not clear the pointer.")
+            report.holders.extend(inside)
         writers = [t for t in report.touchers if any(a.startswith("write") for a in t.actions)]
         writers.sort(key=lambda t: "write 0" not in t.actions)
         for w in writers:
@@ -942,7 +1146,7 @@ def _explain(report: TargetReport, event_index) -> None:
                     parts.append(f"{name} (thread{s} {', '.join(map(str, idx))} {are} in it now)")
                 text += "; it is called from " + ", ".join(parts)
             others = sorted({i for i in inside} | {i for _, idx in via for i in idx})
-            if report.summary is None and event_index is not None and event_index in waiters:
+            if report.summary is None and null_fault and event_index is not None and event_index in waiters:
                 where = f"the store of 0 is in {w.function}{_at(w.sources.get('write 0'))}"
                 if inside:
                     where += f" and {_threads(inside)} {_plural(inside)[1]} running it now"
@@ -966,7 +1170,7 @@ def _explain(report: TargetReport, event_index) -> None:
         if report.touchers and not writers:
             facts.append("No instruction in your modules stores to it directly; it may be set "
                          "through a pointer or by another module.")
-        if report.summary is None and event_index is not None and event_index in waiters:
+        if report.summary is None and null_fault and event_index is not None and event_index in waiters:
             report.summary = (f"A null `{target.label}`: {crashed}. "
                               + ("Code that sets it: " + ", ".join(
                                   f"{t.function}{_at(next(iter(t.sources.values()), None))}" for t in writers)
@@ -1039,12 +1243,30 @@ def _explain(report: TargetReport, event_index) -> None:
                               f"it is called from {via[0][0]}{_at(t.caller_sources.get(via[0][0]))}, where "
                               f"{_threads(via[0][1])} {_plural(via[0][1])[1]} now" if via else
                               "no thread is in it now")
-                    report.summary = (
-                        f"A heap overrun: {t.function} passes `{target.label}`, the heap block just before "
-                        f"the damaged one, to {', '.join(copies)}{_at(t.sources.get(action))}; {runner}. "
-                        "That copy writing past the end of the block is the likely corruption; the thread "
-                        "that crashed only found it later. Check the length it copies against the size "
-                        "the block was allocated with.")
+                    callee, args = t.calls.get(action, (copies[0], {}))
+                    size = f" (a {target.capacity}-byte block)" if target.capacity else ""
+                    told = [n for n, v in sorted(args.items()) if target.capacity and v == target.capacity]
+                    other_module = "!" in callee and callee.split("!", 1)[0].lower() != \
+                        t.function.split("!", 1)[0].split("+", 1)[0].lower()
+                    if told and other_module:
+                        report.summary = (
+                            f"A heap overrun in another module: {t.function} passes `{target.label}`{size}, "
+                            f"the heap block just before the damaged one, to {callee}"
+                            f"{_at(t.sources.get(action))}, and passes {target.capacity} (0x{target.capacity:x}) "
+                            f"as argument {told[0]}, the block's exact size; {runner}. If that argument is "
+                            f"the buffer's capacity, as it looks, {callee.split('!', 1)[0]} wrote past the "
+                            "capacity it was told: the bug is in that module, not in your call. Check the "
+                            "function's documented contract, and compare the text across the damaged header "
+                            "(above) with what that module writes.")
+                    else:
+                        report.summary = (
+                            f"A heap overrun: {t.function} passes `{target.label}`{size}, the heap block just "
+                            f"before the damaged one, to {callee}{_at(t.sources.get(action))}"
+                            + (f" (constant arguments: " + ", ".join(f"#{n} = {v} (0x{v:x})" for n, v in sorted(args.items())) + ")"
+                               if args else "")
+                            + f"; {runner}. That copy writing past the end of the block is the likely "
+                            "corruption; the thread that crashed only found it later. Check the length it "
+                            "copies against the size the block was allocated with.")
             facts.append(text + ".")
             report.holders.extend(inside + [i for _, idx in via for i in idx])
         if not users:

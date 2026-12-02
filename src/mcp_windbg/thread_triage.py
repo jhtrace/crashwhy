@@ -509,6 +509,9 @@ def _run_refs(data: TriageInput, run) -> "code_refs.RefsResult":
         fault_site=fault_site, event_index=event_index, waits_owner=waits_owner,
         heap_error=event_index is not None and (record.code or event_code) == "c0000374",
         pointer_size=data.pointer_size,
+        exception_sites=[f.site or f.name for f in exception] if event_index is not None else [],
+        third_party=sorted(third),
+        null_fault=not record.access_address or _near_null(record.access_address),
     )
 
 
@@ -787,10 +790,26 @@ def _norm_addr(text: str) -> str:
     return text.replace("`", "").lower().lstrip("0") or "0"
 
 
+def parse_unloaded(lines: Sequence[str]) -> List[Tuple[str, int, int]]:
+    """(name, start, end) of each module listed under "Unloaded modules" by ``lmf``."""
+    out = []
+    inside = False
+    for line in _clean(lines):
+        if line.strip().lower().startswith("unloaded modules"):
+            inside = True
+            continue
+        m = re.match(r"^([0-9a-f`]+)\s+([0-9a-f`]+)\s+(\S+)", line.strip(), re.IGNORECASE)
+        if inside and m:
+            out.append((m.group(3), int(m.group(1).replace("`", ""), 16), int(m.group(2).replace("`", ""), 16)))
+    return out
+
+
 def parse_modules(lines: Sequence[str]) -> Dict[str, str]:
     """Module name (as the debugger spells it) -> image path, from ``lmf``."""
     modules = {}
     for line in _clean(lines):
+        if line.strip().lower().startswith("unloaded modules"):
+            break
         m = _MODULE_LINE.match(line.strip())
         if m and not line.strip().lower().startswith("start"):
             modules[m.group(1)] = m.group(2).strip()
@@ -1158,7 +1177,9 @@ def analyze(data: TriageInput) -> Triage:
         _annotate(group, waits_for, held, owner_index, by_index, in_deadlock, unverified)
 
     next_commands = _next_commands(event_thread, exception_frames, ordered, held, owner_index, waits_for)
-    findings = _findings(refs, deadlocks, waits_for, by_index, pool_notes, is_user)
+    findings = _event_findings(event_thread, exception_detail, record, data, modules, third_party,
+                               refs, is_user) if event_thread is not None else []
+    findings += _findings(refs, deadlocks, waits_for, by_index, pool_notes, is_user)
     exception_variables = {n: parse_variables(v) for n, v in data.variables.get("exception", {}).items()}
     module_details = {
         name: detail for name, detail in
@@ -1187,6 +1208,75 @@ def _where(thread: Optional[ThreadInfo], is_user) -> str:
             info = thread.detail[i] if len(thread.detail) == len(thread.frames) else None
             return f" in {frame}" + (f" ({info.source})" if info is not None and info.source else "")
     return ""
+
+
+#: Thread pool and system frames that say what kind of callback ran.
+_CALLBACK_KINDS = (
+    ("tpptimerpexecutecallback", "a thread pool timer callback (CreateThreadpoolTimer / SetThreadpoolTimer)"),
+    ("tppworkpexecutecallback", "a thread pool work callback (SubmitThreadpoolWork)"),
+    ("tppwaitpexecutecallback", "a thread pool wait callback (SetThreadpoolWait)"),
+    ("tppiopexecutecallback", "a thread pool I/O callback"),
+    ("rtlpfiretimer", "a timer queue callback (CreateTimerQueueTimer)"),
+    ("usercallwinproc", "a window procedure (a window or subclass it created)"),
+    ("basethreadinitthunk", "a thread it started"),
+)
+
+
+def _event_findings(event_thread, detail: Sequence[Frame], record, data, modules: Dict[str, str],
+                    third_party: Sequence[str], refs, is_user) -> List[str]:
+    """Findings about whose module the crash is in."""
+    out: List[str] = []
+    frames = [f.name for f in detail]
+    if not frames:
+        return out
+    index = event_thread.index
+
+    def where(i: int) -> str:
+        f = detail[i]
+        return f.name + (f" ({f.source})" if f.source else "")
+
+    unloaded = None
+    if frames[0].lower().startswith("<unloaded_"):
+        unloaded = frames[0][len("<Unloaded_"):].split(">", 1)[0]
+    elif record.access_address and _unloaded_at(record.access_address, data):
+        unloaded = _unloaded_at(record.access_address, data)[0]
+    if unloaded:
+        below = " ".join(f.lower() for f in frames[1:6])
+        kind = next((text for key, text in _CALLBACK_KINDS if key in below), "a callback")
+        caller = next((where(i) for i in range(1, len(frames)) if is_user(frames[i])), None)
+        out.append(
+            f"Code ran in {unloaded} after it was unloaded: thread {index} crashed at {frames[0]}, "
+            f"called by {kind}" + (f" from {caller}" if caller else "") + ". Something "
+            f"{unloaded} set up was still active when it was unloaded, and fired into the empty "
+            f"address range. The fix is in {unloaded}'s shutdown (or in whoever unloads it): cancel "
+            "and wait for that callback, timer or thread before the DLL is freed.")
+    others = {name.lower(): name for name in third_party}
+    for i, frame in enumerate(frames):
+        module = _module(frame)
+        if module in others:
+            path = modules.get(others[module], "")
+            caller = next((j for j in range(i + 1, len(frames)) if is_user(frames[j])), None)
+            text = (f"The crash is inside {others[module]}" + (f" ({path})" if path else "")
+                    + ", a module of another product loaded into your process, not your code")
+            hook = next((h for h in (refs.import_hooks if refs else []) if caller is not None
+                         and h[0].lower() == _strip_frame(frames[caller]).lower()), None)
+            if caller is not None:
+                text += f". Your {where(caller)} called into it"
+                if hook:
+                    text += (f" through its import of {hook[1]}, and that import slot now points to "
+                             f"{hook[2]} instead of the DLL that exports it: the other product "
+                             "redirected (hooked) the call")
+            text += (". Unless the arguments your code passed are wrong, report it to that product's "
+                     "vendor or exclude your process from it.")
+            out.append(text)
+            break
+        if is_user(frame):
+            break
+    return out
+
+
+def _strip_frame(frame: str) -> str:
+    return re.sub(r"\+0x[0-9a-f]+$", "", frame, flags=re.IGNORECASE)
 
 
 def _findings(refs, deadlocks, waits_for, by_index, pool_notes, is_user) -> List[str]:
@@ -1263,6 +1353,14 @@ def _fill_pattern(address: str) -> Optional[str]:
     return f"The address is a fill pattern ({meaning})." if meaning else None
 
 
+def _unloaded_at(address: str, data: TriageInput) -> Optional[Tuple[str, int, int]]:
+    try:
+        value = int(address.replace("`", ""), 16)
+    except ValueError:
+        return None
+    return next((u for u in parse_unloaded(data.modules) if u[1] <= value < u[2]), None)
+
+
 def _event_facts(record: ExceptionRecord, data: TriageInput, frames: Sequence[Frame],
                  event_code: Optional[str] = None) -> List[str]:
     """What the exception record and the faulting stack say, in plain words."""
@@ -1279,6 +1377,10 @@ def _event_facts(record: ExceptionRecord, data: TriageInput, frames: Sequence[Fr
                          "or a null object's virtual function. The caller is the next frame.")
         elif pattern:
             facts.append(pattern)
+        elif _unloaded_at(address, data):
+            name, start, end = _unloaded_at(address, data)
+            facts.append(f"That address is inside {name}, which was loaded at {start:x}-{end:x} and has been "
+                         "unloaded: code still ran (or was called back) into a DLL after it was unloaded.")
         elif record.access == "execute":
             facts.append("It jumped to an address that is not code (data or the stack), and DEP "
                          "stopped it: a corrupted return address or function pointer, often "

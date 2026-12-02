@@ -111,6 +111,13 @@ def _require_session(session_id: str, kind: str):
     """
     record = _sessions.get(session_id)
     if record is None:
+        open_ids = [sid for sid, r in _sessions.items() if r["kind"] == kind]
+        if open_ids:
+            raise MCPError(INVALID_PARAMS, (
+                    f"Unknown session_id {session_id!r}. Open {kind} sessions: "
+                    + ", ".join(f"`{sid}`" for sid in open_ids)
+                    + ". Call again with one of them."
+                ))
         raise MCPError(INVALID_PARAMS, (
                 f"Unknown session_id {session_id!r}. Open a session first - the "
                 f"open_* tools return a session_id to use here."
