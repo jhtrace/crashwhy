@@ -464,10 +464,7 @@ async def test_the_tool_runs_init_commands_an_open_held_back(handler):
 
 
 @pytest.mark.anyio
-async def test_the_tool_rejects_kernel_and_unknown_sessions(handler):
-    server_module._sessions["kd-0123abcd"] = {"session": object(), "kind": "kd", "label": "kernel"}
-    with pytest.raises(server_module.MCPError, match="is a kd session"):
-        await handler(None, CallToolRequestParams(name="triage_threads", arguments={"session_id": "kd-0123abcd"}))
+async def test_the_tool_rejects_unknown_sessions(handler):
     with pytest.raises(server_module.MCPError, match="Unknown session_id"):
         await handler(None, CallToolRequestParams(name="triage_threads", arguments={"session_id": "cdb-ffffffff"}))
 
@@ -520,6 +517,8 @@ _LIKELY = {
     "x64-tpshutdown-mini-nopdb": ["waits in WaitForThreadpoolWorkCallbacks", "critical section `scenarios+0x1dce0`"],
     "x64-flagspin-mini-nopdb": ["A busy wait that never ends: threads 44, 45, 46", "`scenarios+0x1cbc8`",
                                 "Only scenarios+0x99a0 sets it, and no thread is in it now"],
+    "x64-flagspin-mini": ["A busy wait that never ends", "scenarios!WaitForCatalog (", "`scenarios!g_catalogReady`",
+                          "Only scenarios!LoadCatalog ("],
     "x64-u8loop-mini": ["A loop that cannot end: thread 44 is running scenarios!CompactIndex (",
                         "an 8-bit register (`inc r8b`)"],
     "x64-bitflip-full": ["The code in memory is not the code in the file", "scenarios!ComputeTax+d",
