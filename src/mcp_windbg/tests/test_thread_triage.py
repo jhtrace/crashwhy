@@ -472,6 +472,15 @@ async def test_the_tool_rejects_kernel_and_unknown_sessions(handler):
         await handler(None, CallToolRequestParams(name="triage_threads", arguments={"session_id": "cdb-ffffffff"}))
 
 
+
+@pytest.mark.anyio
+async def test_an_unknown_session_id_names_the_open_ones(handler):
+    # An assistant that opens a dump and triages it in one turn may guess the id.
+    server_module._sessions["cdb-0123abcd"] = {"session": object(), "kind": "cdb", "label": "dump"}
+    with pytest.raises(server_module.MCPError, match="Open cdb sessions: `cdb-0123abcd`"):
+        await handler(None, CallToolRequestParams(name="triage_threads", arguments={"session_id": "latest"}))
+
+
 def test_the_likely_cause_comes_first_with_the_line_to_check():
     _, _, report = _scenario("x64-orphan-full")
     top = report.split("### Most likely cause", 1)[1].split("###", 1)[0]
