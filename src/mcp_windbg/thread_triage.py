@@ -1047,6 +1047,12 @@ def analyze(data: TriageInput) -> Triage:
         for report in refs.reports:
             if report.target.kind == "pointer":
                 continue
+            if report.target.kind == "buffer":
+                for holder in report.holders:
+                    holder_notes.setdefault(holder, []).append(
+                        f"runs code that uses {report.target.label}, the heap block just before the "
+                        "damaged one: the likely writer past its end (see below)")
+                continue
             waiters = sorted(set(report.target.waiters))
             for holder in report.holders:
                 verb = "set" if report.target.kind == "handle" else "release"
