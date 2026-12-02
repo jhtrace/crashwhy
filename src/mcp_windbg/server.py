@@ -744,14 +744,21 @@ def _create_server(
         analysis = session.send_command("!analyze -v", timeout=effective)
         results.append("### Crash Analysis\n```\n" + "\n".join(analysis) + "\n```\n\n")
         results.extend(_optional_sections(session, args, effective))
-        results.append(
-            "### Next\nRun `triage_threads` with this session_id before reading code by hand. "
-            "`!analyze` names the module on top of the faulting stack; the triage reads what led "
-            "there (the pool block whose overrun the free tripped on, the lock held across a "
-            "pageable call, the pointer your driver handed another driver and where it was freed, "
-            "a changed bit in loaded code, the lock cycle in a hang dump) and names the source "
-            "lines to check.\n"
-        )
+        # The kernel triage is a handful of commands, so a dump open runs it: `!analyze`
+        # names the module on top of the faulting stack, which in a kernel dump is often
+        # not where the bug is.
+        try:
+            triage = kernel_triage.triage_kernel(session, effective)
+            results.append("### Triage\n" + triage.split("\n", 1)[1] + "\n")
+            results.append(
+                "### Next\nStart from the triage above: it reads past the module `!analyze` blames "
+                "(the pool block whose overrun a free tripped on, a lock held across a pageable "
+                "call, a pointer your driver handed another driver and where it was released, a "
+                "changed bit in loaded code, the lock cycle in a hang dump) and names the source "
+                "lines to check. `triage_threads` runs it again.\n"
+            )
+        except Exception as e:  # the open itself succeeded; say why there is no triage
+            results.append(f"### Triage\nThe kernel triage failed: {e}. Run `triage_threads` to retry.\n\n")
         return [TextContent(type="text", text="".join(results))]
 
     def _handle_run_command(args, kind, tool_default, server_timeout) -> list[TextContent]:

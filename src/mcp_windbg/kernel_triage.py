@@ -142,7 +142,8 @@ def _short(source: Optional[str]) -> str:
     if not source:
         return ""
     path, _, line = source.rpartition(":")
-    return f"{re.split(r'[\\/]', path)[-1]}:{line}"
+    name = re.split(r"[\\/]", path)[-1]
+    return f"{name}:{line}"
 
 
 def parse_frames(lines: Sequence[str]) -> List[Frame]:
