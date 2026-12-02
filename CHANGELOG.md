@@ -18,7 +18,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   your modules carry their source file and line, and the faulting thread and
   the most suspicious threads carry the parameters and locals of those frames,
   so one report holds what a first analysis needs. SRW lock owners are not
-  recorded by Windows and are never guessed.
+  recorded by Windows and are never guessed. The exception is spelled out: the
+  address an access violation touched and the variable that held it, a null
+  call, the fail-fast reason, heap corruption, recursion, and an unhandled C++
+  exception's type and message. Dumps taken from outside a running process are
+  treated as hangs, minidumps without a lock list still name the lock each
+  waiter wants, and WOW64 dumps are flagged. Fill-pattern addresses and DEP
+  stops are explained, frames without symbols keep their offset, and modules
+  injected by other products (antivirus hooks) are listed apart.
+- `examples/thread-triage-scenarios.cpp` reproduces eleven crash and hang patterns behind a
+  service-like background of 40 threads, to check the triage on dumps that
+  Windows Error Reporting and an outside debugger write.
 - `examples/thread-triage-demo.cpp`, a process with idle pool workers, SRW
   lock waiters and a critical section deadlock that writes its own dump, used
   for the triage tests.

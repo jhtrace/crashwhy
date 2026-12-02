@@ -37,6 +37,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
+from . import code_refs
+
 #: Frames read per thread. Deep enough to reach the thread's entry point on
 #: almost every stack, short enough that a batch of threads stays far below the
 #: session's retained-output cap.
@@ -64,6 +66,9 @@ MAX_VARIABLE_FRAMES = 3
 #: cannot crowd out the rest of the report.
 MAX_VARIABLES_PER_FRAME = 12
 MAX_VALUE_CHARS = 160
+
+#: Your modules named in the report header.
+MAX_LISTED_MODULES = 12
 
 #: Your modules whose version and build time are listed.
 MAX_MODULE_DETAILS = 5
@@ -160,12 +165,18 @@ class TriageInput:
     cxx: Dict[str, List[str]] = field(default_factory=dict)
     #: Pointer size of the target in bytes, from `.effmach`.
     pointer_size: int = 8
+    #: Output of each command the code-reference pass sent, by command.
+    refs: Dict[str, List[str]] = field(default_factory=dict)
 
 
 #: Last events that only record how the dump was taken, not a failure:
 #: a break-in (a tool, a watchdog, or the process dumping itself) and the
 #: wake that a non-invasive attach (`cdb -pv`) reports.
 _SNAPSHOT_CODES = ("80000003", "80000007")
+
+#: A breakpoint in one of these is the debugger's own break (process start or
+#: a break-in), not code that hit `__debugbreak()`.
+_BREAK_IN_FUNCTIONS = ("ldrpdodebuggerbreak", "dbgbreakpoint", "dbguiremotebreakin")
 
 #: Fail-fast subcodes worth explaining (the rest are shown as cdb names them).
 _FAST_FAIL = {
@@ -201,6 +212,7 @@ class Frame:
     number: int
     name: str                      # module!function, no offset or source
     source: Optional[str] = None   # "file:line" when line information exists
+    site: str = ""                 # as `kn` prints it, with the offset
 
 
 @dataclass
@@ -259,6 +271,12 @@ class Triage:
     #: Critical sections read from waiters' stacks when `!locks` had nothing:
     #: address -> (name, waiting thread indexes).
     unverified_locks: Dict[str, Tuple[str, List[int]]] = field(default_factory=dict)
+    #: A limit so large it goes above everything else.
+    headline: Optional[str] = None
+    #: Modules of other products in the process (antivirus, overlays, hooks).
+    third_party: List[str] = field(default_factory=list)
+    #: Who else touches what the failure points at, read from the code.
+    refs: Optional["code_refs.RefsResult"] = None
 
 
 # --- Collection ----------------------------------------------------------------
@@ -438,6 +456,66 @@ def collect_details(session, timeout: int, data: TriageInput, triage: "Triage") 
         data.module_details.update(_split_markers(send(command), _MODULE_MARKER))
 
 
+def _run_refs(data: TriageInput, run) -> "code_refs.RefsResult":
+    """The code-reference pass over what :func:`collect` read.
+
+    ``run`` sends a command (while collecting) or looks its output up in
+    ``data.refs`` (while analyzing); the pass is the same either way.
+    """
+    threads = parse_threads(data.threads)
+    by_tid = {t.tid: t for t in threads}
+    modules = parse_modules(data.modules)
+    user_modules = [
+        name for name, path in modules.items()
+        if not _is_system_path(path) and not name.lower().startswith(_RUNTIME_PREFIXES)
+    ]
+    third = set(_third_party({n: modules[n] for n in user_modules}))
+    user_modules = [n for n in user_modules if n not in third]
+    user_set = {n.lower() for n in user_modules}
+
+    def is_user(frame: str) -> bool:
+        return _module(frame) in user_set
+
+    stacks = parse_stacks(data.stacks)
+    views = []
+    for t in threads:
+        frames = stacks.get(t.index, [])
+        state = classify([f.name for f in frames], is_user)[0]
+        views.append(code_refs.ThreadView(t.index, [f.site or f.name for f in frames], state))
+
+    event_tid, _, event_code = parse_last_event(data.last_event)
+    event = by_tid.get(event_tid) if event_tid else None
+    event_index = event.index if event is not None and event_code not in _SNAPSHOT_CODES else None
+    record = parse_exception_record(data.exception_record)
+    fault_site = None
+    exception = parse_frames(data.exception_stack)
+    if event_index is not None and record.access in ("read", "write") and exception:
+        fault_site = exception[0].site or None
+
+    sections, _ = parse_locks(data.locks)
+    held = {s.address: s for s in sections if s.owner_tid}
+    waits_owner = {}
+    for index, lines in data.lock_waits.items():
+        section = parse_lock_wait(lines, held)
+        if section is not None:
+            owner = by_tid.get(section.owner_tid)
+            waits_owner[index] = (section.address, owner.index if owner else None)
+
+    return code_refs.run_pipeline(
+        run, threads=views, user_modules=user_modules, module_lines=_clean(data.modules),
+        fault_site=fault_site, event_index=event_index, waits_owner=waits_owner,
+    )
+
+
+def collect_refs(session, timeout: int, data: TriageInput) -> None:
+    """Follow what the failure points at through the code (see :mod:`code_refs`)."""
+    def run(command: str) -> List[str]:
+        if command not in data.refs:
+            data.refs[command] = _clean(session.send_command(command, timeout=timeout))
+        return data.refs[command]
+    _run_refs(data, run)
+
+
 # --- Parsing ----------------------------------------------------------------------
 
 def _clean(lines: Iterable[str]) -> List[str]:
@@ -556,7 +634,10 @@ def _frame(line: str) -> Optional[Frame]:
         source = f"{s.group(1)}:{s.group(2)}"
         text = text[:s.start()]
     text = _PERF_SUFFIX.sub("", text).strip()
-    return Frame(number=int(number, 16), name=_OFFSET.sub("", text), source=source)
+    # Without symbols a frame is module+offset, and the offset is all that
+    # tells two functions apart, so it stays (it is also what !analyze shows).
+    name = _OFFSET.sub("", text) if "!" in text else text
+    return Frame(number=int(number, 16), name=name, source=source, site=text)
 
 
 def _split_markers(lines: Sequence[str], marker: str) -> Dict[str, List[str]]:
@@ -822,6 +903,25 @@ def _is_system_path(path: str) -> bool:
     return "\\windows\\" in lowered or lowered.startswith("\\systemroot\\")
 
 
+def _third_party(modules: Dict[str, str]) -> List[str]:
+    """Modules another product put into the process, such as antivirus hooks.
+
+    Anything under Program Files outside the executable's own folder. Without
+    a single known executable nothing is set apart.
+    """
+    def folder(path: str) -> str:
+        return path.lower().replace("/", "\\").rsplit("\\", 1)[0]
+
+    exes = [path for path in modules.values() if path.lower().endswith(".exe")]
+    if len(exes) != 1:
+        return []
+    home = folder(exes[0])
+    return sorted(
+        name for name, path in modules.items()
+        if "\\program files" in path.lower() and not folder(path).startswith(home)
+    )
+
+
 def analyze(data: TriageInput) -> Triage:
     threads = parse_threads(data.threads)
     by_index = {t.index: t for t in threads}
@@ -838,22 +938,26 @@ def analyze(data: TriageInput) -> Triage:
             by_index[index].user_ms = ms
 
     modules = parse_modules(data.modules)
-    user_modules = sorted(
-        (name for name, path in modules.items()
-         if not _is_system_path(path) and not name.lower().startswith(_RUNTIME_PREFIXES)),
-        key=str.lower,
-    )
+    candidates = {
+        name: path for name, path in modules.items()
+        if not _is_system_path(path) and not name.lower().startswith(_RUNTIME_PREFIXES)
+    }
+    third_party = _third_party(candidates)
+    user_modules = sorted((n for n in candidates if n not in third_party), key=str.lower)
     user_set = {name.lower() for name in user_modules}
 
     def is_user(frame: str) -> bool:
         return _module(frame) in user_set
 
+    def bare(frame: str) -> Optional[str]:
+        if "!" in frame or frame.startswith("0x") or _module(frame) not in user_set:
+            return None
+        return frame.split("+", 1)[0]
+
     unsymbolized = sorted({
-        f for t in threads for f in t.frames
-        if "!" not in f and not f.startswith("0x") and f.lower() in user_set
+        b for b in (bare(f) for t in threads for f in t.frames) if b
     } | {
-        f.name for f in parse_frames(data.exception_stack)
-        if "!" not in f.name and not f.name.startswith("0x") and f.name.lower() in user_set
+        b for b in (bare(f.name) for f in parse_frames(data.exception_stack)) if b
     })
     if unsymbolized:
         warnings.append(
@@ -877,7 +981,9 @@ def analyze(data: TriageInput) -> Triage:
             "snapshot dump; every thread, the main one included, is ranked like the others."
         )
         event_thread = None
-    elif event_thread is not None and not exception_frames and event_code in (None, "80000003"):
+    elif event_thread is not None and event_code in (None, "80000003") and (
+        not exception_frames or _function(exception_frames[0]) in _BREAK_IN_FUNCTIONS
+    ):
         # A dump taken by a tool, a watchdog or the process itself records the
         # break that took it as the last event. That thread is not the problem.
         warnings.append(
@@ -933,7 +1039,25 @@ def analyze(data: TriageInput) -> Triage:
         )
 
     deadlocks = _find_cycles(waits_for, owner_index)
+    refs = _run_refs(data, lambda command: data.refs.get(command, [])) if data.refs else None
+    holder_notes: Dict[int, List[str]] = {}
+    if refs is not None:
+        for report in refs.reports:
+            if report.target.kind == "pointer":
+                continue
+            waiters = sorted(set(report.target.waiters))
+            for holder in report.holders:
+                verb = "set" if report.target.kind == "handle" else "release"
+                holder_notes.setdefault(holder, []).append(
+                    f"could {verb} {report.target.kind} {report.target.label} that "
+                    f"{_who(waiters)} wait{'s' if len(waiters) == 1 else ''} for: it is inside "
+                    "code that takes or signals it (read from the code, see below)")
+        for cycle in refs.cycles:
+            if not any(set(cycle) <= set(c) for c in deadlocks):
+                for index in cycle:
+                    holder_notes.setdefault(index, []).append("part of the wait cycle below")
     in_deadlock = {i for cycle in deadlocks for i in cycle}
+    in_refs_cycle = {i for cycle in (refs.cycles if refs else []) for i in cycle}
     owners = set(owner_index.values())
     blocking_owners = {owner_index[s.address] for s in waits_for.values() if s.address in owner_index}
     srw_waiters = any(classify(t.frames, is_user)[0] == "srw_wait" for t in threads)
@@ -965,14 +1089,16 @@ def analyze(data: TriageInput) -> Triage:
             score = max(score, 85)
         if thread.index in owners:
             score = max(score, 90 if thread.index in blocking_owners else 70)
-        if thread.index in in_deadlock:
+        if thread.index in holder_notes:
+            score = max(score, 80)
+        if thread.index in in_deadlock or thread.index in in_refs_cycle:
             score = 95
         if event_thread is not None and thread.index == event_thread.index:
             score = 100
         key = (
             ("event",) if score == 100 else
             ("deadlock", thread.index) if thread.index in in_deadlock else
-            ("owner", thread.index) if thread.index in owners else
+            ("owner", thread.index) if thread.index in owners or thread.index in holder_notes else
             ("stack", tuple(thread.frames))
         )
         group = groups.get(key)
@@ -990,6 +1116,7 @@ def analyze(data: TriageInput) -> Triage:
                     "running in your code while other threads wait for a critical section "
                     "whose owner this dump cannot show: a candidate owner"
                 )
+            group.notes.extend(holder_notes.get(thread.index, []))
             if candidate_holder:
                 group.notes.append(
                     "blocked with your code on the stack while other threads wait for an SRW "
@@ -1016,7 +1143,8 @@ def analyze(data: TriageInput) -> Triage:
         exception_variables=exception_variables, groups=ordered, critical_sections=sections,
         waits_for=waits_for, deadlocks=deadlocks, user_modules=user_modules,
         module_details=module_details, warnings=warnings, next_commands=next_commands,
-        event_facts=event_facts, unverified_locks=unverified,
+        event_facts=event_facts, unverified_locks=unverified, third_party=third_party,
+        refs=refs,
     )
 
 
@@ -1039,6 +1167,26 @@ def _readable(lines: Sequence[str]) -> Optional[str]:
     return text
 
 
+#: Byte patterns that mean a pointer was read from memory that never held one.
+_FILL_PATTERNS = {
+    "41414141": "0x41 is 'A': the pointer was overwritten by text, as in a buffer overflow",
+    "cccccccc": "0xCC fills uninitialized stack in debug builds: a pointer never set",
+    "cdcdcdcd": "0xCD fills fresh heap blocks in debug builds: a pointer read from uninitialized memory",
+    "dddddddd": "0xDD fills freed blocks in the debug CRT: a pointer read from freed memory (use after free)",
+    "feeefeee": "0xFEEEFEEE fills freed heap memory: a pointer read from freed memory (use after free)",
+    "abababab": "0xABABABAB guards the end of heap blocks: a read past the end of an allocation",
+    "fdfdfdfd": "0xFD guards debug heap blocks: a read past the end of an allocation",
+    "baadf00d": "0xBAADF00D fills fresh LocalAlloc/HeapAlloc memory: a pointer never set",
+}
+
+
+def _fill_pattern(address: str) -> Optional[str]:
+    """A plain explanation when the address is a well-known fill pattern."""
+    digits = address.replace("`", "").lower()
+    meaning = _FILL_PATTERNS.get(digits[-8:]) if len(digits) >= 8 else None
+    return f"The address is a fill pattern ({meaning})." if meaning else None
+
+
 def _event_facts(record: ExceptionRecord, data: TriageInput, frames: Sequence[Frame],
                  event_code: Optional[str] = None) -> List[str]:
     """What the exception record and the faulting stack say, in plain words."""
@@ -1047,11 +1195,18 @@ def _event_facts(record: ExceptionRecord, data: TriageInput, frames: Sequence[Fr
     if record.access and record.access_address:
         address = record.access_address
         facts.append(f"It tried to {record.access} address {address}.")
+        pattern = _fill_pattern(address)
         if record.access == "execute" and _near_null(address) or (
             frames and frames[0].name.lower() in ("0x0", "0")
         ):
             facts.append("The instruction pointer is 0: a call through a null function pointer "
                          "or a null object's virtual function. The caller is the next frame.")
+        elif pattern:
+            facts.append(pattern)
+        elif record.access == "execute":
+            facts.append("It jumped to an address that is not code (data or the stack), and DEP "
+                         "stopped it: a corrupted return address or function pointer, often "
+                         "from a buffer overrun on the stack.")
         elif _near_null(address):
             facts.append("The address is within the first 64 KB: a null pointer dereference "
                          "(a field at that offset from a null pointer).")
@@ -1088,7 +1243,7 @@ def _event_facts(record: ExceptionRecord, data: TriageInput, frames: Sequence[Fr
             if frame.name != top:
                 break
             run += 1
-        if run >= 3:
+        if run >= 3 and "!" in top:
             more = " The stack goes deeper than the frames read." if run == len(frames) else ""
             facts.append(f"The top {run} frames read are all {top}: unbounded recursion.{more}")
     if data.cxx:
@@ -1253,8 +1408,10 @@ def _render_frames(frames: Sequence[str], is_user, limit: int = MAX_SHOWN_FRAMES
         text = frame
         if user and info is not None and info.source:
             text += f"  ({info.source})"
-        if run >= 3:
+        if run >= 3 and "!" in frame:
             text += f"  x {run} (recursion)"
+        elif run >= 3:
+            text += f"  x {run}"
         lines.append(indent + ("  > " if user else "    ") + text)
         if user and info is not None and variables and variables.get(info.number):
             values = variables[info.number]
@@ -1288,6 +1445,41 @@ def _one_line(group: Group, is_user) -> str:
             f"({_ranges(t.index for t in group.threads)})")
 
 
+def _render_refs(refs: "code_refs.RefsResult", deadlocks: Sequence[Sequence[int]]) -> List[str]:
+    out: List[str] = []
+    new_cycles = [c for c in refs.cycles if not any(set(c) <= set(d) for d in deadlocks)]
+    if new_cycles:
+        out.append("### Deadlock through locks and events, read from the code")
+        for cycle in new_cycles:
+            steps = []
+            for i, index in enumerate(cycle):
+                nxt = cycle[(i + 1) % len(cycle)]
+                what = next(((label, kind) for label, kind, holders in refs.edges.get(index, [])
+                             if nxt in holders), ("?", "object"))
+                steps.append(f"thread {index} waits for {what[1]} {what[0]}, which thread {nxt} can release")
+            out.append("- " + "; ".join(steps) + f" ({' -> '.join(str(i) for i in cycle + cycle[:1])}).")
+        out.append("- SRW lock holders and event setters are not recorded in a dump; they are read "
+                   "from which functions take the lock or set the event and which threads are "
+                   "inside those functions now.")
+        out.append("")
+    reports = [r for r in refs.reports if r.touchers or r.facts]
+    if reports:
+        out.append("### Who else touches it, from the code")
+        for report in reports:
+            t = report.target
+            waiters = sorted(set(t.waiters))
+            who = f"; {_who(waiters)} {'is' if len(waiters) == 1 else 'are'} on it" if waiters else ""
+            out.append(f"- `{t.label}`: {t.why}{who}.")
+            for toucher in report.touchers:
+                inside = f" (thread{'s' if len(toucher.threads) > 1 else ''} "\
+                         f"{_ranges(toucher.threads)} inside now)" if toucher.threads else ""
+                out.append(f"  - {toucher.function}: {', '.join(toucher.actions)}{inside}")
+            for fact in report.facts:
+                out.append(f"  - {fact}")
+        out.append("")
+    return out
+
+
 def render(triage: Triage) -> str:
     user_set = {name.lower() for name in triage.user_modules}
 
@@ -1303,11 +1495,20 @@ def render(triage: Triage) -> str:
         f"{_count(len(triage.groups), 'group')}, {idle} idle"
     )
     if triage.user_modules:
-        out.append("Your modules (frames marked `>`): " + ", ".join(triage.user_modules))
-        for name in triage.user_modules:
+        shown = triage.user_modules[:MAX_LISTED_MODULES]
+        more = len(triage.user_modules) - len(shown)
+        out.append("Your modules (frames marked `>`): " + ", ".join(shown)
+                   + (f" and {more} more" if more > 0 else ""))
+        for name in shown:
             if name in triage.module_details:
                 out.append(f"- {name}: {triage.module_details[name]}")
+    if triage.third_party:
+        out.append("Other products loaded into the process (not marked as yours; injected "
+                   "hooks such as antivirus are a known crash cause): " + ", ".join(triage.third_party))
     out.append("")
+    if triage.headline:
+        out.append(f"**Read this first:** {triage.headline}")
+        out.append("")
 
     if triage.event_thread is not None:
         t = triage.event_thread
@@ -1334,6 +1535,9 @@ def render(triage: Triage) -> str:
                 steps.append(f"thread {index} waits for {section.name}")
             out.append("- " + "; ".join(steps) + f"; each is owned by the next thread in the cycle ({' -> '.join(str(i) for i in cycle + cycle[:1])}).")
         out.append("")
+
+    if triage.refs is not None:
+        out.extend(_render_refs(triage.refs, triage.deadlocks))
 
     out.append("### Threads worth a look, most suspicious first")
     candidates = [g for g in interesting if not (triage.event_thread and g.score == 100)]
@@ -1391,11 +1595,13 @@ def render(triage: Triage) -> str:
 
 
 def _machine(session, timeout: int) -> Tuple[int, bool]:
-    """(pointer size, switched to x86) after looking at the effective machine.
+    """(pointer size, is a WOW64 dump) from the effective machine.
 
-    A 32-bit process dumped by a 64-bit tool (Task Manager, procdump, a 64-bit
-    cdb) is a WOW64 dump: in the native view every thread is stuck in the
-    64-bit syscall layer, and the 32-bit stacks only show after `.effmach x86`.
+    A 32-bit process dumped by a 64-bit tool (64-bit Task Manager, procdump
+    -64, a 64-bit cdb) is a WOW64 dump: every thread shows only the 64-bit
+    syscall layer. Switching the view (`.effmach x86`, `!wow64exts.sw`) did not
+    recover the 32-bit stacks reliably on such dumps, so the report says so
+    instead of guessing.
     """
     machine = " ".join(_clean(session.send_command(".effmach", timeout=timeout))).lower()
     if "x86" in machine and "x64" not in machine and "amd64" not in machine:
@@ -1404,8 +1610,7 @@ def _machine(session, timeout: int) -> Tuple[int, bool]:
         wow = _clean(session.send_command("lm m wow64cpu", timeout=timeout))
         if any(re.match(r"^[0-9a-f`]+\s+[0-9a-f`]+\s+wow64cpu\b", line.strip(), re.IGNORECASE)
                for line in wow):
-            session.send_command(".effmach x86", timeout=timeout)
-            return 4, True
+            return 8, True
     return 8, False
 
 
@@ -1414,23 +1619,25 @@ def triage_threads(session, timeout: int) -> str:
 
     Two passes: the first ranks the threads, the second reads variables on the
     frames the ranking picked. Line information is switched off again at the
-    end, whatever happens, since a session starts with it off, and a WOW64
-    dump goes back to its native view.
+    end, whatever happens, since a session starts with it off.
     """
-    switched = False
+    wow64 = False
     try:
-        pointer_size, switched = _machine(session, timeout)
+        pointer_size, wow64 = _machine(session, timeout)
         data = collect(session, timeout, pointer_size)
         collect_details(session, timeout, data, analyze(data))
+        collect_refs(session, timeout, data)
     finally:
         try:
             session.send_command(".lines -d", timeout=timeout)
-            if switched:
-                session.send_command(".effmach amd64", timeout=timeout)
         except Exception:  # pragma: no cover - the triage's own error is the one to report
             pass
     triage = analyze(data)
-    if switched:
-        triage.warnings.insert(0, "A 32-bit process in a 64-bit dump (WOW64): stacks were read "
-                                  "in the 32-bit view (`.effmach x86`), then the view was restored.")
+    if wow64:
+        triage.headline = ((
+            "This is a 32-bit process in a 64-bit dump (WOW64): the stacks below show only the "
+            "64-bit layer, not your 32-bit code, so grouping and lock analysis say little. Take "
+            "the dump with a 32-bit tool instead: C:\\Windows\\SysWOW64\\taskmgr.exe, "
+            "or procdump without -64."
+        ))
     return render(triage)

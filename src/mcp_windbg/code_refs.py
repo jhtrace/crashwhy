@@ -1,0 +1,735 @@
+"""Who else touches what a failure points at, read from the code itself.
+
+A dump records who owns a critical section only in a full dump, never who
+holds an SRW lock, and never who is meant to set an event or who just changed
+a global. The code knows: every instruction that takes that lock, sets that
+event or stores to that global names its address. This module finds those
+instructions with the debugger's disassembly search (``#``), groups them by
+function, and says which threads are inside those functions right now. From
+that it answers the questions a stack alone cannot:
+
+- a crash read a null pointer from a global: which function stores to it, and
+  is a thread inside that function now (a race)?
+- threads wait for a lock: which functions take it, and does one of them never
+  release it (an orphaned lock)?
+- a thread waits on an event or a handle: which function sets it, and where is
+  the thread that would run that code?
+
+Those answers become edges of a wait graph (waiter -> thread that could
+release it), and a cycle in that graph is a deadlock even when it runs through
+SRW locks and events, which `!locks` cannot see.
+
+Every command is a plain function of what was read before, so the whole
+pipeline runs twice: once against the debugger (recording each command's
+output) and once in :func:`analyze` against the recording, with no debugger.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+#: Objects followed per triage, and instructions read per object.
+MAX_TARGETS = 6
+MAX_HITS = 24
+#: Blocked groups whose wait is decoded from the code before the call.
+MAX_WAIT_GROUPS = 12
+#: Modules larger than this are not searched: the disassembly search reads
+#: every byte of the image and would take minutes on a large one.
+MAX_SEARCH_BYTES = 24 * 1024 * 1024
+
+_REF_MARKER = "@@triage_ref"
+
+_ADDR = r"(?:[0-9a-f]{8}`[0-9a-f]{8}|[0-9a-f]{8,16})"
+_INSTR = re.compile(rf"^({_ADDR})\s+[0-9a-f]+\s+([a-z][\w.]*)\s*(.*)$", re.IGNORECASE)
+_MEMREF = re.compile(rf"\[([^\[\]()]*?)\s*\(({_ADDR})\)\]", re.IGNORECASE)
+_HEADER = re.compile(r"^(\S+?)(?:\s+\[.*\])?:\s*$")
+_DIRECT_CALL = re.compile(rf"^(\S+)\s+\(({_ADDR})\)$", re.IGNORECASE)
+_FNENT_BEGIN = re.compile(r"BeginAddress\s*=\s*([0-9a-f`]+)", re.IGNORECASE)
+_FNENT_END = re.compile(r"EndAddress\s*=\s*([0-9a-f`]+)", re.IGNORECASE)
+_DPS = re.compile(rf"^{_ADDR}\s+{_ADDR}\s+(\S+)", re.IGNORECASE)
+_MODULE_RANGE = re.compile(rf"^({_ADDR})\s+({_ADDR})\s+(\S+)", re.IGNORECASE)
+_OFFSET_FRAME = re.compile(r"^([^!+\s]+)\+0x([0-9a-f]+)$", re.IGNORECASE)
+
+#: What a call does to the object passed to it, by normalized API name.
+_API = {
+    "entercriticalsection": "enter", "tryentercriticalsection": "enter",
+    "leavecriticalsection": "leave",
+    "acquiresrwlockexclusive": "acquire", "acquiresrwlockshared": "acquire",
+    "tryacquiresrwlockexclusive": "acquire", "tryacquiresrwlockshared": "acquire",
+    "releasesrwlockexclusive": "release", "releasesrwlockshared": "release",
+    "initializecriticalsection": "init", "initializecriticalsectionandspincount": "init",
+    "initializecriticalsectionex": "init", "initializesrwlock": "init",
+    "deletecriticalsection": "init",
+    "waitforsingleobject": "wait", "waitformultipleobjects": "wait",
+    "signalobjectandwait": "wait", "msgwaitformultipleobjects": "wait",
+    "setevent": "signal", "pulseevent": "signal", "releasemutex": "signal",
+    "releasesemaphore": "signal",
+    "createevent": "create", "createeventw": "create", "createeventa": "create",
+    "createmutex": "create", "createmutexw": "create", "createsemaphorew": "create",
+    "closehandle": "close",
+}
+_KIND_BY_ACTION = {"enter": "critical section", "leave": "critical section",
+                   "acquire": "SRW lock", "release": "SRW lock",
+                   "wait": "handle", "signal": "handle"}
+
+
+def _norm(address: str) -> int:
+    return int(address.replace("`", ""), 16)
+
+
+def api_name(symbol: str) -> str:
+    """`kernel32!_imp_EnterCriticalSection` -> `entercriticalsection`."""
+    name = symbol.split("!", 1)[-1].lower()
+    for prefix in ("__imp_", "_imp_", "__imp__", "_imp__"):
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+    name = name.split("@", 1)[0]
+    if name.endswith("stub"):
+        name = name[:-4]
+    if name.startswith("rtl") and name[3:] in _API:
+        name = name[3:]
+    if name not in _API and name.endswith("ex") and name[:-2] in _API:
+        name = name[:-2]
+    return name
+
+
+@dataclass
+class Instruction:
+    address: int
+    mnemonic: str
+    operands: str
+    function: Optional[str] = None   # from the debugger's symbol header, offset dropped
+
+    @property
+    def memrefs(self) -> List[Tuple[str, int]]:
+        return [(m.group(1).strip(), _norm(m.group(2))) for m in _MEMREF.finditer(self.operands)]
+
+
+def parse_instructions(lines: Sequence[str]) -> List[Instruction]:
+    out: List[Instruction] = []
+    function = None
+    for raw in lines:
+        line = raw.strip()
+        header = _HEADER.match(line)
+        if header and not _INSTR.match(line):
+            function = header.group(1)
+            if "!" in function:
+                function = re.sub(r"\+0x[0-9a-f]+$", "", function, flags=re.IGNORECASE)
+            continue
+        m = _INSTR.match(line)
+        if m:
+            out.append(Instruction(_norm(m.group(1)), m.group(2).lower(), m.group(3).strip(), function))
+    return out
+
+
+def _split(lines: Sequence[str]) -> Dict[str, List[str]]:
+    out: Dict[str, List[str]] = {}
+    current = None
+    for raw in lines:
+        line = raw.strip()
+        if _REF_MARKER in line:
+            rest = line.split(_REF_MARKER, 1)[1].split()
+            current = rest[0] if rest else None
+            if current is not None:
+                out[current] = []
+            continue
+        if current is not None:
+            out[current].append(line)
+    return out
+
+
+@dataclass
+class Module:
+    name: str
+    start: int
+    end: int
+
+
+def parse_module_ranges(lines: Sequence[str]) -> List[Module]:
+    out = []
+    for raw in lines:
+        m = _MODULE_RANGE.match(raw.strip())
+        if m and not raw.strip().lower().startswith("start"):
+            out.append(Module(m.group(3), _norm(m.group(1)), _norm(m.group(2))))
+    return out
+
+
+@dataclass
+class Target:
+    address: int
+    label: str            # symbol as the code names it, or module+offset
+    kind: str             # "pointer", "critical section", "SRW lock", "handle"
+    why: str
+    waiters: List[int] = field(default_factory=list)
+
+
+@dataclass
+class Toucher:
+    function: str
+    actions: List[str] = field(default_factory=list)   # e.g. "enter", "write 0", "write", "read"
+    threads: List[int] = field(default_factory=list)
+    #: Functions that call this one, with the threads inside them now.
+    callers: List[Tuple[str, List[int]]] = field(default_factory=list)
+    start: Optional[int] = None
+
+
+@dataclass
+class TargetReport:
+    target: Target
+    touchers: List[Toucher]
+    searched: bool          # False when no module could be searched
+    facts: List[str] = field(default_factory=list)
+    holders: List[int] = field(default_factory=list)   # threads that could release it
+
+
+@dataclass
+class RefsResult:
+    reports: List[TargetReport] = field(default_factory=list)
+    #: waiter thread -> (object label, kind, threads that could release it)
+    edges: Dict[int, List[Tuple[str, str, List[int]]]] = field(default_factory=dict)
+    cycles: List[List[int]] = field(default_factory=list)
+
+
+#: The view of a thread this module needs: index, frames (as `kn` names them,
+#: with offset), and whether its group waits.
+@dataclass
+class ThreadView:
+    index: int
+    sites: List[str]
+    state: str
+
+
+def _call_target(instr: Instruction) -> Optional[str]:
+    """Symbol a call goes to, or `@<slot>` for an import slot the debugger cannot name."""
+    if instr.mnemonic != "call":
+        return None
+    refs = instr.memrefs
+    if refs:
+        symbol, address = refs[0]
+        if "!" in symbol and "+0x" not in symbol:
+            return symbol
+        return f"@{address:x}"
+    m = _DIRECT_CALL.match(instr.operands)
+    if m:
+        return m.group(1)
+    return None
+
+
+def _writes_register(instr: Instruction, registers: Sequence[str]) -> bool:
+    first = instr.operands.split(",", 1)[0].strip().lower()
+    return first in registers
+
+
+_ARG0 = ("rcx", "ecx")
+
+#: The action a waiting thread is in, by its state, for calls through an
+#: import slot the dump cannot name (no PDB and no import data in the dump).
+_STATE_ACTION = {"cs_wait": "enter", "srw_wait": "acquire", "wait": "wait"}
+
+
+def _first_argument(instrs: Sequence[Instruction]) -> Optional[Tuple[int, str, str]]:
+    """(address, label, how) of what the code loads into the first argument last."""
+    for ins in reversed(instrs):
+        refs = ins.memrefs
+        if ins.mnemonic == "lea" and _writes_register(ins, _ARG0) and refs:
+            return refs[0][1], refs[0][0], "address"
+        if ins.mnemonic == "mov" and _writes_register(ins, _ARG0) and refs:
+            return refs[0][1], refs[0][0], "value"
+        if ins.mnemonic == "push" and refs:
+            return refs[0][1], refs[0][0], "address" if "offset" in ins.operands.lower() else "value"
+        if _writes_register(ins, _ARG0):
+            return None
+    return None
+
+
+def decode_wait(instrs: Sequence[Instruction], action_of: Callable[[str], Optional[str]],
+                state_action: Optional[str] = None) -> Optional[Tuple[str, int, str, str, Optional[str]]]:
+    """(action, object address, object label, how passed, slot) for the call ending `ub` output.
+
+    The last call is the one the thread is in. `lea rcx,[obj]` passes the
+    object's address (a lock); `mov rcx,[global]` passes a value kept in a
+    global (a handle); on x86, `push offset obj` / `push dword ptr [global]`.
+    When the call goes through an import slot nobody can name, the thread's
+    own state says what it is doing, and the slot is returned so that other
+    calls through it can be named the same way.
+    """
+    calls = [i for i, ins in enumerate(instrs) if ins.mnemonic == "call"]
+    if not calls:
+        return None
+    last = calls[-1]
+    target = _call_target(instrs[last])
+    if target is None:
+        return None
+    action = action_of(target)
+    slot = None
+    if action is None:
+        if not target.startswith("@") or state_action is None:
+            return None
+        action, slot = state_action, target
+    if action not in _KIND_BY_ACTION:
+        return None
+    arg = _first_argument(instrs[:last])
+    if arg is None:
+        return None
+    return (action,) + arg + (slot,)
+
+
+def _base_register(operands: str) -> Optional[str]:
+    """`dword ptr [rax+24h]` -> `rax`; None for a global operand."""
+    m = re.search(r"\[([a-z0-9]+)(?:[+\-*\]])", operands, re.IGNORECASE)
+    if not m:
+        return None
+    reg = m.group(1).lower()
+    return reg if re.fullmatch(r"[re]?[a-z]{2}|r\d+d?", reg) else None
+
+
+_REG_FAMILY = {
+    "rax": ("rax", "eax"), "rbx": ("rbx", "ebx"), "rcx": ("rcx", "ecx"), "rdx": ("rdx", "edx"),
+    "rsi": ("rsi", "esi"), "rdi": ("rdi", "edi"), "rbp": ("rbp", "ebp"),
+}
+
+
+def decode_fault_load(before: Sequence[Instruction], at: Sequence[Instruction]) -> Optional[Tuple[int, str]]:
+    """The global the faulting instruction's pointer was loaded from, if any."""
+    if not at:
+        return None
+    reg = _base_register(at[0].operands)
+    if reg is None:
+        return None
+    family = _REG_FAMILY.get(reg, (reg,))
+    for ins in reversed(before):
+        if _writes_register(ins, family):
+            refs = ins.memrefs
+            if ins.mnemonic == "mov" and refs:
+                return refs[0][1], refs[0][0]
+            return None
+    return None
+
+
+_WRITES = ("mov", "and", "or", "xchg", "add", "sub", "inc", "dec", "movups", "movaps", "movdqu", "movq")
+
+
+def _classify_hit(hit: Instruction, after: Sequence[Instruction], address: int,
+                  action_of: Callable[[str], Optional[str]]) -> str:
+    first, _, second = hit.operands.partition(",")
+    first_refs = [_norm(m.group(2)) for m in _MEMREF.finditer(first)]
+    if address in first_refs and hit.mnemonic in _WRITES:
+        value = second.strip().lower()
+        if hit.mnemonic in ("mov", "and") and value in ("0", "0h"):
+            return "write 0"
+        return "write"
+    loads_arg = _writes_register(hit, _ARG0) or hit.mnemonic == "push"
+    if loads_arg:
+        for ins in after:
+            if ins.mnemonic == "call":
+                target = _call_target(ins)
+                action = action_of(target) if target else None
+                return action or "call"
+            if _writes_register(ins, _ARG0):
+                break
+    return "read"
+
+
+def _frame_offset(site: str) -> Optional[Tuple[str, int]]:
+    m = _OFFSET_FRAME.match(site.strip())
+    if not m:
+        return None
+    return m.group(1).lower(), int(m.group(2), 16)
+
+
+def _strip_offset(site: str) -> str:
+    return re.sub(r"\+0x[0-9a-f]+$", "", site.strip(), flags=re.IGNORECASE)
+
+
+_SECTION_NAME = re.compile(r"^\s*(\S+)\s+name\s*$", re.IGNORECASE)
+_SECTION_SIZE = re.compile(r"^\s*([0-9a-f]+)\s+virtual size\s*$", re.IGNORECASE)
+_SECTION_VA = re.compile(r"^\s*([0-9a-f]+)\s+virtual address\s*$", re.IGNORECASE)
+
+
+def parse_code_sections(lines: Sequence[str]) -> List[Tuple[int, int]]:
+    """(rva, size) of each executable section, from `!dh -s`."""
+    sections = []
+    current: Dict[str, object] = {}
+
+    def finish():
+        if current.get("exec") and "va" in current and "size" in current:
+            sections.append((current["va"], current["size"]))
+
+    for raw in lines:
+        line = raw.rstrip()
+        if line.strip().upper().startswith("SECTION HEADER"):
+            finish()
+            current = {}
+            continue
+        m = _SECTION_SIZE.match(line)
+        if m:
+            current["size"] = int(m.group(1), 16)
+            continue
+        m = _SECTION_VA.match(line)
+        if m:
+            current["va"] = int(m.group(1), 16)
+            continue
+        lowered = line.strip().lower()
+        if lowered in ("code", "execute read", "execute read write") or lowered.startswith("execute"):
+            current["exec"] = True
+    finish()
+    return sections
+
+
+def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadView],
+                 user_modules: Sequence[str], module_lines: Sequence[str],
+                 fault_site: Optional[str], event_index: Optional[int],
+                 waits_owner: Dict[int, Tuple[str, Optional[int]]]) -> RefsResult:
+    """Decode waits, search the code for each object, and build the wait graph.
+
+    ``waits_owner`` carries what `!locks` proved: waiter -> (section address,
+    owner thread index or None).
+
+    It starts from the crash's pointer and from the threads waiting for locks,
+    then follows each likely holder: if a holder is itself blocked, what it
+    waits for is decoded next, so a chain through SRW locks and events is
+    walked to its end.
+    """
+    user = {m.lower() for m in user_modules}
+    modules = [m for m in parse_module_ranges(module_lines) if m.name.lower() in user]
+    by_index = {t.index: t for t in threads}
+    slots: Dict[str, str] = {}
+    named: Dict[str, Optional[str]] = {}
+
+    def action_of(target: str) -> Optional[str]:
+        if target in slots:
+            return slots[target]
+        if not target.startswith("@"):
+            return _API.get(api_name(target))
+        if target not in named:
+            name = None
+            for line in run(f"dps {target[1:]} L1"):
+                m = _DPS.match(line.strip())
+                if m and "?" not in m.group(1):
+                    name = m.group(1)
+                    break
+            named[target] = _API.get(api_name(name)) if name else None
+        return named[target]
+
+    def in_user(site: str) -> bool:
+        return site.split("!", 1)[0].split("+", 1)[0].lower() in user
+
+    targets: Dict[int, Target] = {}
+    order: List[int] = []
+
+    def add_target(address: int, label: str, kind: str, why: str, waiters: Sequence[int]) -> None:
+        if address not in targets:
+            targets[address] = Target(address, label or f"{address:x}", kind, why)
+            order.append(address)
+        for w in waiters:
+            if w not in targets[address].waiters:
+                targets[address].waiters.append(w)
+
+    # The crash's pointer, when it came from a global.
+    if fault_site and in_user(fault_site):
+        before = parse_instructions(run(f"ub {fault_site} L8"))
+        at = parse_instructions(run(f"u {fault_site} L1"))
+        loaded = decode_fault_load(before, at)
+        if loaded:
+            add_target(loaded[0], loaded[1], "pointer", "the pointer the faulting instruction read through",
+                       [event_index] if event_index is not None else [])
+
+    groups: Dict[Tuple[str, ...], List[ThreadView]] = {}
+    for t in threads:
+        groups.setdefault(tuple(t.sites), []).append(t)
+    group_of = {t.index: tuple(t.sites) for t in threads}
+    decoded_groups: Set[Tuple[str, ...]] = set()
+
+    def decode_group(sites: Tuple[str, ...]) -> None:
+        if sites in decoded_groups:
+            return
+        decoded_groups.add(sites)
+        members = groups[sites]
+        state = members[0].state
+        site = next((s for s in sites if in_user(s)), None)
+        if site is None:
+            return
+        wait = decode_wait(parse_instructions(run(f"ub {site} L6")), action_of, _STATE_ACTION.get(state))
+        if wait is None:
+            return
+        action, address, label, how, slot = wait
+        if slot:
+            slots[slot] = action
+        kind = _KIND_BY_ACTION[action]
+        if action == "wait" and how != "value":
+            return
+        why = (f"the {kind} these threads wait for" if kind != "handle"
+               else "the handle these threads wait on (kept in this variable)")
+        add_target(address, label, kind, why, [t.index for t in members if t.index != event_index])
+
+    # Round one: every group waiting for a lock.
+    lock_groups = [g for g, m in groups.items() if m[0].state in ("cs_wait", "srw_wait")]
+    for sites in lock_groups[:MAX_WAIT_GROUPS]:
+        decode_group(sites)
+
+    code_ranges: Optional[List[Tuple[int, int]]] = None
+
+    def ranges_to_search() -> List[Tuple[int, int]]:
+        nonlocal code_ranges
+        if code_ranges is None:
+            code_ranges = []
+            for module in modules:
+                if not 0 < module.end - module.start <= MAX_SEARCH_BYTES:
+                    continue
+                sections = parse_code_sections(run(f"!dh -s {module.name}"))
+                if sections:
+                    code_ranges.extend((module.start + va, size) for va, size in sections)
+                else:
+                    code_ranges.append((module.start + 0x1000, module.end - module.start - 0x1000))
+        return code_ranges
+
+    reports: Dict[int, TargetReport] = {}
+
+    def search(target: Target) -> TargetReport:
+        low = f"{target.address:016x}"[-8:]
+        hits: List[Instruction] = []
+        for start, size in ranges_to_search():
+            found = parse_instructions(run(f"# *{low}* {start:x} L?{size:x}"))
+            hits.extend(h for h in found if target.address in [a for _, a in h.memrefs])
+        hits = hits[:MAX_HITS]
+        detail: Dict[str, List[str]] = {}
+        if hits:
+            command = "; ".join(
+                f".echo {_REF_MARKER} u{n}; u {h.address:x} L6; .echo {_REF_MARKER} f{n}; .fnent {h.address:x}"
+                for n, h in enumerate(hits))
+            detail = _split(run(command))
+        by_function: Dict[str, Toucher] = {}
+        ranges: Dict[str, Tuple[int, int]] = {}
+        for n, hit in enumerate(hits):
+            after = parse_instructions(detail.get(f"u{n}", []))[1:]
+            action = _classify_hit(hit, after, target.address, action_of)
+            module = next((m for m in modules if m.start <= hit.address < m.end), None)
+            begin = end = None
+            for line in detail.get(f"f{n}", []):
+                b = _FNENT_BEGIN.search(line)
+                e = _FNENT_END.search(line)
+                if b:
+                    begin = _norm(b.group(1))
+                if e:
+                    end = _norm(e.group(1))
+            name = hit.function if hit.function and "!" in hit.function else None
+            if name is None:
+                name = (f"{module.name}+0x{begin:x}" if module and begin is not None
+                        else hit.function or f"{hit.address:x}")
+            toucher = by_function.setdefault(name, Toucher(name))
+            if action not in toucher.actions:
+                toucher.actions.append(action)
+            if module and begin is not None and end is not None:
+                ranges[name] = (begin, end)
+                toucher.start = module.start + begin
+        for name, toucher in by_function.items():
+            for t in threads:
+                for site in t.sites:
+                    if "!" in site:
+                        if _strip_offset(site).lower() == name.lower():
+                            toucher.threads.append(t.index)
+                            break
+                        continue
+                    off = _frame_offset(site)
+                    if off and name in ranges and off[0] == name.split("+", 1)[0].lower():
+                        begin, end = ranges[name]
+                        if begin <= off[1] < end:
+                            toucher.threads.append(t.index)
+                            break
+        # Who calls a function that nulls the pointer: the writer may have
+        # returned (or been inlined) by the time the dump was written, but its
+        # caller is usually still on a stack.
+        if target.kind == "pointer":
+            for toucher in by_function.values():
+                if "write 0" in toucher.actions and toucher.start is not None:
+                    toucher.callers = callers_of(toucher.start)
+        report = TargetReport(target, list(by_function.values()), bool(ranges_to_search()))
+        _explain(report, event_index)
+        return report
+
+    def function_of(address: int, header: Optional[str]) -> Tuple[str, Optional[Tuple[int, int]]]:
+        module = next((m for m in modules if m.start <= address < m.end), None)
+        begin = end = None
+        for line in run(f".fnent {address:x}"):
+            b = _FNENT_BEGIN.search(line)
+            e = _FNENT_END.search(line)
+            if b:
+                begin = _norm(b.group(1))
+            if e:
+                end = _norm(e.group(1))
+        if header and "!" in header:
+            name = header
+        elif module and begin is not None:
+            name = f"{module.name}+0x{begin:x}"
+        else:
+            name = header or f"{address:x}"
+        rng = (module.start + begin, module.start + end) if module and begin is not None and end is not None else None
+        return name, rng
+
+    def threads_in(name: str, rng: Optional[Tuple[int, int]]) -> List[int]:
+        inside = []
+        for t in threads:
+            for site in t.sites:
+                if "!" in site:
+                    if _strip_offset(site).lower() == name.lower():
+                        inside.append(t.index)
+                        break
+                    continue
+                off = _frame_offset(site)
+                module = next((m for m in modules if off and m.name.lower() == off[0]), None)
+                if off and rng and module and rng[0] <= module.start + off[1] < rng[1]:
+                    inside.append(t.index)
+                    break
+        return inside
+
+    def callers_of(start: int) -> List[Tuple[str, List[int]]]:
+        low = f"{start:016x}"[-8:]
+        found: List[Instruction] = []
+        for begin, size in ranges_to_search():
+            found.extend(h for h in parse_instructions(run(f"# *{low}* {begin:x} L?{size:x}"))
+                         if h.mnemonic in ("call", "jmp")
+                         and f"{start:016x}" in h.operands.replace("`", "").lower())
+        out: List[Tuple[str, List[int]]] = []
+        seen = set()
+        for hit in found[:6]:
+            name, rng = function_of(hit.address, hit.function)
+            if name in seen:
+                continue
+            seen.add(name)
+            out.append((name, threads_in(name, rng)))
+        return out
+
+    # Search, then follow holders that are blocked themselves.
+    for _ in range(4):
+        fresh = [a for a in order if a not in reports][:max(0, MAX_TARGETS - len(reports))]
+        if not fresh:
+            break
+        for address in fresh:
+            reports[address] = search(targets[address])
+        follow = set()
+        for address in fresh:
+            report = reports[address]
+            follow.update(report.holders)
+        for waiter, (_, owner) in waits_owner.items():
+            if owner is not None:
+                follow.add(owner)
+        for index in sorted(follow):
+            view = by_index.get(index)
+            if view and view.state in ("cs_wait", "srw_wait", "wait") and index != event_index:
+                decode_group(group_of[index])
+
+    result = RefsResult(reports=[reports[a] for a in order if a in reports])
+    for report in result.reports:
+        for waiter in report.target.waiters:
+            if waiter == event_index:
+                continue
+            holders = [h for h in report.holders if h != waiter]
+            owner = waits_owner.get(waiter)
+            if owner and _norm(owner[0]) == report.target.address and owner[1] is not None:
+                holders = [owner[1]]
+            if holders:
+                result.edges.setdefault(waiter, []).append(
+                    (report.target.label, report.target.kind, holders))
+    for waiter, (address, owner) in waits_owner.items():
+        if owner is None or any(owner in hs for _, _, hs in result.edges.get(waiter, [])):
+            continue
+        result.edges.setdefault(waiter, []).append((address, "critical section", [owner]))
+    result.cycles = find_cycles({w: [h for _, _, hs in e for h in hs] for w, e in result.edges.items()})
+    return result
+
+
+def _plural(indexes: Sequence[int]) -> Tuple[str, str]:
+    return ("s" if len(indexes) > 1 else ""), ("are" if len(indexes) > 1 else "is")
+
+
+def _explain(report: TargetReport, event_index) -> None:
+    target = report.target
+    waiters = set(target.waiters)
+    facts = report.facts
+    if target.kind == "pointer":
+        writers = [t for t in report.touchers if any(a.startswith("write") for a in t.actions)]
+        writers.sort(key=lambda t: "write 0" not in t.actions)
+        for w in writers:
+            if "write 0" not in w.actions:
+                facts.append(f"{w.function} also stores to it.")
+                continue
+            inside = [i for i in w.threads if i != event_index]
+            via = [(name, [i for i in idx if i != event_index]) for name, idx in w.callers]
+            via = [(name, idx) for name, idx in via if idx]
+            text = f"{w.function} stores 0 (null) to it"
+            if inside:
+                s, are = _plural(inside)
+                text += f"; thread{s} {', '.join(map(str, inside))} {are} inside it now"
+            elif via:
+                parts = []
+                for name, idx in via:
+                    s, are = _plural(idx)
+                    parts.append(f"{name} (thread{s} {', '.join(map(str, idx))} {are} in it now)")
+                text += "; it is called from " + ", ".join(parts)
+            others = sorted({i for i in inside} | {i for _, idx in via for i in idx})
+            if others:
+                text += (". Another thread can null the pointer while this one reads it, with no "
+                         "lock between them: a race. The fix belongs where it is nulled, not only in "
+                         "a null check at the crash")
+                report.holders.extend(others)
+            facts.append(text + ".")
+        if report.touchers and not writers:
+            facts.append("No instruction in your modules stores to it directly; it may be set "
+                         "through a pointer or by another module.")
+        return
+    if target.kind in ("critical section", "SRW lock"):
+        acquire = "enter" if target.kind == "critical section" else "acquire"
+        release = "leave" if target.kind == "critical section" else "release"
+        leaky = [t for t in report.touchers if acquire in t.actions
+                 and release not in t.actions and "call" not in t.actions]
+        for t in leaky:
+            facts.append(f"{t.function} takes it and never releases it in the same function: "
+                         "it returns holding the lock, unless another function releases it.")
+        # Through an import the dump cannot name, a call with the lock's
+        # address may be the acquire.
+        candidates = sorted({i for t in report.touchers
+                             if acquire in t.actions or "call" in t.actions
+                             for i in t.threads if i not in waiters})
+        report.holders.extend(candidates)
+        if candidates:
+            s, are = _plural(candidates)
+            facts.append(f"Thread{s} {', '.join(map(str, candidates))} {are} inside a function "
+                         "that takes it and not waiting for it: the likely holder.")
+        elif report.touchers:
+            facts.append("No live thread is inside a function that takes it, other than its waiters"
+                         + (f": the holder most likely ran {', '.join(t.function for t in leaky)} and "
+                            "exited or returned without releasing it (an orphaned lock)." if leaky
+                            else "."))
+        return
+    if target.kind == "handle":
+        signalers = [t for t in report.touchers if "signal" in t.actions or "call" in t.actions]
+        for t in signalers:
+            inside = [i for i in t.threads if i not in waiters]
+            report.holders.extend(inside)
+            s, are = _plural(inside)
+            verb = "signals it" if "signal" in t.actions else "passes it to a call"
+            facts.append(f"{t.function} {verb}"
+                         + (f"; thread{s} {', '.join(map(str, inside))} {are} inside it and would "
+                            "do so if it got that far." if inside else
+                            "; no thread is inside that function now."))
+        if report.touchers and not signalers:
+            facts.append("No function in your modules signals it through this variable.")
+
+
+def find_cycles(edges: Dict[int, List[int]]) -> List[List[int]]:
+    cycles: List[List[int]] = []
+
+    def visit(node: int, path: List[int]) -> None:
+        for nxt in edges.get(node, []):
+            if nxt in path:
+                cycle = path[path.index(nxt):]
+                if len(cycle) > 1 and not any(set(cycle) == set(c) for c in cycles):
+                    cycles.append(cycle)
+            elif len(path) < 8:
+                visit(nxt, path + [nxt])
+
+    for start in sorted(edges):
+        visit(start, [start])
+    return cycles
