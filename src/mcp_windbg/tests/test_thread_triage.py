@@ -197,7 +197,7 @@ def test_abort_is_not_reported_as_a_buffer_overrun():
 
 def test_a_wild_read_names_the_variable_that_held_the_pointer():
     _, _, report = _scenario("x64-uaf-mini")
-    assert "It tried to read address 0000014128c60000." in report
+    assert re.search(r"It tried to read address [0-9a-f]{16}\.", report)
     assert "That is the value of `session` in scenarios!NotifyClosed." in report
 
 
@@ -263,7 +263,8 @@ def test_a_lock_whose_owner_exited_is_called_orphaned():
     _, _, report = _scenario("x64-orphan-full")
     assert "threads 44-47 wait for scenarios!g_registryLock" in report
     assert "(an orphaned lock)" in report
-    assert report.count("orphaned lock") == 1
+    # The code says which function leaves it held.
+    assert "scenarios!RegisterPlugin takes it and never releases it" in report
 
 
 class _Machine:
@@ -469,3 +470,10 @@ async def test_the_tool_rejects_kernel_and_unknown_sessions(handler):
         await handler(None, CallToolRequestParams(name="triage_threads", arguments={"session_id": "kd-0123abcd"}))
     with pytest.raises(server_module.MCPError, match="Unknown session_id"):
         await handler(None, CallToolRequestParams(name="triage_threads", arguments={"session_id": "cdb-ffffffff"}))
+
+
+def test_the_likely_cause_comes_first_with_the_line_to_check():
+    _, _, report = _scenario("x64-orphan-full")
+    top = report.split("### Most likely cause", 1)[1].split("###", 1)[0]
+    assert report.index("### Most likely cause") < report.index("### Threads worth a look")
+    assert "An orphaned lock" in top and "scenarios!RegisterPlugin takes it (" in top

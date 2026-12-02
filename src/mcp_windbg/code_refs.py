@@ -44,7 +44,7 @@ _REF_MARKER = "@@triage_ref"
 _ADDR = r"(?:[0-9a-f]{8}`[0-9a-f]{8}|[0-9a-f]{8,16})"
 _INSTR = re.compile(rf"^({_ADDR})\s+[0-9a-f]+\s+([a-z][\w.]*)\s*(.*)$", re.IGNORECASE)
 _MEMREF = re.compile(rf"\[([^\[\]()]*?)\s*\(({_ADDR})\)\]", re.IGNORECASE)
-_HEADER = re.compile(r"^(\S+?)(?:\s+\[.*\])?:\s*$")
+_HEADER = re.compile(r"^(\S+?)(?:\s+\[(?:(.*) @ (\d+)|.*)\])?:\s*$")
 _DIRECT_CALL = re.compile(rf"^(\S+)\s+\(({_ADDR})\)$", re.IGNORECASE)
 _FNENT_BEGIN = re.compile(r"BeginAddress\s*=\s*([0-9a-f`]+)", re.IGNORECASE)
 _FNENT_END = re.compile(r"EndAddress\s*=\s*([0-9a-f`]+)", re.IGNORECASE)
@@ -101,6 +101,7 @@ class Instruction:
     mnemonic: str
     operands: str
     function: Optional[str] = None   # from the debugger's symbol header, offset dropped
+    source: Optional[str] = None     # "file:line" from that header, with line numbers on
 
     @property
     def memrefs(self) -> List[Tuple[str, int]]:
@@ -109,18 +110,19 @@ class Instruction:
 
 def parse_instructions(lines: Sequence[str]) -> List[Instruction]:
     out: List[Instruction] = []
-    function = None
+    function = source = None
     for raw in lines:
         line = raw.strip()
         header = _HEADER.match(line)
         if header and not _INSTR.match(line):
             function = header.group(1)
+            source = f"{header.group(2)}:{header.group(3)}" if header.group(2) else None
             if "!" in function:
                 function = re.sub(r"\+0x[0-9a-f]+$", "", function, flags=re.IGNORECASE)
             continue
         m = _INSTR.match(line)
         if m:
-            out.append(Instruction(_norm(m.group(1)), m.group(2).lower(), m.group(3).strip(), function))
+            out.append(Instruction(_norm(m.group(1)), m.group(2).lower(), m.group(3).strip(), function, source))
     return out
 
 
@@ -173,6 +175,10 @@ class Toucher:
     #: Functions that call this one, with the threads inside them now.
     callers: List[Tuple[str, List[int]]] = field(default_factory=list)
     start: Optional[int] = None
+    #: action -> "file:line" of the first instruction that does it, when known.
+    sources: Dict[str, str] = field(default_factory=dict)
+    #: caller name -> "file:line" of its call, when known.
+    caller_sources: Dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -182,6 +188,9 @@ class TargetReport:
     searched: bool          # False when no module could be searched
     facts: List[str] = field(default_factory=list)
     holders: List[int] = field(default_factory=list)   # threads that could release it
+    #: One sentence for the top of the report, set only when the code makes a
+    #: specific cause likely; it names the source lines to check.
+    summary: Optional[str] = None
 
 
 @dataclass
@@ -192,6 +201,18 @@ class RefsResult:
     cycles: List[List[int]] = field(default_factory=list)
     #: What the heap says about a corruption it caught, and what was written.
     heap_facts: List[str] = field(default_factory=list)
+    #: Pools whose every worker is blocked inside a task, found from the code
+    #: when the module has no symbols (see :func:`find_pool_stalls`).
+    pools: List["PoolStall"] = field(default_factory=list)
+
+
+@dataclass
+class PoolStall:
+    threads: List[int]
+    dispatch: str           # frame of the loop that calls the task through a pointer
+    instruction: str        # that call, as disassembled
+    wait_site: str          # innermost frame of your own, where they all wait
+    also_waiting: List[int] = field(default_factory=list)   # other threads at the same wait
 
 
 #: The view of a thread this module needs: index, frames (as `kn` names them,
@@ -594,7 +615,7 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
                                         address = row + i * pointer_size
                                         label = "".join(
                                             run(f"ln {address:x}")[:1]).strip() or f"{address:x}"
-                                        add_target(address, _ln_name(label) or f"{address:x}", "buffer",
+                                        add_target(address, _ln_name(label) or f"{module.name}+0x{address - module.start:x}", "buffer",
                                                    "holds a pointer into the block before the damaged one", [])
 
     groups: Dict[Tuple[str, ...], List[ThreadView]] = {}
@@ -682,6 +703,8 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
             toucher = by_function.setdefault(name, Toucher(name))
             if action not in toucher.actions:
                 toucher.actions.append(action)
+            if hit.source and action not in toucher.sources:
+                toucher.sources[action] = hit.source
             if module and begin is not None and end is not None:
                 ranges[name] = (begin, end)
                 toucher.start = module.start + begin
@@ -707,7 +730,7 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
                       target.kind == "buffer" and not toucher.threads
                       and any(a != "write" for a in toucher.actions))
             if wanted and toucher.start is not None:
-                toucher.callers = callers_of(toucher.start)
+                toucher.callers = callers_of(toucher.start, toucher.caller_sources)
         report = TargetReport(target, list(by_function.values()), bool(ranges_to_search()))
         _explain(report, event_index)
         return report
@@ -747,7 +770,7 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
                     break
         return inside
 
-    def callers_of(start: int) -> List[Tuple[str, List[int]]]:
+    def callers_of(start: int, sources: Dict[str, str]) -> List[Tuple[str, List[int]]]:
         low = f"{start:016x}"[-8:]
         found: List[Instruction] = []
         for begin, size in ranges_to_search():
@@ -761,6 +784,8 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
             if name in seen:
                 continue
             seen.add(name)
+            if hit.source:
+                sources[name] = hit.source
             out.append((name, threads_in(name, rng)))
         return out
 
@@ -784,6 +809,7 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
                 decode_group(group_of[index])
 
     result = RefsResult(reports=[reports[a] for a in order if a in reports], heap_facts=heap_facts)
+    result.pools = find_pool_stalls(run, threads, in_user)
     for report in result.reports:
         for waiter in report.target.waiters:
             if waiter == event_index:
@@ -803,6 +829,69 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
     return result
 
 
+_WAITING = ("cv_wait", "wait", "srw_wait", "cs_wait")
+#: Frames of your own between the call that starts a task and the wait, at the
+#: least, before the wait counts as inside a task rather than in the loop.
+MIN_TASK_DEPTH = 3
+
+
+def _indirect_call(instrs: Sequence[Instruction]) -> Optional[Instruction]:
+    """The call just before a return address, when it goes through a register or memory.
+
+    A pool runs each queued task through a function pointer (`std::function`, a
+    virtual call); a call the debugger can resolve to an address is direct, and
+    a call through an import slot names the slot's address.
+    """
+    last = instrs[-1] if instrs else None
+    if last is None or last.mnemonic != "call" or "(" in last.operands:
+        return None
+    return last
+
+
+def find_pool_stalls(run, threads: Sequence[ThreadView], in_user) -> List[PoolStall]:
+    """Pools without symbols whose every worker waits inside a task.
+
+    With symbols, the triage tells a worker loop from a task by name. Without
+    them, the code still shows it: the loop calls each task through a function
+    pointer, so a worker that waits several frames below such a call is busy
+    in a task, not waiting for new work. When every thread that shares that
+    loop is busy like this, none is free to run more work.
+    """
+    by_sites: Dict[Tuple[str, ...], List[ThreadView]] = {}
+    for t in threads:
+        by_sites.setdefault(tuple(t.sites), []).append(t)
+    stalls: List[PoolStall] = []
+    for sites, members in by_sites.items():
+        own = [i for i, site in enumerate(sites) if in_user(site)]
+        if (len(members) < 2 or members[0].state not in _WAITING or len(own) <= MIN_TASK_DEPTH
+                or any("!" in sites[i] for i in own)):
+            continue
+        command = "; ".join(f".echo {_REF_MARKER} p{i}; ub {sites[i]} L1" for i in own)
+        found = _split(run(command))
+        dispatch = None
+        for i in reversed(own):
+            call = _indirect_call(parse_instructions(found.get(f"p{i}", [])))
+            inner = [j for j in own if j < i]
+            outer = [j for j in own if j > i]
+            if call and len(inner) >= MIN_TASK_DEPTH and outer:
+                dispatch = (i, call)
+                break
+        if dispatch is None:
+            continue
+        i, call = dispatch
+        tail = sites[i:]
+        pool = [t for t in threads if tuple(t.sites[-len(tail):]) == tail and len(t.sites) > len(tail)]
+        if any(t.state not in _WAITING for t in pool) or len(pool) < 2:
+            continue
+        wait_site = sites[own[0]]
+        pool_ids = {t.index for t in pool}
+        also = [t.index for t in threads if t.index not in pool_ids
+                and next((s for s in t.sites if in_user(s)), None) == wait_site]
+        stalls.append(PoolStall(sorted(pool_ids), sites[i], f"{call.mnemonic} {call.operands}",
+                                wait_site, also))
+    return stalls
+
+
 def _ln_name(line: str) -> Optional[str]:
     m = re.match(r"^\(([0-9a-f`]+)\)\s+(\S+)", line.strip(), re.IGNORECASE)
     if not m:
@@ -815,11 +904,24 @@ def _plural(indexes: Sequence[int]) -> Tuple[str, str]:
     return ("s" if len(indexes) > 1 else ""), ("are" if len(indexes) > 1 else "is")
 
 
+def _at(source: Optional[str]) -> str:
+    return f" ({source})" if source else ""
+
+
+def _threads(indexes: Sequence[int]) -> str:
+    s, _ = _plural(indexes)
+    return f"thread{s} {', '.join(map(str, indexes))}"
+
+
 def _explain(report: TargetReport, event_index) -> None:
     target = report.target
     waiters = set(target.waiters)
     facts = report.facts
     if target.kind == "pointer":
+        reader = next((t for t in report.touchers if event_index in t.threads and "read" in t.actions), None)
+        crashed = (f"thread {event_index} crashed using the null it read from `{target.label}`"
+                   + (f" in {reader.function}{_at(reader.sources.get('read'))}" if reader else "")
+                   + "; the null came from this variable, not from a parameter or a local")
         writers = [t for t in report.touchers if any(a.startswith("write") for a in t.actions)]
         writers.sort(key=lambda t: "write 0" not in t.actions)
         for w in writers:
@@ -840,6 +942,21 @@ def _explain(report: TargetReport, event_index) -> None:
                     parts.append(f"{name} (thread{s} {', '.join(map(str, idx))} {are} in it now)")
                 text += "; it is called from " + ", ".join(parts)
             others = sorted({i for i in inside} | {i for _, idx in via for i in idx})
+            if report.summary is None and event_index is not None and event_index in waiters:
+                where = f"the store of 0 is in {w.function}{_at(w.sources.get('write 0'))}"
+                if inside:
+                    where += f" and {_threads(inside)} {_plural(inside)[1]} running it now"
+                elif via:
+                    name, idx = via[0]
+                    where += (f" and {_threads(idx)} {_plural(idx)[1]} in {name}, which calls it"
+                              f"{_at(w.caller_sources.get(name))}")
+                report.summary = (
+                    (f"A race on `{target.label}`: " if others else f"A null `{target.label}`: ")
+                    + crashed + ". In the code, " + where + "."
+                    + (" Nothing orders the store against the read, so the fix is where it is nulled: "
+                       "build the new value first and publish it in one step (or under a lock), then "
+                       "add a null check at the read." if others else
+                       " Check whether that store can run before or while this read."))
             if others:
                 text += (". Another thread can null the pointer while this one reads it, with no "
                          "lock between them: a race. The fix belongs where it is nulled, not only in "
@@ -849,6 +966,12 @@ def _explain(report: TargetReport, event_index) -> None:
         if report.touchers and not writers:
             facts.append("No instruction in your modules stores to it directly; it may be set "
                          "through a pointer or by another module.")
+        if report.summary is None and event_index is not None and event_index in waiters:
+            report.summary = (f"A null `{target.label}`: {crashed}. "
+                              + ("Code that sets it: " + ", ".join(
+                                  f"{t.function}{_at(next(iter(t.sources.values()), None))}" for t in writers)
+                                 + "; check whether it can run after this read." if writers else
+                                 "No code in your modules stores to it, so it was most likely never set."))
         return
     if target.kind in ("critical section", "SRW lock"):
         acquire = "enter" if target.kind == "critical section" else "acquire"
@@ -880,6 +1003,15 @@ def _explain(report: TargetReport, event_index) -> None:
                          + (f": the holder most likely ran {', '.join(t.function for t in leaky)} and "
                             "exited or returned without releasing it (an orphaned lock)." if leaky
                             else "."))
+            if leaky and waiters:
+                w = sorted(waiters)
+                report.summary = (
+                    f"An orphaned lock: {_threads(w)} wait for {target.kind} `{target.label}`, but no live "
+                    "thread runs code that takes it. "
+                    + "; ".join(f"{t.function} takes it{_at(t.sources.get(acquire))} and never releases it"
+                                for t in leaky)
+                    + ", so whoever ran that returned holding it. Look for a return or exception path "
+                    "that skips the release (use a scoped lock guard).")
         return
     if target.kind == "buffer":
         # A function that only stores the pointer (the allocation) is not the
@@ -901,6 +1033,18 @@ def _explain(report: TargetReport, event_index) -> None:
                     for name, idx in via)
             if copies:
                 text += ": the likely write past the end of that block"
+                if report.summary is None:
+                    action = next(a for a in t.actions if a.startswith("call "))
+                    runner = (f"{_threads(inside)} {_plural(inside)[1]} in it now" if inside else
+                              f"it is called from {via[0][0]}{_at(t.caller_sources.get(via[0][0]))}, where "
+                              f"{_threads(via[0][1])} {_plural(via[0][1])[1]} now" if via else
+                              "no thread is in it now")
+                    report.summary = (
+                        f"A heap overrun: {t.function} passes `{target.label}`, the heap block just before "
+                        f"the damaged one, to {', '.join(copies)}{_at(t.sources.get(action))}; {runner}. "
+                        "That copy writing past the end of the block is the likely corruption; the thread "
+                        "that crashed only found it later. Check the length it copies against the size "
+                        "the block was allocated with.")
             facts.append(text + ".")
             report.holders.extend(inside + [i for _, idx in via for i in idx])
         if not users:
