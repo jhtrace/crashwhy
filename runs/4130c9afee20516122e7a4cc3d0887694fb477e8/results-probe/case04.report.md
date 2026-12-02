@@ -1,0 +1,60 @@
+## Thread triage: 46 threads, 7 groups, 27 idle
+Your modules (frames marked `>`): codec, scenarios
+- codec: built Wed Dec  2 04:17:56 2026 (6B0F9BF4), D:\a\mcp-windbg\mcp-windbg\out\x64\codec.dll
+- scenarios: built Wed Dec  2 04:17:59 2026 (6B0F9BF7), D:\a\mcp-windbg\mcp-windbg\out\x64\scenarios.exe
+
+### Event: Heap corruption (c0000374) on thread 45 (tid fec)
+- The heap found its own data damaged during a call from scenarios+0x96c7: a double free, a write past a block, or a write to freed memory. The damage may have been done earlier by other code; page heap (`gflags /p /enable <app>.exe /full`) stops the program at the bad write itself.
+- The heap names the damaged block: 00000292f91308a0 (HEAP_FAILURE_BUFFER_OVERRUN).
+- The block before it starts at 00000292f9130850; a write past its end is the usual cause. Text found across the damaged header: "FABRIKAM-CODEC-FRAME:SENSOR-0042-TEMPERATURE-READING-21.5C-OK-0000000000000i00000000".
+Stack at the exception (`.ecxr`), with the variables of your frames:
+    ntdll!RtlReportFatalFailure
+    ntdll!RtlReportCriticalFailure
+    ntdll!RtlpHeapHandleError
+    ntdll!RtlpHpHeapHandleError
+    ntdll!RtlpLogHeapFailure
+    ntdll!RtlpAnalyzeHeapFailure
+    ntdll!RtlpFreeHeap
+    ntdll!RtlFreeHeap
+  > scenarios+0x96c7
+    kernel32!BaseThreadInitThunk
+    ntdll!RtlUserThreadStart
+
+### Who else touches it, from the code
+- `scenarios+0x1bc38`: holds a pointer into the block before the damaged one.
+  - scenarios+0x93f0: read (thread 44 inside now)
+  - scenarios+0xded0: write (thread 0 inside now)
+  - scenarios+0x93f0 reads it; thread 44 is inside it now.
+- `scenarios+0x1ba80`: the handle these threads wait on (kept in this variable); thread 44 is on it.
+  - scenarios+0x93f0: wait (thread 44 inside now)
+  - scenarios+0x9720: wait
+  - scenarios+0xa220: write
+  - scenarios+0xa9f0: wait (threads 30, 33, 36, 39, 42 inside now)
+  - No function in your modules signals it through this variable.
+
+### Threads worth a look, most suspicious first
+1. 1 thread (44): waiting on a handle or event
+   - runs code that uses scenarios+0x1bc38, the heap block just before the damaged one: the likely writer past its end (see below)
+      ntdll!NtWaitForSingleObject
+      KERNELBASE!WaitForSingleObjectEx
+    > scenarios+0x9460
+    > scenarios+0xa0d9
+      kernel32!BaseThreadInitThunk
+      ntdll!RtlUserThreadStart
+
+### Ordinary waits, one line each
+- 5 x waiting on a handle or event in scenarios+0xaa06 (30, 33, 36, 39, 42)
+- 6 x sleeping in scenarios+0x9a8f (28, 31, 34, 37, 40, 43)
+- 5 x waiting for I/O completion in scenarios+0x92f0 (29, 32, 35, 38, 41)
+- 1 x sleeping in scenarios+0xec39 (0)
+
+### Idle, collapsed
+- 27 x idle thread pool worker: ntdll!NtWaitForWorkViaWorkerFactory ... ntdll!TppWorkerThread (1-27)
+
+### Limits of this summary
+- No symbols for scenarios: its frames show only the module name, so different code paths in it can fall into one group. Add its PDB folder with symbols_path.
+
+### Next commands
+- `.ecxr; kP` - the faulting thread 45's stack with parameter values
+- `!cs -s 292f91302c0` - +f91302c0 and its owner, thread 45
+- `~44s; kP` - waiting on a handle or event (thread 44), with parameter values
