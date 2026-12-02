@@ -512,6 +512,12 @@ def _run_refs(data: TriageInput, run) -> "code_refs.RefsResult":
         exception_sites=[f.site or f.name for f in exception] if event_index is not None else [],
         third_party=sorted(third),
         null_fault=not record.access_address or _near_null(record.access_address),
+        fault_address=int(record.access_address, 16) if fault_site and record.access_address else None,
+        cpu_ms=parse_runaway(data.runaway),
+        check_code=event_index is not None and (
+            (record.code or event_code) in ("c000001d", "c0000096")
+            or record.access == "execute" and bool(record.access_address)
+            and not _near_null(record.access_address) and not _unloaded_at(record.access_address, data)),
     )
 
 
@@ -1298,12 +1304,21 @@ def _findings(refs, deadlocks, waits_for, by_index, pool_notes, is_user) -> List
                 label, kind = next(((label, kind) for label, kind, holders in refs.edges.get(index, [])
                                     if nxt in holders), ("?", "object"))
                 verb = "can set" if kind == "handle" else "can release"
+                if kind == "work callback":
+                    steps.append(f"thread {index}{_where(by_index.get(index), is_user)} waits in {label} for "
+                                 f"the pool's running callbacks to finish, and thread {nxt} is running one")
+                    continue
                 steps.append(f"thread {index}{_where(by_index.get(index), is_user)} waits for {kind} "
                              f"`{label}`, which thread {nxt} {verb}")
+            pool = any(kind == "work callback" for i in cycle for _, kind, _ in refs.edges.get(i, []))
             out.append("A deadlock through locks and events: " + "; ".join(steps) + ". Each waits for "
-                       "the next, so none can move. Check the order these functions take the locks and "
-                       "set the events in (read from the code: a dump does not record SRW lock holders "
-                       "or who would set an event).")
+                       "the next, so none can move. " + (
+                           "Do not wait for thread pool callbacks while holding a lock a callback takes: "
+                           "release it first, or have the callback not take it. " if pool else
+                           "Check the order these functions take the locks and set the events in ")
+                       + "(read from the code: a dump does not record SRW lock holders or who would set "
+                       "an event).")
+        out.extend(refs.notes)
         out.extend(r.summary for r in refs.reports if r.summary)
     seen = set()
     for index in sorted(pool_notes):

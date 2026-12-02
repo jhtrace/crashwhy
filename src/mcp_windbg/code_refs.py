@@ -217,6 +217,9 @@ class RefsResult:
     #: (caller frame, import name, where its slot points) for calls on the
     #: crashing stack whose import was redirected into another product.
     import_hooks: List[Tuple[str, str, str]] = field(default_factory=list)
+    #: Causes found outside the objects above (a spin, a changed code image,
+    #: a data value followed as a pointer): one sentence each, strongest first.
+    notes: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -629,7 +632,8 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
                  waits_owner: Dict[int, Tuple[str, Optional[int]]],
                  heap_error: bool = False, pointer_size: int = 8,
                  exception_sites: Sequence[str] = (), third_party: Sequence[str] = (),
-                 null_fault: bool = True) -> RefsResult:
+                 null_fault: bool = True, fault_address: Optional[int] = None,
+                 cpu_ms: Optional[Dict[int, float]] = None, check_code: bool = False) -> RefsResult:
     """Decode waits, search the code for each object, and build the wait graph.
 
     ``waits_owner`` carries what `!locks` proved: waiter -> (section address,
@@ -966,6 +970,14 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
             out.append((name, threads_in(name, rng)))
         return out
 
+    # Threads that burn CPU in a loop of your code.
+    spins = find_spins(run, threads, cpu_ms or {}, in_user)
+    for spin in spins:
+        if spin.flag is not None:
+            add_target(spin.flag[0], spin.flag[1], "flag",
+                       f"the value thread{_plural(spin.threads)[0]} {', '.join(map(str, spin.threads))} "
+                       f"spin{'' if len(spin.threads) > 1 else 's'} on, waiting for it to change", spin.threads)
+
     # Search, then follow holders that are blocked themselves.
     for _ in range(4):
         fresh = [a for a in order if a not in reports][:max(0, MAX_TARGETS - len(reports))]
@@ -1004,8 +1016,207 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
         if owner is None or any(owner in hs for _, _, hs in result.edges.get(waiter, [])):
             continue
         result.edges.setdefault(waiter, []).append((address, "critical section", [owner]))
+    for spin in spins:
+        report = reports.get(spin.flag[0]) if spin.flag else None
+        result.notes.append(_explain_spin(spin, report))
+    if check_code:
+        result.notes[:0] = check_code_images(run, exception_sites, in_user, modules)
+    if loaded and fault_address and 0x10000 <= fault_address <= 0xFFFFFFFF and pointer_size == 8:
+        note = value_writer_note(run, fault_address, loaded, reports.get(loaded[0]), event_index,
+                                 ranges_to_search(), function_of)
+        if note:
+            result.notes.insert(0, note)
+    # A thread waiting for thread pool callbacks waits for the workers running them.
+    running_callbacks = [t.index for t in threads
+                         if any("TppWorkpExecuteCallback" in s for s in t.sites)]
+    for t in threads:
+        if any(_strip_offset(s).lower().endswith(("!tpwaitforwork", "!waitforthreadpoolworkcallbacks"))
+               for s in t.sites):
+            others = [i for i in running_callbacks if i != t.index]
+            if others:
+                result.edges.setdefault(t.index, []).append(
+                    ("WaitForThreadpoolWorkCallbacks", "work callback", others))
     result.cycles = find_cycles({w: [h for _, _, hs in e for h in hs] for w, e in result.edges.items()})
     return result
+
+
+@dataclass
+class Spin:
+    threads: List[int]
+    function: str
+    cpu_ms: float
+    source: Optional[str] = None
+    #: (address, label) of a global the loop only reads and exits on.
+    flag: Optional[Tuple[int, str]] = None
+    #: (increment, compare) when the loop counts with an 8- or 16-bit register.
+    narrow_counter: Optional[Tuple[str, str, int]] = None
+
+
+_NARROW = {**{r: 8 for r in ("al", "bl", "cl", "dl", "sil", "dil", "bpl", "spl", "ah", "bh", "ch", "dh")},
+           **{f"r{n}b": 8 for n in range(8, 16)},
+           **{r: 16 for r in ("ax", "bx", "cx", "dx", "si", "di", "bp")},
+           **{f"r{n}w": 16 for n in range(8, 16)}}
+_BRANCH = re.compile(rf"\(({_ADDR})\)\s*$", re.IGNORECASE)
+MIN_SPIN_MS = 1000
+
+
+def find_spins(run, threads: Sequence[ThreadView], cpu_ms: Dict[int, float], in_user) -> List[Spin]:
+    """Groups of threads running a loop of your code with a lot of CPU: what the loop waits on."""
+    groups: Dict[str, List[int]] = {}
+    for t in threads:
+        if not t.state.startswith("running") or cpu_ms.get(t.index, 0) < MIN_SPIN_MS or not t.sites:
+            continue
+        site = t.sites[0]
+        if in_user(site):
+            groups.setdefault(site, []).append(t.index)
+    out: List[Spin] = []
+    for site, members in list(groups.items())[:3]:
+        instrs = parse_instructions(run(f"uf {site}"))[:400]
+        loops = []
+        for n, ins in enumerate(instrs):
+            if not ins.mnemonic.startswith("j"):
+                continue
+            m = _BRANCH.search(ins.operands)
+            if not m:
+                continue
+            dest = _norm(m.group(1))
+            if dest <= ins.address:
+                body = [i for i in instrs if dest <= i.address <= ins.address]
+                if body and not any(i.mnemonic == "call" for i in body):
+                    loops.append(body)
+        if not loops:
+            continue
+        body = min(loops, key=len)
+        name = _strip_offset(site) if "!" in site else (instrs[0].function if instrs and instrs[0].function else site)
+        spin = Spin(sorted(members), name,
+                    max(cpu_ms.get(i, 0) for i in members), body[0].source)
+        written = {a for i in body for a in [_norm(x.group(2)) for x in _MEMREF.finditer(i.operands.partition(",")[0])]
+                   if i.mnemonic in _WRITES}
+        for i in body:
+            for label, address in i.memrefs:
+                if address not in written and re.fullmatch(r"[\w.]+(?:!\w+|\+0x[0-9a-f]+)", label or "", re.I):
+                    spin.flag = (address, label)
+                    break
+            if spin.flag:
+                break
+        for n, i in enumerate(body):
+            reg = i.operands.split(",")[0].strip().lower()
+            if i.mnemonic in ("inc", "add") and reg in _NARROW:
+                compare = next((c for c in body[n:] + body[:n] if c.mnemonic == "cmp"), None)
+                if compare is not None:
+                    spin.narrow_counter = (f"{i.mnemonic} {i.operands}", f"cmp {compare.operands}", _NARROW[reg])
+                    spin.flag = None
+                    break
+        out.append(spin)
+    return out
+
+
+def _explain_spin(spin: Spin, report: Optional["TargetReport"]) -> str:
+    who = f"thread{_plural(spin.threads)[0]} {', '.join(map(str, spin.threads))}"
+    cpu = f"{spin.cpu_ms / 1000:.1f} s of CPU" + (" each" if len(spin.threads) > 1 else "")
+    if spin.narrow_counter:
+        inc, cmp, bits = spin.narrow_counter
+        return (f"A loop that cannot end: {who} {_plural(spin.threads)[1]} running {spin.function}{_at(spin.source)} "
+                f"({cpu}). Its loop counter is {'an' if bits == 8 else 'a'} {bits}-bit register (`{inc}`), which wraps from "
+                f"{2 ** bits - 1} to 0, and the loop compares it with a wider bound (`{cmp}`): when the bound "
+                f"is {2 ** bits} or more, the condition never fails. Make the counter as wide as the bound.")
+    if spin.flag is None:
+        return (f"Busy CPU in your code: {who} {_plural(spin.threads)[1]} looping in {spin.function}"
+                f"{_at(spin.source)} ({cpu}), with no call inside the loop. Check what should end it.")
+    label = spin.flag[1]
+    text = (f"A busy wait that never ends: {who} spin in {spin.function}{_at(spin.source)} ({cpu}), "
+            f"waiting for `{label}` to change.")
+    writers = [t for t in (report.touchers if report else []) if any(a.startswith("write") for a in t.actions)
+               and t.function != spin.function]
+    if not writers:
+        return text + (" No code in your modules writes it, so nothing will. Find what was meant to set it, "
+                       "and wait on an event rather than spinning.")
+    idle = [t for t in writers if not t.threads]
+    names = ", ".join(f"{t.function}{_at(next((v for k, v in t.sources.items() if k.startswith('write')), None))}"
+                      for t in writers)
+    if idle and len(idle) == len(writers):
+        return text + (f" Only {names} {'sets' if len(writers) == 1 else 'set'} it, and no thread is in "
+                       f"{'it' if len(writers) == 1 else 'them'} now: it ran and returned without setting it "
+                       "(look for an early return or error path), or it never ran. Fix that path so it sets "
+                       "the flag or reports the failure, and wait on an event rather than spinning.")
+    busy = [t for t in writers if t.threads]
+    return text + " " + "; ".join(f"{t.function} sets it and {_threads(t.threads)} "
+                                  f"{_plural(t.threads)[1]} in it now" for t in busy) + \
+        ": it may be slow or blocked before it gets there."
+
+
+_CHKIMG_AT = re.compile(rf"^\s*({_ADDR})\s+-\s+(\S+)", re.IGNORECASE)
+_CHKIMG_BYTES = re.compile(r"\[\s*([0-9a-f ]+?)\s*:\s*([0-9a-f ]+?)\s*\]", re.IGNORECASE)
+
+
+def check_code_images(run, exception_sites: Sequence[str], in_user, modules: Sequence["Module"]) -> List[str]:
+    """Compare the code of your modules on the crashing stack with their files."""
+    names = []
+    for site in exception_sites[:4]:
+        name = site.split("!", 1)[0].split("+", 1)[0]
+        if in_user(site) and name not in names:
+            names.append(name)
+    if not names:
+        names = [m.name for m in modules][:2]
+    notes = []
+    for name in names[:2]:
+        lines = run(f"!chkimg -d {name}")
+        diffs = []
+        for n, line in enumerate(lines):
+            m = _CHKIMG_AT.match(line)
+            if m:
+                pair = next((_CHKIMG_BYTES.search(x) for x in lines[n + 1:n + 3] if _CHKIMG_BYTES.search(x)), None)
+                diffs.append((m.group(2), pair.group(1).split() if pair else [], pair.group(2).split() if pair else []))
+        if not diffs:
+            continue
+        where, old, new = diffs[0]
+        bits = sum(bin(int(a, 16) ^ int(b, 16)).count("1") for a, b in zip(old, new))
+        change = (f" ({' '.join(old)} in the file, {' '.join(new)} in memory" +
+                  (": a single bit)" if bits == 1 else ")") if old else "")
+        more = f", and {len(diffs) - 1} more place{'s' if len(diffs) > 2 else ''}" if len(diffs) > 1 else ""
+        cause = ("A single flipped bit in loaded code points to failing memory (RAM) on that machine"
+                 if bits == 1 and len(diffs) == 1 else
+                 "Changed code points to something patching it (a hook, a tool) or to failing memory")
+        notes.append(f"The code in memory is not the code in the file: {name} differs from its image at {where}"
+                     f"{change}{more}. The crash follows from that changed code, not from your source. {cause}; "
+                     "check the machine (memory diagnostics) and whether other dumps from it crash in odd places.")
+    return notes
+
+
+def value_writer_note(run, value: int, loaded: Tuple[int, str, int], report: Optional["TargetReport"],
+                      event_index, code_ranges, function_of) -> Optional[str]:
+    """A crash on a small non-pointer value read from a global: who writes that value as data."""
+    text = value.to_bytes(4, "little").rstrip(b"\0")
+    shown = f' ("{text.decode()}" as text)' if text and all(32 <= c < 127 for c in text) else ""
+    pattern = f"{value:X}h"
+    hits: List[Instruction] = []
+    for start, size in code_ranges:
+        hits.extend(h for h in parse_instructions(run(f"# *{pattern}* {start:x} L?{size:x}"))
+                    if h.mnemonic == "mov" and re.search(rf"\b0?{pattern}$", h.operands.replace(" ", ""), re.I))
+    if not hits:
+        return None
+    hit = hits[0]
+    name, _ = function_of(hit.address, hit.function)
+    before = parse_instructions(run(f"ub {hit.address:x} L6"))
+    call = next((i for i in reversed(before) if i.mnemonic == "call"), None)
+    callee = None
+    if call is not None:
+        m = re.match(r"(\S+?)\s*\(", call.operands)
+        callee = _strip_offset(m.group(1)) if m and "[" not in call.operands else None
+    label = loaded[1]
+    writers = {t.function.lower() for t in (report.touchers if report else [])
+               if any(a.startswith("write") for a in t.actions)}
+    who = f"thread {event_index}" if event_index is not None else "the crashing thread"
+    out = (f"A value your code writes as data was followed as a pointer: {who} crashed on {value:#x}{shown}, "
+           f"which it took from `{label}`. {name} stores exactly that value{_at(hit.source)}")
+    if callee and callee.lower() in writers:
+        out += (f", right after calling {callee}, which writes `{label}`. That is a write to an object after it "
+                "was handed back: while an object is free, the pool keeps its free-list link in it, and the next "
+                f"allocation followed the value you wrote. Fix {name}: finish with the object before releasing it.")
+    else:
+        out += (". Check whether that store can reach memory it no longer owns (an object already released "
+                "or reused).")
+    return out
 
 
 def find_import_hooks(run, exception_sites: Sequence[str], in_user, third_party: Sequence[str],
