@@ -1,0 +1,56 @@
+{
+ "case": "case04",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 20.9,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "triage_threads",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "!cs -s scenarios!g_registryLock; ln scenarios!RegisterPlugin; uf scenarios!RegisterPlugin",
+  ".lines; ln 00007ff7`9f4890bb; ?? 0; x scenarios!*Plugin*; .srcnoisy 0; lsa 00007ff7`9f4890bb"
+ ],
+ "turns": 6,
+ "cost_usd": 0.0635152,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 10337,
+  "cache_read_input_tokens": 90492,
+  "output_tokens": 1309,
+  "output_tokens_details": {
+   "thinking_tokens": 27
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 10337,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 684,
+    "cache_read_input_tokens": 18954,
+    "cache_creation_input_tokens": 465,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 465
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "- Kind: hang\n\n- Threads: Threads 44\u201347 are the victims. They are blocked in `scenarios!LookupPlugin` (app.cpp:296) trying to enter `g_registryLock`. The thread that leaked the lock is not identifiable. It was a caller of `RegisterPlugin` and is no longer in the dump. Main thread 0 is only sleeping in `main` (app.cpp:582) and is not the cause.\n\n- Root cause: `RegisterPlugin` enters the critical section `g_registryLock` and returns without ever calling `LeaveCriticalSection`. The lock stays owned by whichever thread called it, so every later `LookupPlugin` call blocks forever.\n\n- Fix here: `RegisterPlugin` in app.cpp, around line 288, where `EnterCriticalSection(&g_registryLock)` is called. Add `LeaveCriticalSection(&g_registryLock)` on every return path. An RAII lock guard would do this. Registration work, if any, belongs between the enter and the leave.\n\n- Evidence:\n  - `uf scenarios!RegisterPlugin` disassembles to `lea rcx,[g_registryLock]`, `call EnterCriticalSection`, `xor eax,eax`, `ret`. There is no leave call, and the function is only 5 instructions long.\n  - `ln` maps the enter call to app.cpp line 288.\n  - The triage shows threads 44\u201347 waiting in `RtlEnterCriticalSection` \u2192 `RtlpEnterCriticalSectionContended` \u2192 `NtWaitForAlertByThreadId`, called from `scenarios!LookupPlugin` (app.cpp:296).\n  - No live thread is inside a function that takes the lock other than these waiters. That fits an orphaned lock.\n  - The dump has no exception, only the debugger wake-up (`80000007`), so it was taken from outside while the process was hung.\n  - This is a minidump. `!cs` could not read the lock's owner, so ownership is inferred from the code, not read from the lock.",
+ "error": null
+}

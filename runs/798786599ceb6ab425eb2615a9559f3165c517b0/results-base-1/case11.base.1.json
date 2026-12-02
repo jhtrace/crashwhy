@@ -1,0 +1,59 @@
+{
+ "case": "case11",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 30.3,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "~*k 6",
+  ".frame /c 5;ln scenarios!RenderPage;.lines;u scenarios!RenderPage L30",
+  ".lines; ~44s; kn 12; ~45s; k 8; ~47s; k 9; ln 00007ff7`9f489278; ln 00007ff7`9f48d848; dv /t /v",
+  ".lines -e; ~44s; .frame 0xa; .frame 0xe; ln 00007ff7`9f489278"
+ ],
+ "turns": 7,
+ "cost_usd": 0.15154990000000002,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 29917,
+  "cache_read_input_tokens": 130639,
+  "output_tokens": 1879,
+  "output_tokens_details": {
+   "thinking_tokens": 205
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 29917,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 929,
+    "cache_read_input_tokens": 38429,
+    "cache_creation_input_tokens": 568,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 568
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I have the evidence I need, so I'm writing up the result now.\n\n- **Kind:** hang (the dump is a \"wake debugger\" 0x80000007 snapshot, not an exception).\n- **Threads:**\n  - The pool workers are threads 44 (tid 0x1cb4), 45 (0x9e4), 46 (0x4fc) and 47 (0x1934). The debugger's wait chain names 0x1cb4.\n  - The main thread 0 (tid 0x26cc) is also stuck, waiting on `future::get` in `main+0x8e8`.\n- **Root cause:** `RenderPage` runs as a task on the `g_pool` work queue. It submits a second task to the same pool (`g_pool->Submit(...)`) and blocks on the future with `future::get()`. All four pool workers are inside `RenderPage` waiting on child tasks that sit in the queue. No worker is free to run them, so the pool is deadlocked through thread-pool starvation, and `main` waits on it forever.\n- **Fix here:** `RenderPage` at `app.cpp:420`, the `future<int>::get()` call right after the `g_pool` submit at line 419. Don't block a pool worker on work queued to the same pool. Run the child work inline, or make it continuation-based. Alternatively, use a separate pool for the nested work. `WorkQueue::Run` (`app.cpp:401`) is the loop that calls it.\n- **Evidence:**\n  - Threads 44\u201347 all show the same stack: `msvcp140!_Cnd_wait` \u2192 `std::_Associated_state<int>::_Get_value` \u2192 `scenarios!RenderPage+0x78 [app.cpp @ 420]` \u2192 `std::_Packaged_state<int()>::_Call_immediate` \u2192 `WorkQueue::Run+0x13c [app.cpp @ 401]` \u2192 `std::thread::_Invoke`.\n  - Thread 0 shows `main+0x8e8` \u2192 `std::future<int>::get` \u2192 `_Cnd_wait`.\n  - The `RenderPage` disassembly calls `WorkQueue::Submit` (`ILT+1925`) with `rcx` loaded from `scenarios!g_pool`, then waits on the returned future.\n  - Nothing else is running pool tasks. The other threads are idle: the `TppWorkerThread` threads are waiting for work, `PollQueue` is sleeping, `CompletionLoop` is in `GetQueuedCompletionStatus`, and `WaitForShutdown` is in `WaitForSingleObject`.\n\nI didn't read the queue's contents or the pool size directly. The private symbols aren't available, so locals couldn't be listed. The four-worker figure comes from counting the blocked `WorkQueue::Run` threads (44\u201347).",
+ "error": null
+}

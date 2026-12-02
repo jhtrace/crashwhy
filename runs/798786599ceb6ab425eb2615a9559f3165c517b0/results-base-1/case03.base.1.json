@@ -1,0 +1,63 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 28.7,
+ "tool_calls": 8,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".ecxr; ln scenarios!CacheJanitor; uf scenarios!CacheJanitor; !heap -p -a 00000167055b08a0; dq 00000167055b0860 L20",
+  "dq scenarios!g_entry L1; db 00000167055b0850 L50; ~*k 3; x scenarios!*; lm",
+  "dq scenarios!g_entry L1; x scenarios!*Packet*; x scenarios!*Writer*; x scenarios!*Entry*; ~* e r $t0=@$tid; !uniqstack",
+  "dq scenarios!g_entry L1; x scenarios!*Packet*; x scenarios!*Writer*; x scenarios!*Entry*",
+  "uf scenarios!BuildPacket; uf scenarios!PacketWriter; .lines; ln scenarios!BuildPacket+0x20",
+  ".lines -e; ln scenarios!BuildPacket+0x12; ln scenarios!BuildPacket"
+ ],
+ "turns": 9,
+ "cost_usd": 0.15687649999999997,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 29069,
+  "cache_read_input_tokens": 186505,
+  "output_tokens": 2191,
+  "output_tokens_details": {
+   "thinking_tokens": 216
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 29069,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 840,
+    "cache_read_input_tokens": 37734,
+    "cache_creation_input_tokens": 415,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 415
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "- **Kind:** crash. The process died with a fail-fast heap-corruption exception, 0xC0000374 (`STATUS_HEAP_CORRUPTION`).\n- **Threads:**\n  - Thread 45 (tid 0x1920) is where the crash was detected. It was running `CacheJanitor`.\n  - The corruption itself came from a `PacketWriter` thread that called `BuildPacket`. I didn't find that thread's stack. I identified it from the code and the overwritten bytes.\n- **Root cause:** `BuildPacket` copies a string into the 0x30-byte `g_packet` heap block with an unbounded `strcpy`, writing at offset +8. The string is too long, so it runs past the end of the block. It overwrites the next heap block's header and the start of the `g_entry` allocation. When `CacheJanitor` then calls `HeapFree(g_packetHeap, 0, g_entry)`, the heap finds the damaged header and aborts. `CacheJanitor` is only where the damage was noticed, not where it was caused.\n- **Fix here:** `BuildPacket` in `app.cpp`, line 470. That is the `strcpy(g_packet + 8, src)` call, called from `PacketWriter`.\n  - Bound the copy to the buffer: use `strncpy_s` or `memcpy` with a length check against 0x30-8 bytes.\n  - Alternatively, allocate `g_packet` large enough for the payload.\n- **Evidence:**\n  - The exception and stack: `ntdll!RtlFreeHeap` \u2192 `scenarios!CacheJanitor+0x27`, with exception code `c0000374` and heap `00000167055b0000`. The heap flagged block `00000167055b0890`, which is the header of `g_entry`.\n  - The block layout: `g_packet = 0x00000167055b0860` (0x30 bytes, so it ends at `\u20260890`) and `g_entry = 0x00000167055b08a0`.\n  - The overwritten bytes at `\u20260868` onward read `\"HELLO-FROM-PACKET-WRITER-THIS-PAYLOAD-IS-TOO-LONG0123456789ABCDEF\"`. That is ASCII text where the heap header should be, running through `\u202608a8` and into the `g_entry` user data.\n  - The disassembly: `BuildPacket` does `mov rcx,[g_packet]; add rcx,8; call scenarios!strcpy` at `app.cpp(470)`, with no length check.",
+ "error": null
+}

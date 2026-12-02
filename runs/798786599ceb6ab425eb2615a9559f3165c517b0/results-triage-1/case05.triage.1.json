@@ -1,0 +1,70 @@
+{
+ "case": "case05",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 35.0,
+ "tool_calls": 12,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "triage_threads",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".sympath+ D:\\cases\\case05; .reload /f scenarios.exe; lm m scenarios; ~44s; kP 8; ~0s; kP 6",
+  ".reload /f scenarios.exe",
+  "~44s; kP 8",
+  "~0s; kP 6",
+  "!sym noisy; .reload /f scenarios.exe; lm m scenarios; .shell -ci \"dir D:\\cases\\case05 /b\" ",
+  "u scenarios+0xac40 scenarios+0xaca0",
+  "~0s; u scenarios+0xc700 scenarios+0xc780",
+  "dqs 000001bd`6f8757a0 L40",
+  "u scenarios+0x9200 scenarios+0x9290"
+ ],
+ "turns": 13,
+ "cost_usd": 0.12316310000000001,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 19672,
+  "cache_read_input_tokens": 161951,
+  "output_tokens": 2824,
+  "output_tokens_details": {
+   "thinking_tokens": 469
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 19672,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1181,
+    "cache_read_input_tokens": 25794,
+    "cache_creation_input_tokens": 2960,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2960
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "- **Kind:** hang. It's a deadlock; the dump was taken from outside while the process ran.\n- **Threads:**\n  - Worker threads 44, 45, 46 and 47 are the 4 workers of the app's own pool. All four are stuck in the same wait.\n  - Thread 0 (main) is also blocked, waiting on a future result.\n  - The `!analyze` blocking-thread hint pointed at 44 (tid 0x1cb4), which is one of the stuck workers.\n- **Root cause:** This is thread-pool starvation. The task function at `scenarios+0x9200` takes an int, submits a sub-task to the global pool (`[scenarios+0x1abd8]`), then blocks in `get()` on the returned future. The block is a `_Cnd_wait` on the future's condition variable. All 4 workers run such tasks, so none is left to run the sub-tasks they are waiting for. Thread 0 waits on a future that depends on those same workers. Nothing can signal any of these condition variables. The other threads (idle pool threads, sleepers, I/O waiters) take no part in this.\n- **Fix here:**\n  - I couldn't give a source line. The PDB isn't in `D:\\cases\\case05`: the debugger reports `scenarios.pdb - file not found`, and the symbol server doesn't have it either.\n  - The code to change is the function at `scenarios+0x9200`. The blocking wait is the `get()` call, whose return address is `scenarios+0x9278`. It's reached through the wait helper at `scenarios+0xac8e`.\n  - Don't block a pool worker on a sub-task future submitted to the same pool. Run the sub-task inline, use continuations, or give nested work its own pool or more threads than the nesting depth.\n  - The main-thread wait (`scenarios+0xc767`, called from `scenarios+0xd848`) will clear once the workers are freed.\n- **Evidence:**\n  - `!analyze` gives `APPLICATION_HANG_80000007_msvcp140.dll!_Cnd_wait`.\n  - Threads 44\u201347 share this stack: `ntdll!NtWaitForAlertByThreadId` \u2190 `SleepConditionVariableSRW` \u2190 `msvcp140!_Cnd_wait` \u2190 `scenarios+0xac8e` \u2190 `scenarios+0x9278` (called from the task function) \u2190 `scenarios+0xa204` \u2190 `scenarios+0x94bc` \u2190 `scenarios+0x803c` \u2190 `scenarios+0x5b69` \u2190 `scenarios+0x4da3` \u2190 `ucrtbase!thread_start`.\n  - The wait loop at `scenarios+0xac80..0xac95` re-checks `cmp dword ptr [rbx+0BCh],0` and loops while that ready flag is 0. It never sets.\n  - Thread 0 is in the same `_Cnd_wait` at `scenarios+0xac8e`, called from `scenarios+0xc767`.\n  - The 27 other pool threads are idle in `NtWaitForWorkViaWorkerFactory`, so no thread is left to run the queued sub-tasks.",
+ "error": null
+}

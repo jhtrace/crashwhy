@@ -1,0 +1,57 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 22.9,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".ecxr; uf scenarios!HandleRequest; uf scenarios!RequestLoop; .lines; ln scenarios!HandleRequest",
+  "dq scenarios!g_config L1; uf scenarios!LoadConfig; x scenarios!*Config*; .lines -e; ln 00007ff7`9f488d27",
+  "uf scenarios!ReloadConfig; ~* k 3"
+ ],
+ "turns": 6,
+ "cost_usd": 0.1386043,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 28264,
+  "cache_read_input_tokens": 101303,
+  "output_tokens": 1539,
+  "output_tokens_details": {
+   "thinking_tokens": 62
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 28264,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 811,
+    "cache_read_input_tokens": 25559,
+    "cache_creation_input_tokens": 11785,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 11785
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "- Kind: crash. It is an access violation (0xc0000005), a read at address 0x24.\n- Threads: thread 46 (tid 0xc10) is the one that crashed, in `RequestLoop` \u2192 `HandleRequest`. Thread 44 (tid 0x225c) is the other one involved. It is inside `ReloadConfig`, sleeping at the `Sleep` call (return address `ReloadConfig+0x4e`), when the dump was taken.\n- Root cause: `ReloadConfig` is not thread-safe. It sets the global `g_config` to NULL, sleeps, allocates a new config, and only then stores the new pointer. During that window `HandleRequest` reads `g_config->field_0x24` with no NULL check and no lock, so it dereferences NULL.\n- Fix here:\n  - `HandleRequest` (app.cpp:451) dereferences `g_config` unguarded.\n  - `ReloadConfig` (app.cpp:433\u2013438) is where the race comes from. Build the new config first, then swap the pointer in one atomic step. Don't clear `g_config` and sleep in the middle of the update.\n  - Alternatively, take `g_configLock` (an SRW lock that already exists) in both functions.\n- Evidence:\n  - The exception is `scenarios!HandleRequest+0x7: mov eax,dword ptr [rax+24h]` with `rax=0`, and the fault is at `ds:00000000\\`00000024`. The source line is app.cpp:451.\n  - The first instruction of `HandleRequest` is `mov rax,[scenarios!g_config]`. In the dump, `dq scenarios!g_config` shows `0000000000000000`.\n  - `ReloadConfig` disassembly:\n    - Line 433: `mov qword ptr [scenarios!g_config],0`.\n    - Line 434: `call Sleep` (with `ecx=0x28`).\n    - Line 435: `operator new(0x28)` allocates the new config.\n    - Line 438: `mov [scenarios!g_config],rbx` stores it.\n  - The fault offset matches the new object. Line 435 writes the config field at `[rax+24h]`, which is the same offset `HandleRequest` reads.\n  - Thread 44's stack shows `SleepEx` returning into `ReloadConfig+0x4e` (`00007ff7\\`9f48912e`), so the reload was in that window when the crash happened.",
+ "error": null
+}

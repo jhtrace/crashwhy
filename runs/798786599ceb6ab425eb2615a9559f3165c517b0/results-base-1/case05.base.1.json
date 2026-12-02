@@ -1,0 +1,69 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 45.3,
+ "tool_calls": 11,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "~*kc 8",
+  ".reload /f scenarios.exe; lmv m scenarios; ~44k; ~45k; ~46k; ~47k; ~0k",
+  "ub scenarios+0xac8e L25; u scenarios+0xac8e L20; .sympath; !sym noisy; ld scenarios; lm m scenarios",
+  ".sympath D:\\cases\\case05; .reload /f scenarios.exe; ~0s; .frame 6; r; dq @rbx L26; ~44s; .frame 6; dq @rbx L26; ~45s; .frame 6; dq @rbx L6; ~46s; .frame 6; dq @rbx L6; ~47s; .frame 6; dq @rbx L6",
+  ".reload /f scenarios.exe",
+  "~0s; k 8",
+  ".frame /r 4; r rbx; dq @rbx L26; !locks",
+  "~44s; .frame /r 4; r rbx; dq @rbx L26",
+  "u scenarios+0x9278-0x60 L30; ub scenarios+0xa204 L14; ub scenarios+0x94bc L14"
+ ],
+ "turns": 12,
+ "cost_usd": 0.1852255,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 31706,
+  "cache_read_input_tokens": 252575,
+  "output_tokens": 3310,
+  "output_tokens_details": {
+   "thinking_tokens": 816
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 31706,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1248,
+    "cache_read_input_tokens": 37435,
+    "cache_creation_input_tokens": 3351,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3351
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "- **Kind:** hang (a deadlock). The dump is a wake-debugger snapshot with no exception. The process is `scenarios.exe`.\n- **Threads:** main thread 0 (tid 0x26cc) and pool worker threads 44, 45, 46 and 47 (tids 0x1cb4, 0x9e4, 0x4fc, 0x1934). Thread 44 is the one `!analyze` flags as blocking.\n- **Root cause:** every one of the four worker threads is running a task that blocks in a future-style wait (`_Cnd_wait`) for a result that a different queued task has to produce. The main thread is in the same kind of wait. No worker is free to run those queued tasks, so none of the waits ever finish. This is nested waiting inside a fixed-size pool, which exhausts the pool. I inferred this from the stacks and disassembly. I couldn't read the shared-state objects, because heap memory isn't in the dump.\n- **Fix here:** I can't give a source line, because `scenarios.pdb` isn't next to the dump. The module loads as \"no symbols\". The change belongs in the task function that calls the blocking wait at `scenarios+0x9278` (the return address after the virtual call at `scenarios+0x9275`), which is reached through `scenarios+0xa204` and `scenarios+0x94bc`. That is where a worker waits on a sub-task's future. Don't block pool threads on work that needs the same pool. Either run the sub-task inline, chain it as a continuation, or give it a separate pool. The main thread's wait is at `scenarios+0xc767`.\n- **Evidence:**\n  - `~*kc` shows threads 0 and 44\u201347 all in `ntdll!NtWaitForAlertByThreadId`, `SleepConditionVariableSRW`, `msvcp140!_Cnd_wait+0x2a`, `scenarios+0xac8e`.\n  - Workers 44\u201347 share the identical stack `scenarios+0xac8e`, `+0x9278`, `+0xa204`, `+0x94bc`, `+0x803c`, `+0x5b69`, `+0x4da3`. The main thread's is `+0xac8e`, `+0xc767`, `+0xd848`, `+0xeaef`.\n  - `scenarios+0xac8e` is `cmp dword ptr [rbx+0BCh],0` followed by `je scenarios+0xac80`. That is a wait loop on a ready flag, with a `Cnd_wait` call at `+0xac89`.\n  - The pool threads 1\u201327 are idle in `NtWaitForWorkViaWorkerFactory`, so they are system thread-pool workers rather than the app's own workers. Threads 28\u201343 are in `SleepEx`, `GetQueuedCompletionStatus` and `WaitForSingleObject`, so none of them are running anything that would complete the waits.",
+ "error": null
+}
