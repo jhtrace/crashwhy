@@ -75,6 +75,8 @@ if ($env:CASESET -eq 'modules') {
     Invoke-Crash 'x64' 'k19' 'mini'
     "crash k20 (uafgone)"
     Invoke-Crash 'x64' 'k20' 'mini'
+    "crash k15 (overrun, to re-record the test transcript)"
+    Invoke-Crash 'x64' 'k15' 'full'
 } elseif ($env:CASESET -eq 'hard') {
     "crash k14 (race)"
     Invoke-Crash 'x64' 'k14' 'mini'

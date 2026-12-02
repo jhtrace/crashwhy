@@ -512,8 +512,8 @@ static const int kFrameCapacity = 64;
 
 static __declspec(noinline) void DecodeIncoming()
 {
-    unsigned char packet[48];
-    memcpy(packet, "SENSOR-0042-TEMPERATURE-READING-21.5C-OK-000000", sizeof(packet));
+    unsigned char packet[64];
+    memcpy(packet, "SENSOR-0042-TEMPERATURE-READING-21.5C-OK-0000000000000000000000", sizeof(packet));
     Codec_DecodeFrame(packet, sizeof(packet), g_frame, kFrameCapacity);
     WaitForSingleObject(g_never, INFINITE);  // waits for the next packet
 }
