@@ -559,8 +559,6 @@ def analyze_irql(k: Kernel) -> Optional[Report]:
     else:
         what += " touches memory that was paged out"
     holder = None
-    for frame in ours[1:] + ([] if len(ours) > 1 else []):
-        pass
     for frame in ours:
         instrs = k.uf(frame.function)
         ret = k._site_address(frame)
@@ -646,15 +644,6 @@ def _deref_source(k: Kernel, frame: Frame, ins: Instruction) -> Optional[Tuple[i
     return None
 
 
-def _is_header(chunk: bytes) -> bool:
-    """A pool header: a small size/index word, then a printable four-letter tag."""
-    if len(chunk) < 8:
-        return False
-    tag = chunk[4:8]
-    return all(0x20 < b < 0x7f for b in tag[:3]) and chunk[2] != 0 and chunk[0:2] != b"\x00\x00" or (
-        chunk[0:2] == b"\x00\x00" and chunk[2] != 0 and all(0x20 < b < 0x7f for b in tag[:3]))
-
-
 def analyze_pool(k: Kernel) -> Optional[Report]:
     free = next((f for f in k.frames if _api(f.function) in _POOL_FREE), None)
     if free is None and k.code not in _POOL_CODES:
@@ -691,44 +680,53 @@ def analyze_pool(k: Kernel) -> Optional[Report]:
     lead += (f", but the 16-byte pool header in front of it holds `{_printable(header)}` instead of its tag, "
              "so the free walks bad pointers and faults. The free is where the damage was found, not where it was done.")
     report.findings.append(lead)
-    # The block in front of it, and how far its contents run.
-    prev = None
-    for offset in range(span - 0x20, -1, -0x10):
-        if _looks_like_header(data[offset:offset + 0x10]):
-            prev = offset
-            break
+    # The text that runs into that header, and where it starts: the block in front of it.
+    wide = 0x100
+    before_bytes = _db_bytes(k.run(f"db {_fmt(block - wide)} L{wide:x}"))
     report.verdict = "Find who overruns the block in front of the freed one."
-    if prev is not None:
-        prev_tag = data[prev + 4:prev + 8].decode("latin-1")
-        start = prev + 0x10
-        capacity = (span - 0x10) - start
-        body = data[start:]
-        end = body.find(b"\x00", capacity) if b"\x00" in body[capacity:] else len(body)
-        used = len(body[:end].rstrip(b"\x00"))
-        over = used + 1 - capacity
-        text = re.sub(rb"[^\x20-\x7e]", b".", body[:min(end, 96)]).decode("ascii")
-        report.findings.append(
-            f"The block just before it is a '{prev_tag}' block of {capacity:#x} bytes at {_fmt(block - span + start)}. "
-            f"Its contents run on past its end into that header: `{text}` is {used + 1} bytes with its "
-            f"terminator, {over} more than the block holds.")
-        owner = None
-        for m in k.modules:
-            if not k.yours(m.name):
-                continue
-            alloc = _tag_allocations(k, m, int.from_bytes(prev_tag.encode("latin-1"), "little"))
-            if alloc:
-                owner = alloc
-                break
-        if owner:
-            report.findings.append(owner)
-        writer = _who_wrote_text(k, body[:end])
-        if writer:
-            report.findings.append(writer)
-            report.verdict = "Fix the copy that overruns the block in front of the freed one (below), not the free."
-        report.findings.append(
-            "Fix: bound that copy to the block's size (or allocate the block for the longest text). "
-            "Driver Verifier with special pool on your driver would stop at the overrunning write itself.")
-    report.next = [f"!pool {_fmt(block)}", f"db {_fmt(block - span)} L{span + 0x40:x}"]
+    if len(before_bytes) == wide:
+        head = wide - 0x10
+        end = head
+        while end < wide and 0x20 <= before_bytes[end] < 0x7f:
+            end += 1
+        start = head
+        while start > 0 and 0x20 <= before_bytes[start - 1] < 0x7f:
+            start -= 1
+        if end > head and head - start >= 8:
+            capacity = head - start
+            text = before_bytes[start:end]
+            terminated = end < wide and before_bytes[end] == 0
+            over = (end - head) + (1 if terminated else 0)
+            shown = text.decode("ascii")
+            if len(shown) > 100:
+                shown = shown[:100] + "..."
+            prev_header = before_bytes[start - 0x10:start] if start >= 0x10 else b""
+            tag = prev_header[4:8].decode("latin-1") if _looks_like_header(prev_header) else None
+            report.findings.append(
+                f"The text in that header continues the block in front of it, which starts at "
+                f"{_fmt(block - wide + start)}" + (f" (tag '{tag}')" if tag else "") + f" and holds {capacity:#x} bytes: "
+                f"`{shown}` is {len(text) + (1 if terminated else 0)} bytes" + (" with its terminator" if terminated else "")
+                + f", {over} past the end of that block." +
+                ("" if tag or start < 0x10 else " Its own header is text too, so the same overrun happened to the "
+                 "block before it: every block of this kind overruns its neighbour."))
+            if tag:
+                owner = None
+                for m in k.modules:
+                    if k.yours(m.name):
+                        owner = _tag_allocations(k, m, int.from_bytes(tag.encode("latin-1"), "little"))
+                        if owner:
+                            break
+                if owner:
+                    report.findings.append(owner)
+            writer = _who_wrote_text(k, text)
+            if writer:
+                report.findings.append(writer)
+                report.verdict = ("Fix the copy that overruns the block in front of the freed one (below), "
+                                  "not the free.")
+            report.findings.append(
+                f"Fix: bound that copy to the block's size ({capacity:#x} bytes here) or allocate for the longest "
+                "text. Driver Verifier with special pool on your driver stops at the overrunning write itself.")
+    report.next = [f"!pool {_fmt(block)}", f"db {_fmt(block - 0x100)} L110"]
     return report
 
 
@@ -866,15 +864,16 @@ def analyze_bad_pointer(k: Kernel) -> Optional[Report]:
                 if name in _RELEASE:
                     regs_in = {r for r in _ARG_REGS}
                     if dest in regs_in or dest in ("ecx", "edx", "r8d", "r9d"):
-                        releases.append((function, ins, name))
+                        releases.append((function, ins, _call_name(ins)))
                     break
                 if ins.operands.split(",", 1)[0].strip().lower() == dest:
                     break
-    for function, ins, name in releases:
+    for function, ins, shown in releases:
+        name = _api(shown)
         later_store = any(f == function and h.address > ins.address for f, h in stores)
         line = k.line_of(k.uf(function), ins.address)
         report.findings.append(
-            f"`{function}`" + (f" ({line})" if line else "") + f" passes `{label}` to `{name}` ({_RELEASE[name]} it)"
+            f"`{function}`" + (f" ({line})" if line else "") + f" passes `{label}` to `{shown}` ({_RELEASE[name]} it)"
             + ("" if later_store else f" and does not clear `{label}` afterwards") + ".")
         if not later_store:
             report.verdict = (f"Fix `{function}`: after it {_RELEASE[name]} `{label}`, `{caller.function}` "
@@ -999,7 +998,8 @@ def collect(k: Kernel) -> None:
     k.modules = parse_modules(k.run("lm"))
     k.frames = parse_frames(k.run("kn 40"))
     target = " ".join(k.run("||")).lower()
-    k.mini = "mini" in target or "small" in target
+    # A minidump calls itself a "Kernel triage dump" (or mini/small dump); a kernel dump a "bitmap" or "full" one.
+    k.mini = any(word in target for word in ("mini", "small", "triage dump"))
 
 
 def render(k: Kernel, report: Optional[Report]) -> str:
