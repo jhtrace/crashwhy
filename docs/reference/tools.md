@@ -12,7 +12,7 @@ one from your request, but this is the precise contract for each.
 | [`open_kd_dump`](#open_kd_dump) | Open a kernel crash dump and run the standard triage commands (`kd.exe`). |
 | [`run_cdb_command`](#run_cdb_command) | Run a command on a user-mode (cdb) session. |
 | [`run_kd_command`](#run_kd_command) | Run a command on a kernel (kd) session. |
-| [`triage_threads`](#triage_threads) | Summarize every thread of a user-mode session: grouped, ranked, with lock owners. |
+| [`triage_threads`](#triage_threads) | Summarize every thread of a user-mode session (grouped, ranked, with lock owners), or explain a kernel dump. |
 | [`close_cdb_session`](#close_cdb_session) | Close a user-mode session. |
 | [`close_kd_session`](#close_kd_session) | Close a kernel session. |
 | [`send_ctrl_break`](#send_ctrl_break) | Break into a running target. |
@@ -276,6 +276,23 @@ thread's locals, and line information (`.lines`) is switched off again at the en
 Used by [Analyze a crash dump](../scenarios/crash-dump.md#too-many-threads).
 
 ---
+
+### Kernel dumps
+
+On a kd session (`open_kd_dump`) the same tool explains the blue screen instead of listing
+threads. It marks which drivers are yours (their PDB is present) and which belong to another
+vendor, and reports:
+
+- a pool free that faulted on an overwritten header: the block in front of it, how far its
+  contents ran past its end, and which of your functions passes that text to the copy;
+- `IRQL_NOT_LESS_OR_EQUAL` from paged pool: the function that holds a spin lock across the
+  call, with both lines;
+- another driver faulting on an address your driver passed it: where your driver loaded it
+  from, and the function that unmapped or freed it without clearing it;
+- a jump into nowhere from your code: the function the call misses by one bit, and the byte
+  `!chkimg` finds changed;
+- an NMI hang dump: whether the NMI status reports hardware at all, and the ERESOURCE cycle
+  between your threads. A minidump of a hang holds only one CPU, and the report says so.
 
 ## close_cdb_session
 
