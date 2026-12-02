@@ -837,9 +837,11 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
             if action == "call" and target.kind == "pointer":
                 # With no name for the import (a minidump without the import
                 # table), the arguments still tell VirtualFree(p, 0, MEM_RELEASE).
-                call = next((i for i in after if i.mnemonic == "call"), None)
-                if call is not None:
-                    args = call_arguments(parse_instructions(run(f"ub {call.address:x} L8")) + [call])
+                # The load and the call (or tail jump) usually sit within the
+                # few instructions already read.
+                upto = next((k for k, i in enumerate(after) if i.mnemonic in ("call", "jmp")), None)
+                if upto is not None:
+                    args = call_arguments(after[:upto + 1])
                     if args.get(2) == 0 and args.get(3) == _MEM_RELEASE:
                         action = "free"
             if action == "read" and target.kind == "buffer":

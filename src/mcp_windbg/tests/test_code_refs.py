@@ -237,3 +237,13 @@ def test_module_ranges_leave_out_unloaded_modules():
     lines = ["00007ff6`5db20000 00007ff6`5db42000   scenarios C (private pdb symbols)  d:\\x.pdb",
              "", "Unloaded modules:", "00007ffd`dac50000 00007ffd`dac5d000   plugin.dll"]
     assert [m.name for m in c.parse_module_ranges(lines)] == ["scenarios"]
+
+
+def test_constant_arguments_include_a_register_zeroed_with_xor():
+    instrs = c.parse_instructions([
+        "00007ff6`37659eb4 488b0d8d1d0100  mov     rcx,qword ptr [scenarios+0x1bc48 (00007ff6`3766bc48)]",
+        "00007ff6`37659ebb 33d2            xor     edx,edx",
+        "00007ff6`37659ebd 41b800800000    mov     r8d,8000h",
+        "00007ff6`37659ec3 ff1537410100    call    qword ptr [scenarios+0x1e000 (00007ff6`3766e000)]",
+    ])
+    assert c.call_arguments(instrs) == {2: 0, 3: 0x8000}
