@@ -76,6 +76,13 @@ if ($env:CASESET -eq 'pools') {
     "crash k25 (bitflip)"
     Invoke-Crash 'x64' 'k25' 'full'
     Remove-Item (Join-Path $dumps 'x64-k2[234]-full.dmp') -ErrorAction SilentlyContinue
+    if ($env:RERECORD) {
+        "hang k8 (spin, to re-record the test transcripts)"
+        Invoke-Hang 'x64' 'k8' $null
+        "hang k12 400 (chain, to re-record the test transcript)"
+        Invoke-Hang 'x64' 'k12' 400
+        Remove-Item (Join-Path $dumps 'x64-k12-400-full.dmp') -ErrorAction SilentlyContinue
+    }
 } elseif ($env:CASESET -eq 'modules') {
     "crash k16 (vendorov)"
     Invoke-Crash 'x64' 'k16' 'full'
