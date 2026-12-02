@@ -57,8 +57,10 @@ echo "== installed $(date -u +%T)"
 # One boot per scenario, plus a last one that keeps the final dump and powers off. A boot
 # that is still up after its time gets an NMI (a hang scenario, or a crash that did not come).
 mapfile -t names < <(awk 'NF {print $1}' "$stage/scenarios.txt")
-for n in $(seq 0 ${#names[@]}); do
-  name=${names[$n]:-final}
+# The guest says which scenario it starts; the host only names screenshots after it.
+for n in $(seq 0 $(( ${#names[@]} + 2 ))); do
+  grep -q 'all scenarios done' "$out/serial.log" 2>/dev/null && break
+  name=${names[$n]:-final$n}
   echo "== boot $n ($name) $(date -u +%T)"
   qemu-system-x86_64 "${common[@]}" -no-reboot &
   q=$!
@@ -66,7 +68,7 @@ for n in $(seq 0 ${#names[@]}); do
     kill -0 $q 2>/dev/null || break
     sleep 10
     [ "$i" -eq 18 ] && shot "$name-3min"
-    if [ "$i" -eq 42 ] && [ "$name" != final ]; then
+    if [ "$i" -eq 42 ] && [[ "$name" != final* ]]; then
       echo "   still up after 7 min: NMI"; shot "$name-before-nmi"
       qmp '{"execute":"inject-nmi"}'
     fi
@@ -91,6 +93,8 @@ ls -la /mnt/win/dumps || true
 sudo cp -r /mnt/win/dumps/. "$out/"
 sudo cp /mnt/win/Windows/Minidump/*.dmp "$out/" 2>/dev/null || true
 sudo chown -R "$USER" "$out"
+# The throwaway guest password shows up in the PowerShell transcript; keep it out of the logs.
+sed -i "s/$password/<password>/g" "$out"/*.log 2>/dev/null || true
 sudo umount /mnt/win
 sudo qemu-nbd -d /dev/nbd0
 ls -la "$out"

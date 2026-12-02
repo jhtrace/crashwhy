@@ -15,8 +15,8 @@ function Serial($m) {
 Serial 'setup start'
 
 Serial "testsigning: $(bcdedit /set testsigning on)"
-Import-Certificate C:\stage\test.cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
-Import-Certificate C:\stage\test.cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
+Serial "root: $(certutil -f -addstore Root C:\stage\test.cer | Select-Object -Last 1)"
+Serial "publisher: $(certutil -f -addstore TrustedPublisher C:\stage\test.cer | Select-Object -Last 1)"
 
 $cc = 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl'
 Set-ItemProperty $cc -Name CrashDumpEnabled -Value 2 -Type DWord      # kernel memory dump
@@ -25,11 +25,8 @@ Set-ItemProperty $cc -Name AutoReboot -Value 1 -Type DWord
 Set-ItemProperty $cc -Name Overwrite -Value 1 -Type DWord
 Set-ItemProperty $cc -Name AlwaysKeepMemoryDump -Value 1 -Type DWord
 Set-ItemProperty $cc -Name MinidumpDir -Value '%SystemRoot%\Minidump' -Type ExpandString
-# A fixed page file big enough for a kernel dump of this 6 GB guest.
-$cs = Get-CimInstance Win32_ComputerSystem
-Set-CimInstance -InputObject $cs -Property @{ AutomaticManagedPagefile = $false }
-Get-CimInstance Win32_PageFileSetting | Remove-CimInstance -ErrorAction SilentlyContinue
-New-CimInstance -ClassName Win32_PageFileSetting -Property @{ Name = 'C:\pagefile.sys'; InitialSize = 8192; MaximumSize = 8192 } | Out-Null
+# The page file stays system managed: a kernel dump of this guest fits, and the dump is written there.
+Serial "pagefile: $((Get-CimInstance Win32_PageFileUsage | ForEach-Object { $_.Name + ' ' + $_.AllocatedBaseSize + 'MB' }) -join ', ')"
 
 $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
 Set-ItemProperty $wl -Name AutoAdminLogon -Value '1'

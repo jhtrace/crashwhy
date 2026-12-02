@@ -17,7 +17,7 @@ if ($n -gt 0) {
     $prev = $scenarios[$n - 1].Split(' ')[0]
     for ($i = 0; $i -lt 48 -and -not (Test-Path C:\Windows\MEMORY.DMP); $i++) { Start-Sleep 5 }
     $last = -1
-    for ($i = 0; $i -lt 60; $i++) {
+    for ($i = 0; $i -lt 60 -and (Test-Path C:\Windows\MEMORY.DMP); $i++) {
         $size = (Get-Item C:\Windows\MEMORY.DMP -ErrorAction SilentlyContinue).Length
         if ($size -and $size -eq $last) { break }
         $last = $size; Start-Sleep 5
@@ -27,7 +27,7 @@ if ($n -gt 0) {
         Log "kept $prev-kernel.dmp ($last bytes)"
     } else {
         Log "no MEMORY.DMP for $prev"
-        Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 41, 1001, 6008 } -MaxEvents 5 -ErrorAction SilentlyContinue |
+        Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 41, 1001, 6008, 45, 46, 49, 161 } -MaxEvents 5 -ErrorAction SilentlyContinue |
             ForEach-Object { Log "event $($_.Id): $(($_.Message -split "`n")[0])" }
     }
     $mini = Get-ChildItem C:\Windows\Minidump\*.dmp -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
