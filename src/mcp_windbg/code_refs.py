@@ -42,7 +42,7 @@ MAX_SEARCH_BYTES = 24 * 1024 * 1024
 _REF_MARKER = "@@triage_ref"
 
 _ADDR = r"(?:[0-9a-f]{8}`[0-9a-f]{8}|[0-9a-f]{8,16})"
-_INSTR = re.compile(rf"^({_ADDR})\s+[0-9a-f]+\s+([a-z][\w.]*)\s*(.*)$", re.IGNORECASE)
+_INSTR = re.compile(rf"^(?:\d+\s+)?({_ADDR})\s+[0-9a-f]+\s+([a-z][\w.]*)\s*(.*)$", re.IGNORECASE)
 _MEMREF = re.compile(rf"\[([^\[\]()]*?)\s*\(({_ADDR})\)\]", re.IGNORECASE)
 _HEADER = re.compile(r"^(\S+?)(?:\s+\[(?:(.*) @ (\d+)|.*)\])?:\s*$")
 _DIRECT_CALL = re.compile(rf"^(\S+)\s+\(({_ADDR})\)$", re.IGNORECASE)
@@ -1017,8 +1017,8 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
             continue
         result.edges.setdefault(waiter, []).append((address, "critical section", [owner]))
     for spin in spins:
-        report = reports.get(spin.flag[0]) if spin.flag else None
-        result.notes.append(_explain_spin(spin, report))
+        if spin.flag or spin.narrow_counter:
+            result.notes.append(_explain_spin(spin, reports.get(spin.flag[0]) if spin.flag else None))
     if check_code:
         result.notes[:0] = check_code_images(run, exception_sites, in_user, modules)
     if loaded and fault_address and 0x10000 <= fault_address <= 0xFFFFFFFF and pointer_size == 8:
@@ -1202,7 +1202,9 @@ def value_writer_note(run, value: int, loaded: Tuple[int, str, int], report: Opt
     callee = None
     if call is not None:
         m = re.match(r"(\S+?)\s*\(", call.operands)
-        callee = _strip_offset(m.group(1)) if m and "[" not in call.operands else None
+        callee = m.group(1) if m and "[" not in call.operands else None
+        if callee and "!" in callee:
+            callee = _strip_offset(callee)
     label = loaded[1]
     writers = {t.function.lower() for t in (report.touchers if report else [])
                if any(a.startswith("write") for a in t.actions)}

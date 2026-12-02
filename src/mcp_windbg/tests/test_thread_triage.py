@@ -507,9 +507,23 @@ _LIKELY = {
     "x64-orphan-mini-nopdb": ["An orphaned lock", "scenarios+0x90b0 takes it"],
     "x64-starve-mini-nopdb": ["Thread pool starvation", "the loop at scenarios+0x94bc calls each task through "
                               "a pointer (`call qword ptr [rax+10h]`)", "Thread 0 waits at the same place"],
-    "x64-chain-400-mini-nopdb": ["A deadlock through locks and events", "waits for handle `scenarios+0x1abd0`",
-                                 "waits for critical section `scenarios+0x1aba8`",
-                                 "waits for SRW lock `scenarios+0x1ab58`"],
+    "x64-chain-400-mini-nopdb": ["A deadlock through locks and events", "waits for handle `scenarios+0x1cc48`",
+                                 "waits for critical section `scenarios+0x1cc20`",
+                                 "waits for SRW lock `scenarios+0x1cc18`"],
+    "x64-poolcorrupt-mini": ["A value your code writes as data was followed as a pointer", "0x454e4f44 (\"DONE\"",
+                             "`scenarios!g_poolHead`", "scenarios!FinishOrder stores exactly that value (",
+                             "right after calling scenarios!ReleaseOrder"],
+    "x64-poolcorrupt-mini-nopdb": ["scenarios+0x96e0 stores exactly that value, right after calling scenarios+0xa0a0"],
+    "x64-tpshutdown-mini": ["thread 0 in scenarios!StopJobs (", "waits in WaitForThreadpoolWorkCallbacks",
+                            "thread 44 in scenarios!ProcessJob (", "critical section `scenarios!g_jobLock`",
+                            "Do not wait for thread pool callbacks while holding a lock"],
+    "x64-tpshutdown-mini-nopdb": ["waits in WaitForThreadpoolWorkCallbacks", "critical section `scenarios+0x1dce0`"],
+    "x64-flagspin-mini-nopdb": ["A busy wait that never ends: threads 44, 45, 46", "`scenarios+0x1cbc8`",
+                                "Only scenarios+0x99a0 sets it, and no thread is in it now"],
+    "x64-u8loop-mini": ["A loop that cannot end: thread 44 is running scenarios!CompactIndex (",
+                        "an 8-bit register (`inc r8b`)"],
+    "x64-bitflip-full": ["The code in memory is not the code in the file", "scenarios!ComputeTax+d",
+                         "a single bit", "not from your source"],
 }
 
 

@@ -221,7 +221,10 @@ returns:
 - first, the most likely cause in a sentence or two, when the code points to one, with the
   source lines to check it against: who stores null to the pointer a crash read, a heap block
   overrun and the copy into it, a cycle of threads waiting on locks and events, a lock taken
-  and never released, a thread pool whose every worker waits inside a task;
+  and never released, a thread pool whose every worker waits inside a task, whose module is at
+  fault (an unloaded DLL, another product's hook, a vendor DLL writing past the size it was
+  given), use after free, a data value followed as a pointer, a wait for thread pool callbacks
+  under a lock, a busy wait or an endless loop, and code in memory that differs from its file;
 - the faulting thread's stack at the exception (`.ecxr`), when the dump has one, with the
   exception spelled out: the address an access violation touched and which of your variables
   held it, a call through a null pointer, a fail-fast reason (`abort()` is not reported as a
