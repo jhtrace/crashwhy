@@ -15,15 +15,9 @@ import tempfile
 import time
 from pathlib import Path
 
-PROMPT = """A Windows program crashed or stopped responding, and this dump was taken: {dump}
-Any symbol files (PDB) the program has are next to the dump. Open it with the windbg MCP tools (they run cdb.exe for you; you have no shell or file tools) and find the root cause.
-Finish with a short answer in this form:
-- Kind: crash or hang
-- Threads: the thread(s) responsible
-- Root cause: one or two sentences
-- Fix here: the function and source line to change
-- Evidence: the debugger output that shows it
-Do not ask questions; work with what the dump holds."""
+PROMPT = """This dump is from a Windows program that crashed or stopped responding: {dump}
+Its PDB files, if it has any, are next to it. Use the windbg tools to find out why, and say what to fix.
+End with two lines: "Root cause: ..." and "Fix here: ...". Do not ask questions."""
 
 BUILTINS = ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebFetch", "WebSearch", "Task",
             "NotebookEdit", "TodoWrite"]
