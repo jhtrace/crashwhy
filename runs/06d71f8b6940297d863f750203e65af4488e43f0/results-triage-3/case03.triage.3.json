@@ -1,0 +1,53 @@
+{
+ "case": "case03",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 19.4,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command"
+ ],
+ "commands": [
+  "u fabnet!LogEvent; u fabnet!DrainQueue; !pool ffff8280b76d5042; r"
+ ],
+ "turns": 4,
+ "cost_usd": 0.05884,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 9611,
+  "cache_read_input_tokens": 52960,
+  "output_tokens": 1508,
+  "output_tokens_details": {
+   "thinking_tokens": 210
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 9611,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1019,
+    "cache_read_input_tokens": 16730,
+    "cache_creation_input_tokens": 1962,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1962
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in fabnet.sys, and it's a driver bug rather than pool corruption.\n\n**What the dump shows**\n- The bugcheck is `IRQL_NOT_LESS_OR_EQUAL` (0xA). The faulting access was a write at IRQL 2 (DISPATCH_LEVEL), in `nt!ExAllocateHeapPool+0x2e6`.\n- The stack is `fabnet!QueueWorker` \u2192 `fabnet!DrainQueue+0x32` \u2192 `fabnet!LogEvent+0x25` \u2192 `ExAllocatePoolWithTag` \u2192 bugcheck.\n- `DrainQueue` calls `KeAcquireSpinLockRaiseToDpc(&g_queueLock)`. That raises IRQL to DISPATCH_LEVEL. It then calls `LogEvent` before releasing the lock.\n- `LogEvent` calls `ExAllocatePoolWithTag(1, 0x80, 'FLog')`. The disassembly shows ecx=1, which is `PagedPool`, with size 0x80 and tag `FLog`.\n- Paged pool can't be allocated safely at DISPATCH_LEVEL, because the pages may not be resident. The allocator touched a non-resident paged-pool address (`ffff8280b76d5042`), which caused the fault.\n- The failure happened 56 seconds after boot, when paged memory was still cold. That is why it shows up as an intermittent bug.\n\n**Fix**\nIn `LogEvent`, which is called from `DrainQueue`, allocate from `NonPagedPoolNx` instead of `PagedPool`. Use `ExAllocatePool2(POOL_FLAG_NON_PAGED, 0x80, 'FLog')`. Alternatively, restructure `DrainQueue` so it releases `g_queueLock` before it calls `LogEvent`. For example, dequeue the entries under the lock, release it, then log.\n\nRoot cause: `fabnet!DrainQueue` holds the spinlock `g_queueLock` (IRQL = DISPATCH_LEVEL) while calling `fabnet!LogEvent`, which allocates `PagedPool` (`ExAllocatePoolWithTag(PagedPool, 0x80, 'FLog')`). The paged-pool fault at raised IRQL caused bugcheck 0xA.\nFix here: `fabnet!LogEvent` (the allocation at `LogEvent+0x25`) and the `g_queueLock` section in `fabnet!DrainQueue`. Use a non-paged allocation (`NonPagedPoolNx` / `POOL_FLAG_NON_PAGED`), or call `LogEvent` after `KeReleaseSpinLock`.",
+ "error": null
+}

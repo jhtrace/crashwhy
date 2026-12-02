@@ -1,0 +1,56 @@
+{
+ "case": "case06",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 70.0,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "triage_threads",
+  "run_kd_command"
+ ],
+ "commands": [
+  "ub fabnet!TrimCache+0x2e L12; u fabnet!TrimCache L14; .lines; ln fabnet!TrimCache",
+  "uf fabnet!BuildFrame"
+ ],
+ "turns": 6,
+ "cost_usd": 0.0882454,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 16768,
+  "cache_read_input_tokens": 71694,
+  "output_tokens": 1398,
+  "output_tokens_details": {
+   "thinking_tokens": 25
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 16768,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 821,
+    "cache_read_input_tokens": 19187,
+    "cache_creation_input_tokens": 6663,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 6663
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap-pool corruption bug in our own driver, fabnet.sys. An unbounded copy overruns its pool block, and the damage only shows up later when another block is freed.\n\n**What happened**\n- The bugcheck is `PAGE_FAULT_IN_NONPAGED_AREA` (0x50), 35 seconds after boot. The fault is a read of `ffff80f9\\`000019b0`. It hit inside `nt!ExFreeHeapPool`, called from `fabnet!TrimCache` (fabnet.c:99) in the `CacheJanitor` system thread.\n- `TrimCache` frees the `g_meta[]` blocks, tag 'FMet'. For the block at `ffffc002\\`423173c0`, the 16-byte pool header in front of it holds text instead of a pool header. The free follows that bad header into an invalid address and faults.\n- The text in the header comes from the block just before it. That block starts at `ffffc002\\`42317370` and is only 0x40 bytes. It holds `FABNET-RX-FRAME:SENSOR-0042-TEMPERATURE-READING-21.5C-OK-\u2026`, which is 78 bytes with its terminator, so it runs 14 bytes past the end. The block before that one has the same text in its header, so every block of this kind overruns its neighbour.\n- The text is `fabnet!g_banner`. `fabnet!ReceiveThread` (fabnet.c:89) passes it to `fabnet!BuildFrame`.\n- I disassembled `BuildFrame`. It calls `strlen(src)`, then `memcpy(dst, src, strlen+1)`. The copy length comes from the source string and is never checked against the 0x40-byte destination block.\n- `TrimCache` and `ExFreePool` are only where the damage was noticed. They are not the bug.\n\nRoot cause: `fabnet!BuildFrame` copies a string of 78 bytes into a 0x40-byte pool block without checking the size. That overwrites the next block's pool header, and the later `ExFreePoolWithTag` in `fabnet!TrimCache` faults on it.\n\nFix here: `fabnet!BuildFrame` (called from `fabnet!ReceiveThread`, fabnet.c:89). Bound the copy to the destination block's size, or allocate a block big enough for the longest text. Driver Verifier with special pool on fabnet.sys will stop at the overrunning write if you want to confirm.",
+ "error": null
+}

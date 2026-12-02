@@ -1,0 +1,61 @@
+{
+ "case": "case10",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 35.6,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "u fabnet!InspectRing fabnet!InspectRing+0x30; u contosoflt!Flt_Inspect contosoflt!Flt_Inspect+0x20; !pte ffff9781d55b4000; !address ffff9781d55b4000",
+  "dq fabnet!g_ring L1; ln fabnet!g_ring; x fabnet!*; !pool poi(fabnet!g_ring)",
+  "u fabnet!MapRing fabnet!ResetRing+0x40; u fabnet!DriverEntry+0x240 fabnet!DriverEntry+0x2f0",
+  "dq fabnet!g_ring L1; dq fabnet!g_ringMdl L1; u fabnet!Inspector; u fabnet!Inspector+0x20 L8; .reload /f fabnet.sys; lmvm fabnet; lmvm contosoflt",
+  ".foreach (a {s-b fabnet fabnet+0x6000 e8}) {}; u fabnet!DriverEntry+0x4a0 fabnet!DriverEntry+0x4e0; uf fabnet!DriverEntry"
+ ],
+ "turns": 8,
+ "cost_usd": 0.1918923,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 35806,
+  "cache_read_input_tokens": 160523,
+  "output_tokens": 3258,
+  "output_tokens_details": {
+   "thinking_tokens": 1046
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 35806,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1520,
+    "cache_read_input_tokens": 32512,
+    "cache_creation_input_tokens": 12375,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 12375
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in a driver that isn't ours, but fabnet.sys caused it by passing that driver a buffer that is too short. One caveat: the dump doesn't contain the ring buffer's memory, so I couldn't confirm its actual size.\n\n**What happened**\n- The bugcheck is `PAGE_FAULT_IN_NONPAGED_AREA` (0x50). It was a read of `ffff9781d55b4000`, 39 seconds after boot.\n- The faulting instruction is `contosoflt!Flt_Inspect+0x10`. It is a byte-by-byte hash loop (FNV, starting at 0x811C9DC5) that reads `[rcx]` for `edx` bytes.\n- The call chain is `fabnet!Inspector` \u2192 `fabnet!InspectRing+0x22` \u2192 `contosoflt!Flt_Inspect`.\n- `InspectRing` calls `Flt_Inspect(g_ring, 0x4000, &out)`. The length is hard-coded.\n- The faulting address is page-aligned. That fits the loop running off the end of the mapped ring into an unmapped page.\n- `g_ring` is set in `fabnet!MapRing`. That function calls `MmAllocatePagesForMdlEx(0, -1, 0, 0x4000, \u2026)`, then `MmMapLockedPagesSpecifyCache`, and stores the result in `g_ring`.\n- `MapRing` never checks that the MDL covers the full 0x4000 bytes. `MmAllocatePagesForMdlEx` is allowed to return fewer pages than requested, and `MapRing` doesn't look at `MmGetMdlByteCount`. It also doesn't check for a NULL mapping, and the `Inspector` thread starts regardless.\n- The most likely failure is a short MDL, so the mapping is smaller than 0x4000 bytes, and the hash loop reads past it.\n\ncontosoflt only reads the range it was given, so it is behaving correctly.\n\n**What to fix**\n- In `MapRing`, compare `MmGetMdlByteCount(g_ringMdl)` with 0x4000. If it is smaller, free the pages and fail. Also fail if the mapping comes back NULL.\n- Don't start the `Inspector` thread unless `g_ring` is valid.\n- Pass `Flt_Inspect` the length that was actually mapped, not a hard-coded 0x4000.\n- Separate bug: `ResetRing` frees the ring but leaves `g_ring` pointing at it. It also calls `ExFreePoolWithTag` on an MDL that `MmAllocatePagesForMdlEx` allocated (that function's docs say to release it with `ExFreePool`). Set `g_ring` to NULL there and stop `Inspector` first.\n\nRoot cause: `fabnet!MapRing` doesn't check that the ring buffer it allocated and mapped is the full 0x4000 bytes. `fabnet!InspectRing` then passes `g_ring` and a fixed 0x4000 length to `contosoflt!Flt_Inspect`, which reads past the mapping and faults at `ffff9781d55b4000`.\nFix here: `fabnet!MapRing` (validate the MDL byte count and the mapping, and fail otherwise) and `fabnet!InspectRing` (pass the real mapped length).",
+ "error": null
+}

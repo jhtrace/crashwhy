@@ -1,0 +1,54 @@
+{
+ "case": "case07",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 18.8,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "triage_threads"
+ ],
+ "commands": [
+  "lmv m fabnet; !errrec ffffc504e9417078; .bugcheck"
+ ],
+ "turns": 5,
+ "cost_usd": 0.0797947,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 15484,
+  "cache_read_input_tokens": 59287,
+  "output_tokens": 1191,
+  "output_tokens_details": {
+   "thinking_tokens": 74
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15484,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 676,
+    "cache_read_input_tokens": 22315,
+    "cache_creation_input_tokens": 2250,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2250
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The dump shows a deadlock inside fabnet.sys. The bugcheck is a side effect of that.\n\n- **Bugcheck:** it is 0x80 (NMI_HARDWARE_FAILURE) with status byte 0x10. Neither the parity bit (0x80) nor the I/O-check bit (0x40) is set, so no hardware reported a fault. The error record is just a non-maskable interrupt. Someone sent that NMI on purpose, for example from a hypervisor, a BMC or an NMI button, to dump a machine that had stopped responding. The CPU that took it was idle in `PoIdle`, and `!analyze` blames \"AuthenticAMD.sys\". Neither of those is the cause.\n- **Deadlock:** two fabnet threads hold each other's locks.\n  - `fabnet!StatsWorker` (thread ffffc504eb6b6040) holds `g_statsLock` and waits for `g_routeLock` in `PublishStats+0x40` (fabnet.c:162).\n  - `fabnet!RouteWorker` (thread ffffc504eb6b3040) holds `g_routeLock` and waits for `g_statsLock` in `UpdateRoutes+0x40` (fabnet.c:150).\n  - Four more threads are queued behind them.\n\nI took the lock owners and wait sites from the thread triage. I did not separately run `!locks` or `!thread` on the two threads.\n\nRoot cause: a lock-order inversion (deadlock) in fabnet.sys. `StatsWorker` takes `g_statsLock` and then `g_routeLock`, while `RouteWorker` takes them in the opposite order, so both block forever and the system hangs. The NMI bugcheck was injected to capture the hang and is not a hardware fault.\n\nFix here: in fabnet.c, make `UpdateRoutes` (line 150) and `PublishStats` (line 162) take `g_routeLock` and `g_statsLock` in one fixed order. Alternatively, release one lock before taking the other.",
+ "error": null
+}

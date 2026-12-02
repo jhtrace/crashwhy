@@ -1,0 +1,59 @@
+{
+ "case": "case08",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 42.7,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "u fabnet!TrimCache fabnet!TrimCache+0x34; dq fabnet!TrimCache-0x0 l0; x fabnet!*; ln fffff801193d1aee",
+  "dq fabnet!g_meta l10; dq fabnet!g_frames l8; u fabnet!TrimCache+0x2e l8; !pool @@(poi(fabnet!g_meta))",
+  ".frame /r 6; r; !pool ffffc00242317230; !pool ffffc002423173c0; dc 00000216`19b0eb70 l8",
+  "db ffffc00242317040 l0x60; db ffffc00242317230-0x10 l0x30; u fabnet!BuildFrame l12"
+ ],
+ "turns": 7,
+ "cost_usd": 0.1266338,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 20616,
+  "cache_read_input_tokens": 134578,
+  "output_tokens": 3068,
+  "output_tokens_details": {
+   "thinking_tokens": 1281
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 20616,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1043,
+    "cache_read_input_tokens": 28066,
+    "cache_creation_input_tokens": 1632,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1632
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The overrun comes from `fabnet!BuildFrame`, so the fix belongs in the driver's frame code.\n\n**What happened.** The system bugchecked with `PAGE_FAULT_IN_NONPAGED_AREA` (0x50) about 35 seconds after boot. The faulting stack was:\n- `fabnet!CacheJanitor` calls `fabnet!TrimCache`, which calls `ExFreePoolWithTag`.\n- That call faults inside `nt!ExFreeHeapPool+0x1c4`, on an unmapped session-pool address (`ffff80f9000019b0`).\n\n**Why the free faulted.** `TrimCache` loops over the `g_meta[]` pool pointers, frees each one and sets it to NULL.\n- At the crash, the entry being freed was `g_meta[2]`, and the pool header in front of it was garbage. `ExFreeHeapPool` read that header and dereferenced a bogus address, which caused the fault.\n- `!pool` shows the neighbouring blocks are already damaged: the block after `ffffc00242317040` is \"not a valid small pool allocation\".\n- The block at `ffffc00242317040` is a 0x50-byte \"FFrm\" allocation (`g_frames`). It holds the 78-character string `FABNET-RX-FRAME:SENSOR-0042-...-0000\u2026`, which is 79 bytes with its NUL terminator.\n- A 0x50-byte pool block has a 0x10-byte header, so only 0x40 (64) bytes are usable. The 79-byte string overruns the block by about 15 bytes.\n- The overrun lands on the next pool block's header. That block is the adjacent `g_meta` allocation, which is why its free faulted.\n\n**The code path.** `fabnet!BuildFrame` runs `strlen` on the source string and then `memcpy`s `strlen+1` bytes into the frame buffer. It never checks the buffer size, and the frame buffers are only 0x40 bytes.\n\n**Other drivers.** None are implicated. The stack is only `fabnet` and `nt`.\n\nRoot cause: `fabnet!BuildFrame` copies a 79-byte frame string (`strlen+1`, with no size check) into 64-byte `FFrm` pool buffers (`g_frames`). This overruns into the next pool block's header, and `fabnet!TrimCache` (called from `CacheJanitor`) then crashes when it frees the damaged block.\n\nFix here: In fabnet.c, change `BuildFrame` (the buffer size is not checked at its `memcpy` call) and the `g_frames` allocation. Either allocate frame buffers large enough for the maximum frame (at least 80 bytes plus the NUL), or pass the buffer size and use a bounded copy such as `RtlStringCbCopyA`, or clamp the length to the buffer size.",
+ "error": null
+}

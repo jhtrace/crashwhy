@@ -1,0 +1,56 @@
+{
+ "case": "case06",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 63.6,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "triage_threads",
+  "run_kd_command"
+ ],
+ "commands": [
+  "uf fabnet!TrimCache; ub fabnet!TrimCache+0x2e; dq ffffc00242325040 L4",
+  "uf fabnet!BuildFrame"
+ ],
+ "turns": 6,
+ "cost_usd": 0.09134,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 17520,
+  "cache_read_input_tokens": 74460,
+  "output_tokens": 1379,
+  "output_tokens_details": {
+   "thinking_tokens": 71
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 17520,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 749,
+    "cache_read_input_tokens": 19919,
+    "cache_creation_input_tokens": 6682,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 6682
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The system crashed with bugcheck 0x50 (PAGE_FAULT_IN_NONPAGED_AREA) about 35 seconds after boot. The faulting driver is our own `fabnet.sys`. The page fault is a symptom. The real fault is a pool overrun that happened earlier.\n\n- **Where it faulted:** `fabnet!CacheJanitor` calls `fabnet!TrimCache` (fabnet.c:99). `TrimCache` loops over `g_meta[]` and calls `ExFreePoolWithTag(..., 'FMet')` on each entry. The free of `g_meta+0x10` (ffffc002\\`423173c0) reads a pool header that has been overwritten. The header holds ASCII text instead of the tag, so the free follows bad pointers and faults.\n- **What overwrote it:** `fabnet!ReceiveThread` (fabnet.c:89) passes `g_banner` to `fabnet!BuildFrame`. The banner is the 78-byte string `FABNET-RX-FRAME:SENSOR-0042-...-OK-...`, counting its terminator.\n- **Why it overruns:** the disassembly of `BuildFrame` confirms it. It calls `strlen(src)` and then `memcpy(dst, src, strlen+1)`. Nothing in that path checks the size of the destination block, which is only 0x40 bytes. The copy runs about 14 bytes past the end of each block and destroys the next block's pool header. The triage found the same text in the header of the block before the freed one, so every block of this kind is overrun.\n\nRoot cause: `fabnet!BuildFrame` copies a 78-byte string into a 0x40-byte pool block with an unbounded `strlen`+`memcpy`. That overwrites the next block's pool header, and `TrimCache`'s `ExFreePoolWithTag` then faults on the corrupted header.\n\nFix here: in `fabnet!BuildFrame` (called from `ReceiveThread`, fabnet.c:89), limit the copy to the destination block size (0x40 bytes), or allocate at least strlen+1 bytes for the frame. After that, run Driver Verifier with special pool on `fabnet.sys` to catch any other overruns.",
+ "error": null
+}

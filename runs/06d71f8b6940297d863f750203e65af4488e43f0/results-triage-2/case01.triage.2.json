@@ -1,0 +1,54 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 28.9,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "triage_threads",
+  "run_kd_command"
+ ],
+ "commands": [
+  ".reload /f fabnet.sys; u fabnet!LogEvent; lsa fabnet!LogEvent; !irql"
+ ],
+ "turns": 5,
+ "cost_usd": 0.0785746,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 14692,
+  "cache_read_input_tokens": 55266,
+  "output_tokens": 1426,
+  "output_tokens_details": {
+   "thinking_tokens": 225
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 14692,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 743,
+    "cache_read_input_tokens": 20294,
+    "cache_creation_input_tokens": 1815,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1815
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The system bugchecked with IRQL_NOT_LESS_OR_EQUAL (0xA). The bug is in our driver, fabnet.sys.\n\n- **What failed:** a system worker thread called `fabnet!QueueWorker`, which called `fabnet!DrainQueue` (fabnet.c:124-129). `DrainQueue` took the spin lock `g_queueLock` with `KeAcquireSpinLockRaiseToDpc`. That raised the processor to DISPATCH_LEVEL (IRQL 2), and the debugger confirms IRQL 2 on the crashing CPU.\n- **Where it crashed:** while still holding the lock, `DrainQueue` called `fabnet!LogEvent` (fabnet.c:116). `LogEvent` called `ExAllocatePoolWithTag(PagedPool, 128, 'FLog')`. The disassembly shows pool type 1, which is paged pool.\n- **Why that is illegal:** paged pool can't be touched at DISPATCH_LEVEL, because a page fault can't be serviced at that IRQL. The allocator touched paged pool at `ffff8280b76d5042` (a write), and that bugchecked the system.\n\nThe stack runs `nt!ExAllocateHeapPool`, then `ExAllocatePoolWithTag`, then `fabnet!LogEvent+0x25`, then `fabnet!DrainQueue+0x32`, then `fabnet!QueueWorker+0x21`. No third-party driver is involved.\n\nRoot cause: `fabnet!DrainQueue` holds the spin lock `g_queueLock`, which raises IRQL to 2, and calls `fabnet!LogEvent` (fabnet.c:116), which allocates paged pool at DISPATCH_LEVEL.\n\nFix here: `fabnet.c:116` in `LogEvent`. Allocate non-paged pool instead, for example `ExAllocatePool2(POOL_FLAG_NON_PAGED, 128, TAG_LOG)`. Alternatively, in `DrainQueue` (fabnet.c:124-129), release `g_queueLock` before calling `LogEvent`, copying out whatever it needs first.",
+ "error": null
+}

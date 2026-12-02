@@ -1,0 +1,63 @@
+{
+ "case": "case10",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 41.7,
+ "tool_calls": 9,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "triage_threads",
+  "run_kd_command",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "u fabnet!InspectRing fabnet!InspectRing+0x30; uf contosoflt!Flt_Inspect; !pool ffff9781d55b4000; !address ffff9781d55b4000",
+  "dq fabnet!g_ring L1; ln poi(fabnet!g_ring); !pool poi(fabnet!g_ring); dd fabnet!g_ring L4; x fabnet!*",
+  "dq fabnet!g_ring L1; dd fabnet!g_ring+8 L4; u fabnet!Inspector L8; x fabnet!*ring*",
+  "u fabnet!MapRing fabnet!MapRing+0x100; u fabnet!ResetRing L20",
+  ".trap; r rcx,rdx; !pte ffff9781d55b4000; !pte ffff9781d55b3000; u fabnet!DriverUnload L1; x fabnet!*Unload*; ub fabnet!ResetRing"
+ ],
+ "turns": 10,
+ "cost_usd": 0.11338630000000001,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 16816,
+  "cache_read_input_tokens": 157223,
+  "output_tokens": 3036,
+  "output_tokens_details": {
+   "thinking_tokens": 643
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 16816,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1393,
+    "cache_read_input_tokens": 25003,
+    "cache_creation_input_tokens": 895,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 895
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Status: I traced the fault to the ring buffer that fabnet hands to contosoflt. Two checks failed, so my conclusion rests on disassembly alone.\n\n**What happened:** The system crashed with bugcheck 0x50 (PAGE_FAULT_IN_NONPAGED_AREA) 39 seconds after boot. The system thread `fabnet!Inspector` calls `fabnet!InspectRing`. That calls `contosoflt!Flt_Inspect(g_ring, 0x4000, &out)`, which hashes the buffer one byte at a time (`movzx eax,[rcx]`). The read hit `ffff9781d55b4000`, which isn't mapped. The faulting code is in contosoflt, but it only does what it was asked to do. It hashes exactly the length and pointer fabnet gave it, so the bad buffer comes from fabnet.\n\n**Why the buffer is bad.** The disassembly shows two defects in how fabnet manages `g_ring`:\n- `fabnet!ResetRing` calls `MmUnmapLockedPages(g_ring, g_ringMdl)`, `MmFreePagesFromMdl` and `ExFreePoolWithTag(g_ringMdl)`. It never sets `g_ring` or `g_ringMdl` to NULL. It also takes no lock or event to stop the `Inspector` thread, which loops forever calling `InspectRing` on that pointer with a fixed length of 0x4000. After a reset, the thread reads unmapped memory.\n- `fabnet!MapRing` calls `MmAllocatePagesForMdlEx` for 0x4000 bytes and never checks that the MDL actually got that many bytes. This API can return fewer pages than requested. `MapRing` also doesn't check whether `MmMapLockedPagesSpecifyCache` returned NULL before it stores the result in `g_ring`. If the MDL is short, `Inspector` reads past the mapping. The page-aligned fault address fits this case as well as the freed-buffer case.\n\n**What I couldn't confirm:**\n- `triage_threads` crashed the debugger.\n- The data pages (`g_ring`, `g_ringMdl`) aren't in the dump, so I couldn't tell which of the two defects fired.\n- After `.trap`, the register values looked unreliable, so I didn't use them.\n\n**What to change:**\n- In `ResetRing`, stop the `Inspector` thread, or hold a lock or rundown reference that `InspectRing` also takes, before unmapping.\n- After freeing, set `g_ring` and `g_ringMdl` to NULL.\n- Make `InspectRing` return early when `g_ring` is NULL.\n- In `MapRing`, check that the MDL byte count equals 0x4000 and that the map call returned non-NULL. Pass the real mapped length to `Flt_Inspect` instead of a hard-coded 0x4000.\n\nRoot cause: fabnet's `Inspector` thread passes `g_ring` with a hard-coded 0x4000 length to contosoflt's `Flt_Inspect`. `g_ring` points at unmapped memory, either because `ResetRing` freed it without clearing the pointer or stopping the thread, or because `MapRing` never checked that the MDL got all 0x4000 bytes. contosoflt only hashes what it was given.\nFix here: fabnet `ResetRing` and `MapRing` (and `InspectRing`'s use of `g_ring`). Synchronize teardown with the `Inspector` thread, NULL `g_ring` and `g_ringMdl` after freeing, and validate the MDL size and map result.",
+ "error": null
+}

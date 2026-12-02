@@ -1,0 +1,54 @@
+{
+ "case": "case02",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 26.4,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "triage_threads"
+ ],
+ "commands": [
+  "u fabnet!InspectRing fabnet!InspectRing+0x30; uf contosoflt!Flt_Inspect; !pool ffff9781d55b4000; !address ffff9781d55b3ff0"
+ ],
+ "turns": 5,
+ "cost_usd": 0.0738094,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 13872,
+  "cache_read_input_tokens": 57314,
+  "output_tokens": 1257,
+  "output_tokens_details": {
+   "thinking_tokens": 87
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 13872,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 681,
+    "cache_read_input_tokens": 20337,
+    "cache_creation_input_tokens": 2617,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2617
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-unmap bug in our driver, fabnet.sys. The contosoflt.sys driver only reports it.\n\n- **Bugcheck:** the system stopped with PAGE_FAULT_IN_NONPAGED_AREA (0x50). It faulted at `contosoflt!Flt_Inspect+0x10`, on a read of `ffff9781d55b4000`, which is not mapped.\n- **Call path:** a fabnet system thread called `fabnet!Inspector`, which called `fabnet!InspectRing`. `InspectRing` loaded `fabnet!g_ring` and passed it to `contosoflt!Flt_Inspect` with a length of 0x4000.\n- **What contosoflt did:** `Flt_Inspect` is a simple byte-hash loop over that buffer. It used the pointer it was given, and nothing in it is wrong.\n- **What fabnet did wrong:** `fabnet!ResetRing` (fabnet.c:218) unmaps the ring with `MmUnmapLockedPages` but leaves `g_ring` set. `InspectRing` (fabnet.c:225) still reads that stale pointer and hands it to contosoflt. Nothing synchronizes `ResetRing` with the inspector thread.\n\nI didn't re-run `!pte` on the address myself. The \"not valid\" result comes from the thread triage.\n\nRoot cause: `fabnet!ResetRing` unmaps the ring buffer but leaves `fabnet!g_ring` pointing at it. The `fabnet!Inspector` thread then passes that stale address to `contosoflt!Flt_Inspect`, which faults reading unmapped memory.\nFix here: in fabnet (`ResetRing`, fabnet.c:218, and `InspectRing`, fabnet.c:225), set `g_ring` to NULL when the ring is unmapped. Have `InspectRing` check it for NULL. Stop or synchronize the inspector thread with a lock or event before unmapping. Don't change contosoflt.",
+ "error": null
+}

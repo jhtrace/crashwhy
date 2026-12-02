@@ -1,0 +1,61 @@
+{
+ "case": "case06",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 37.6,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "ub fabnet!TrimCache+0x2e L8; u fabnet!TrimCache L14; .lines; lm m fabnet",
+  "dq fabnet!g_meta L40; dv /t; x fabnet!g_*",
+  ".frame /r 6; r rbx,rsi,rdi; dq fabnet!g_meta L4; !pool @rbx",
+  "db ffffc002423173c0-10 L40; dq ffffc00242317460-10 L4; dq fabnet!g_frames L8; x fabnet!*; ln fabnet!TrimCache",
+  "u fabnet!BuildFrame L14; ln fabnet!BuildFrame; db ffffc00242317390 L30"
+ ],
+ "turns": 8,
+ "cost_usd": 0.11913170000000001,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 19313,
+  "cache_read_input_tokens": 139537,
+  "output_tokens": 2789,
+  "output_tokens_details": {
+   "thinking_tokens": 891
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 19313,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 911,
+    "cache_read_input_tokens": 27032,
+    "cache_creation_input_tokens": 1361,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1361
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a pool corruption in our driver. A buffer overrun in the block just before `g_meta[2]` wiped out that block's pool header, so freeing `g_meta[2]` faulted.\n\n**Evidence**\n- The bugcheck is `PAGE_FAULT_IN_NONPAGED_AREA` (0x50) on a read of `ffff80f9000019b0`.\n- The faulting stack is `fabnet!CacheJanitor` \u2192 `fabnet!TrimCache+0x2e` \u2192 `ExFreePool` \u2192 `ExFreeHeapPool`. `TrimCache` (fabnet.c line 99) runs a loop that calls `ExFreePoolWithTag(g_meta[i], 'FMet')` for all 64 `g_meta` entries.\n- The block being freed is `g_meta[2]` (`ffffc002423173c0`). The page-fault address in the free path isn't a real pool address. Pool Manager read it out of a garbage header.\n- The bytes just below that block, at `\u2026173b0`, are the tail of the text `\u2026-OK-00000000\u2026`. That text is the `g_banner` frame string (\"FABNET-RX-FRAME:SENSOR-0042-\u2026-OK-0000\u2026\", 78 bytes). It spilled past the end of the neighbouring allocation and overwrote the next block's pool header.\n- `BuildFrame` is the function that does this copy. It calls `memcpy(dst, src, strlen(src)+1)` with no check against the size of the destination buffer. The destination is a `g_frames` or `g_meta`-sized pool block that is smaller than the 78-byte banner.\n\n**Caveat:** I didn't see the allocation sizes in `DriverEntry`. The pool-page view wasn't available in this dump, so the \"buffer is smaller than the banner\" part is inferred from the stack and the overwritten bytes. The nearby `g_meta` entries are only 0x50 or 0xA0 bytes apart, which fits that picture.\n\nRoot cause: `fabnet!BuildFrame` copies the 78-byte `g_banner` frame string into a pool buffer that is too small, using an unbounded `strlen`+`memcpy`. The extra bytes corrupt the pool header of the next block, and `fabnet!TrimCache` (called from `CacheJanitor`) then bugchecks when it frees that block.\n\nFix here: In `fabnet.c`, make `BuildFrame` bound the copy to the destination size (for example with `RtlStringCbCopyA`, or by passing the buffer size in). Also allocate the frame buffers at least `sizeof(g_banner)` bytes. Separately, make `TrimCache` (line 99) skip NULL entries in `g_meta`.",
+ "error": null
+}

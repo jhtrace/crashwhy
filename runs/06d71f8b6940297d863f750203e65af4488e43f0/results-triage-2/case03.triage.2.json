@@ -1,0 +1,54 @@
+{
+ "case": "case03",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 21.2,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "triage_threads",
+  "run_kd_command"
+ ],
+ "commands": [
+  "uf fabnet!LogEvent"
+ ],
+ "turns": 5,
+ "cost_usd": 0.0636003,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 10705,
+  "cache_read_input_tokens": 72863,
+  "output_tokens": 1347,
+  "output_tokens_details": {
+   "thinking_tokens": 142
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 10705,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 773,
+    "cache_read_input_tokens": 18415,
+    "cache_creation_input_tokens": 1372,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1372
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The system crashed with bugcheck 0xA (IRQL_NOT_LESS_OR_EQUAL). The faulting code is in our driver, fabnet.sys. The thread was at IRQL 2 (DISPATCH_LEVEL) and wrote to paged-pool memory that wasn't resident.\n\n- **Stack:** `fabnet!QueueWorker` (fabnet.c:138) calls `fabnet!DrainQueue` (fabnet.c:129). That calls `fabnet!LogEvent` (fabnet.c:116), which calls `nt!ExAllocatePoolWithTag`. That reaches `nt!ExAllocateHeapPool` and then the page fault.\n- **Lock held:** The triage output says `DrainQueue` takes the spin lock `g_queueLock` at fabnet.c:124 with `KeAcquireSpinLockRaiseToDpc`. It keeps the lock while calling `LogEvent` at fabnet.c:128. A held spin lock keeps the thread at DISPATCH_LEVEL. I didn't disassemble `DrainQueue` myself, so the lock-held part comes from the triage tool.\n- **Pool type:** The disassembly of `LogEvent` shows `ecx=1` (PagedPool) and a pool tag of \"FLog\". So it asks for paged pool at DISPATCH_LEVEL, which isn't allowed.\n- **Why it crashed this time:** The allocator touched pageable memory that wasn't resident. That fault can't be serviced at IRQL 2, so the system bugchecked.\n\nRoot cause: `fabnet!DrainQueue` holds the spin lock `g_queueLock` (IRQL 2) while calling `fabnet!LogEvent`, which allocates paged pool (`ExAllocatePoolWithTag` with pool type 1). The allocator then page-faulted at DISPATCH_LEVEL.\nFix here: In fabnet.c, change `LogEvent` (line 116) to allocate non-paged pool, for example `ExAllocatePool2(POOL_FLAG_NON_PAGED, 0x80, 'goLF')`. Or change `DrainQueue` (lines 124\u2013129) to copy what it needs and release `g_queueLock` before calling `LogEvent`.",
+ "error": null
+}

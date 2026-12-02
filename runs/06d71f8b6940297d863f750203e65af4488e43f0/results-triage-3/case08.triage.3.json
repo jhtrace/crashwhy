@@ -1,0 +1,54 @@
+{
+ "case": "case08",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 27.6,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "triage_threads"
+ ],
+ "commands": [
+  "u fabnet!TrimCache fabnet!TrimCache+0x30; dv /V; lm m fabnet"
+ ],
+ "turns": 5,
+ "cost_usd": 0.0674623,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 12384,
+  "cache_read_input_tokens": 55563,
+  "output_tokens": 1235,
+  "output_tokens_details": {
+   "thinking_tokens": 63
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 12384,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 751,
+    "cache_read_input_tokens": 19612,
+    "cache_creation_input_tokens": 1853,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1853
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The system bugchecked with PAGE_FAULT_IN_NONPAGED_AREA (0x50) about 35 seconds after boot. The cause is pool corruption in fabnet.sys, our own driver.\n\n- **Where it crashed:** The `CacheJanitor` system thread called `fabnet!TrimCache` (fabnet.c:99). That function frees a block from `g_meta` (tag 'FMet') with `ExFreePoolWithTag`.\n- **Why the free faulted:** The 16-byte pool header in front of the block had been overwritten. It held text instead of a valid header. `ExFreeHeapPool` followed that bad data to an invalid address and faulted. The free is only where the damage was found.\n- **What did the overwriting:** The text is `FABNET-RX-FRAME:SENSOR-0042-TEMPERATURE-READING-21.5C-OK-...` (`fabnet!g_banner`). It is 78 bytes with its terminator, but the block in front of the freed one is only 0x40 (64) bytes. So the copy runs 14 bytes past the end and into the next block's header.\n- **Where the copy comes from:** `fabnet!ReceiveThread` (fabnet.c:89) passes `g_banner` to `fabnet!BuildFrame`. I didn't read `BuildFrame` itself. The triage points to it as the copy that isn't bounded by the block size.\n- **Not the cause:** No third-party driver is involved.\n\nTo confirm, run the driver with Driver Verifier special pool enabled. It should stop at the overrunning write.\n\nRoot cause: `fabnet!BuildFrame`, called from `fabnet!ReceiveThread` (fabnet.c:89), copies the 78-byte `g_banner` text into a 0x40-byte pool block without a bounds check. The 14-byte overrun destroys the next block's pool header, and `fabnet!TrimCache` (fabnet.c:99) faults when it frees that block.\nFix here: In `BuildFrame` (called from `ReceiveThread`, fabnet.c:89), limit the copy to the block size, or allocate a block large enough for the longest text. Don't change the `ExFreePoolWithTag` call in `TrimCache`.",
+ "error": null
+}

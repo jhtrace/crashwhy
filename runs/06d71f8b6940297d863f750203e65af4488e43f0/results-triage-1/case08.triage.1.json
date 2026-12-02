@@ -1,0 +1,60 @@
+{
+ "case": "case08",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 41.6,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "close_kd_session"
+ ],
+ "commands": [
+  "uf fabnet!TrimCache; ln fabnet!CacheJanitor; dv /V",
+  "dq fabnet!g_meta L40",
+  "!pool ffffc002423173c0; dq ffffc002423173b0 L8; !pool ffffc00242317460",
+  "dc ffffc00242317340 L28; uf fabnet!CacheJanitor; x fabnet!*"
+ ],
+ "turns": 8,
+ "cost_usd": 0.1340895,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 21117,
+  "cache_read_input_tokens": 151155,
+  "output_tokens": 3447,
+  "output_tokens_details": {
+   "thinking_tokens": 735
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 21117,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 743,
+    "cache_read_input_tokens": 28761,
+    "cache_creation_input_tokens": 1436,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1436
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a pool overrun in our own driver, fabnet.sys.\n\nI read the dump with the kernel debugger. The code-level details of the copy come from the dump and symbols, not from source. I did not disassemble `BuildFrame` or `ReceiveThread`, so naming them as the writer is an inference.\n\n**What the dump shows**\n- **Bugcheck:** `PAGE_FAULT_IN_NONPAGED_AREA` (0x50). It was raised inside `nt!ExFreeHeapPool` on the `fabnet!CacheJanitor` system thread, 35 seconds after boot.\n- **Stack:** `CacheJanitor` \u2192 `TrimCache+0x2e` \u2192 `ExFreePoolWithTag`. `TrimCache` frees every pointer in `g_meta[]` with no NULL check.\n- **Corrupt header:** `g_banner` is 78 characters plus a NUL. Its text sits inside a 0x50-byte block (64 usable bytes after the pool header), and an ASCII `0000\u2026` tail lies where the next block's pool header should be.\n- **Why it faulted:** The free read that damaged header and chased a bogus pointer.\n\n**What I didn't confirm:** which array entry was being freed when it faulted.\n\n**What to change**\n- Find the code that copies `g_banner` into the 64-byte-usable blocks and size the allocation for the full string plus NUL. Alternatively, use a bounded copy such as `RtlStringCbCopyA` with the real buffer size.\n- Run Driver Verifier special pool on fabnet.sys. That makes the overrun crash at the faulting write instead of at a later free.\n- Add a NULL check before the free in `TrimCache`.\n\nRoot cause: fabnet.sys copies the 79-byte frame banner (`g_banner`) into a 64-byte-usable pool block. That corrupts the next block's pool header, and `TrimCache` then faults when it frees that block.\nFix here: fabnet.sys, in the code that builds the frame buffers from `g_banner` (probably `BuildFrame` or `ReceiveThread`). Size the buffer for the whole string, or use a bounded copy. Add a NULL check in `TrimCache`.",
+ "error": null
+}

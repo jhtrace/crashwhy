@@ -1,0 +1,63 @@
+{
+ "case": "case10",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 34.9,
+ "tool_calls": 8,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "u contosoflt!Flt_Inspect L8; ub fabnet!InspectRing+0x22 L10; u fabnet!InspectRing L12; lmv m contosoflt",
+  "dq fabnet!g_ring L1; dd fabnet!g_ringsize L2; x fabnet!g_*; !pool poi(fabnet!g_ring)",
+  "x fabnet!g_*; u fabnet!Inspector L8; !pte ffff9781d55b4000; !pool ffff9781d55b3000",
+  "x fabnet!*; r rcx,rdx",
+  "u fabnet!MapRing L22; u fabnet!ResetRing L10; u fabnet!DriverEntry+290 L24",
+  "u fabnet!Housekeeping L14; u fabnet!Flt_Inspect L4"
+ ],
+ "turns": 9,
+ "cost_usd": 0.1245678,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 20879,
+  "cache_read_input_tokens": 164318,
+  "output_tokens": 2458,
+  "output_tokens_details": {
+   "thinking_tokens": 384
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 20879,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1039,
+    "cache_read_input_tokens": 28897,
+    "cache_creation_input_tokens": 1062,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1062
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The bugcheck is a use-after-free in our own driver, fabnet.sys. The third-party driver contosoflt.sys only crashed because we handed it a bad pointer.\n\n**What crashed**\n- The bugcheck is 0x50, PAGE_FAULT_IN_NONPAGED_AREA. It was a read of `ffff9781d55b4000`, which is not present in memory.\n- The crash site is `contosoflt!Flt_Inspect+0x10`. It is a byte-hash loop (`movzx eax,[rcx]`) that reads the buffer it was given.\n- The call chain is `fabnet!Inspector` \u2192 `fabnet!InspectRing+0x22` \u2192 `contosoflt!Flt_Inspect`.\n- `InspectRing` calls it with `rcx = fabnet!g_ring` and `edx = 0x4000`. The buffer pointer comes from fabnet, and so does the length.\n\n**Where the bad pointer comes from**\n- `fabnet!MapRing` allocates the ring with `MmAllocatePagesForMdlEx`. It maps it with `MmMapLockedPagesSpecifyCache` and stores the result in `g_ring`, with the MDL in `g_ringMdl`.\n- `fabnet!Housekeeping` sleeps and then calls `fabnet!ResetRing`. `ResetRing` calls `MmUnmapLockedPages(g_ring)`, then `MmFreePagesFromMdl`, then `ExFreePoolWithTag(g_ringMdl)`.\n- `ResetRing` never sets `g_ring` or `g_ringMdl` to NULL, and it takes no lock shared with `Inspector`.\n- `Inspector` loops forever, calling `InspectRing` and sleeping. It reads `g_ring` without any synchronization.\n- Once `Housekeeping` unmaps the ring, the `Inspector` thread keeps using the stale `g_ring` pointer. The system had been up only about 39 seconds.\n\n**What I couldn't confirm**\nThe dump doesn't include the data pages, so I couldn't read the live value of `g_ring`. The unmap-then-use race is inferred from the disassembly and the stack, not read from memory.\n\nRoot cause: fabnet.sys has a use-after-free race. `Housekeeping` \u2192 `ResetRing` unmaps and frees the ring buffer (`g_ring`/`g_ringMdl`) without clearing the globals or synchronizing. `Inspector` \u2192 `InspectRing` then passes the stale `g_ring`, with length 0x4000, to `contosoflt!Flt_Inspect`, which faults reading the unmapped page.\nFix here: in fabnet's `ResetRing` (called from `Housekeeping`) and `InspectRing`/`Inspector`. Protect the ring with a lock or rundown reference. NULL out `g_ring` and `g_ringMdl` under that lock when freeing. Have `InspectRing` skip the call when `g_ring` is NULL. Stop or wait for the `Inspector` thread before calling `ResetRing`.",
+ "error": null
+}
