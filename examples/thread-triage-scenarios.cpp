@@ -146,14 +146,14 @@ static void StartBackground(int total)
 
 // --- crashes ----------------------------------------------------------------------
 
-struct Session {
-    virtual ~Session() = default;
+struct UserSession {
+    virtual ~UserSession() = default;
     virtual void Close() { closed = true; }
     int id = 7;
     bool closed = false;
 };
 
-static Session* g_session;
+static UserSession* g_userSession;
 
 static __declspec(noinline) void NotifyClosed(Session* session)
 {
@@ -584,7 +584,7 @@ static Session* g_session;
 
 static __declspec(noinline) void CloseSession()
 {
-    delete g_session;  // the pointer is not cleared
+    delete g_userSession;  // the pointer is not cleared
 }
 
 static DWORD WINAPI SessionCleanup(void*)
@@ -596,7 +596,7 @@ static DWORD WINAPI SessionCleanup(void*)
 
 static __declspec(noinline) int TouchSession()
 {
-    return g_session->Touch();
+    return g_userSession->Touch();
 }
 
 static DWORD WINAPI SessionWorker(void*)
@@ -718,15 +718,15 @@ int main(int argc, char** argv)
         Spawn(Housekeeping);
     }
     else if (s == "uafgone") {
-        g_session = new Session();
+        g_userSession = new UserSession();
         Spawn(SessionCleanup);
         Spawn(SessionWorker);
         Sleep(200);
         // Other work reuses the freed memory, the way a busy service would.
         std::vector<char*> reuse;
         for (int i = 0; i < 64; ++i) {
-            char* text = new char[sizeof(Session)];
-            memset(text, 'R', sizeof(Session));
+            char* text = new char[sizeof(UserSession)];
+            memset(text, 'R', sizeof(UserSession));
             reuse.push_back(text);
         }
     }

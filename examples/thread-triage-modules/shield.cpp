@@ -3,6 +3,7 @@
 // to its own filter, and the filter dereferences a policy it never loaded.
 #include <windows.h>
 #include <wchar.h>
+#include <string.h>
 
 struct Policy { wchar_t blockedPrefix[64]; };
 static Policy* g_policy;  // loaded from the product's service, which is not running
