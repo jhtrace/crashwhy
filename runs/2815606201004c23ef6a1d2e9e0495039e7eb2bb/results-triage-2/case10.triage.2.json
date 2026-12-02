@@ -1,0 +1,53 @@
+{
+ "case": "case10",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 18.8,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command"
+ ],
+ "commands": [
+  "dq fabnet!g_ring L1; !pte ffff9781`d55b4000; uf fabnet!InspectRing"
+ ],
+ "turns": 4,
+ "cost_usd": 0.0518572,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 8868,
+  "cache_read_input_tokens": 53152,
+  "output_tokens": 1105,
+  "output_tokens_details": {
+   "thinking_tokens": 45
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8868,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 699,
+    "cache_read_input_tokens": 17201,
+    "cache_creation_input_tokens": 748,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 748
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-unmap in our own driver, fabnet.sys. The other vendor's driver is only where the fault landed.\n\n- **Bugcheck:** 0x50 (PAGE_FAULT_IN_NONPAGED_AREA). It was a read of `ffff9781\\`d55b4000`, 39 seconds after boot.\n- **Faulting code:** `contosoflt!Flt_Inspect+0x10` (the other vendor's driver) was called from `fabnet!InspectRing+0x22`, which runs on the `fabnet!Inspector` system thread.\n- **Where the bad address came from:** `fabnet!InspectRing` loads `fabnet!g_ring` into RCX. It passes that to `Flt_Inspect` with a length of 0x4000. contosoflt just reads the buffer it was given.\n- **Why the address is bad:** `fabnet!ResetRing` (fabnet.c:218) unmaps `g_ring` with `MmUnmapLockedPages` and never clears the pointer. `InspectRing` (fabnet.c:225) then reads the stale pointer. The memory is gone, so the read faults.\n\nMy own `!pte` check failed with a debugger extension error, and `g_ring` shows as unreadable in this minidump. So the unmapped state comes from the triage output and the code path, not from a direct page-table check. The disassembly does confirm that `InspectRing` passes `g_ring` straight through with no check.\n\nRoot cause: `fabnet!ResetRing` unmaps `g_ring` and leaves the pointer set. The `fabnet!Inspector` thread (`InspectRing`) then passes that stale address to `contosoflt!Flt_Inspect`, which faults reading it.\nFix here: in `fabnet!ResetRing` (fabnet.c:218), set `g_ring` to NULL after `MmUnmapLockedPages`. Also have `InspectRing` (fabnet.c:225) check for NULL before calling. Put a lock around both, or stop the Inspector thread before the unmap. Don't change contosoflt.",
+ "error": null
+}

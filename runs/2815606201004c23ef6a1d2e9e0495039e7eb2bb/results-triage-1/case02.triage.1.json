@@ -1,0 +1,53 @@
+{
+ "case": "case02",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 23.1,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command"
+ ],
+ "commands": [
+  "uf fabnet!InspectRing; uf fabnet!ResetRing; dq fabnet!g_ring l1"
+ ],
+ "turns": 4,
+ "cost_usd": 0.0686792,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 12563,
+  "cache_read_input_tokens": 56572,
+  "output_tokens": 1275,
+  "output_tokens_details": {
+   "thinking_tokens": 54
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 12563,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 848,
+    "cache_read_input_tokens": 20342,
+    "cache_creation_input_tokens": 1302,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1302
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The system crashed with bugcheck 0x50 (PAGE_FAULT_IN_NONPAGED_AREA) 39 seconds after boot. A system thread in fabnet.sys read freed memory.\n\n- **Crash site:** `contosoflt!Flt_Inspect+0x10` ran `movzx eax,byte ptr [rcx]` with `rcx` = `ffff9781'd55b4000`. That address is not mapped.\n- **Where the address came from:** the stack runs `fabnet!Inspector`, then `fabnet!InspectRing`, then `contosoflt!Flt_Inspect`. `InspectRing` loads `rcx` from `fabnet!g_ring` and passes it with a length of 0x4000. `g_ring` still holds exactly the faulting address, `ffff9781'd55b4000`.\n- **How it went stale:** `fabnet!ResetRing` passes `g_ring` to `MmUnmapLockedPages`, then calls `MmFreePagesFromMdl` and `ExFreePoolWithTag` on the MDL. It never clears `g_ring`, so the unmapped address stays in the global. `InspectRing` reads that global with no check and no lock.\n- **Why contosoflt isn't at fault:** it is another vendor's driver and had no PDB. It only read the buffer it was given.\n\nI confirmed this by disassembling `InspectRing` and `ResetRing` and dumping `g_ring`. I did not check the PTE myself; the \"not valid\" result for that address came from the automated triage.\n\n**Fix:** in `ResetRing`, set `g_ring` to NULL before unmapping, using an interlocked exchange or the lock `InspectRing` uses. In `InspectRing`, read `g_ring` once under that same lock and skip the call if it is NULL. Alternatively, stop the `Inspector` thread before `ResetRing` runs. The stack shows `Inspector` as a system thread, so the two likely run concurrently.\n\nRoot cause: `fabnet!ResetRing` unmaps and frees the ring buffer but leaves the global `fabnet!g_ring` pointing at it. `fabnet!InspectRing` then passes that stale address to `contosoflt!Flt_Inspect`, which faults reading it.\nFix here: fabnet.c. In `ResetRing` (around line 218), clear `g_ring` and synchronize with `InspectRing`. In `InspectRing` (around line 225), check `g_ring` under the same lock before calling `contosoflt`.",
+ "error": null
+}

@@ -1,0 +1,53 @@
+{
+ "case": "case10",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 23.6,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command"
+ ],
+ "commands": [
+  "uf fabnet!InspectRing; dq fabnet!g_ring L1; !pte ffff9781`d55b4000"
+ ],
+ "turns": 4,
+ "cost_usd": 0.051390899999999996,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 8859,
+  "cache_read_input_tokens": 53149,
+  "output_tokens": 1062,
+  "output_tokens_details": {
+   "thinking_tokens": 40
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8859,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 663,
+    "cache_read_input_tokens": 17198,
+    "cache_creation_input_tokens": 742,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 742
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The dump shows a bugcheck 0x50 (PAGE_FAULT_IN_NONPAGED_AREA). It came from a stale pointer that our driver passed to another vendor's driver.\n\n**Evidence**\n- `contosoflt!Flt_Inspect+0x10` faulted on a read of `ffff9781d55b4000`. contosoflt is the other vendor's driver and has no PDB.\n- The call chain is `fabnet!Inspector` \u2192 `fabnet!InspectRing` \u2192 `contosoflt!Flt_Inspect`.\n- The disassembly of `fabnet!InspectRing` confirms the pointer's origin. It loads `fabnet!g_ring` into `rcx` and calls `Flt_Inspect` with it and a length of 0x4000.\n- The triage shows `fabnet!ResetRing` (fabnet.c:218) passes `g_ring` to `MmUnmapLockedPages` and never clears it. So the inspector thread keeps handing out the unmapped address.\n- I did not check this part myself. The memory read at `g_ring` failed (`????????`), and `!pte` crashed with an extension exception.\n- The system had been up only about 39 seconds, so this is a race that shows up soon after load.\n\ncontosoflt only read the buffer it was given, so the fault is not in its code.\n\nRoot cause: `fabnet!ResetRing` unmaps the ring (`g_ring`) but leaves the pointer set. `fabnet!InspectRing` on the inspector thread then passes the dangling pointer to `contosoflt!Flt_Inspect`, which faults reading the unmapped page.\n\nFix here: `fabnet!ResetRing` and `fabnet!InspectRing` in fabnet.c (lines ~218 and ~225). Set `g_ring` to NULL when it is unmapped, and have `InspectRing` check it before calling contosoflt. Also synchronize the two with a lock, or stop the inspector thread before releasing the ring.",
+ "error": null
+}

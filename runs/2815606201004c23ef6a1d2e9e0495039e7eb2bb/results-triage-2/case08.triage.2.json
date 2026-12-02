@@ -1,0 +1,53 @@
+{
+ "case": "case08",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 27.6,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command"
+ ],
+ "commands": [
+  "db ffffc00242317370 L60; uf fabnet!BuildFrame"
+ ],
+ "turns": 4,
+ "cost_usd": 0.09267020000000001,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 18708,
+  "cache_read_input_tokens": 56982,
+  "output_tokens": 1212,
+  "output_tokens_details": {
+   "thinking_tokens": 41
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 18708,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 811,
+    "cache_read_input_tokens": 20752,
+    "cache_creation_input_tokens": 7037,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 7037
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The dump shows a pool overrun in our own driver, fabnet.sys. `BuildFrame` copies a string into a pool block without checking the block's size, and the overflow wipes the next block's pool header.\n\n**What crashed:** bugcheck 0x50 (PAGE_FAULT_IN_NONPAGED_AREA), about 35 seconds after boot. The `CacheJanitor` system thread called `fabnet!TrimCache`, which called `ExFreePool`. `ExFreeHeapPool` then read an invalid address, `ffff80f9000019b0`.\n\n**Why the free faulted:**\n- `TrimCache` (fabnet.c:99) freed the block at `ffffc002423173c0`, the 'FMet' block reached through `g_meta`.\n- The 16-byte pool header in front of that block was zeroed text, not a valid header. `ExFreeHeapPool` followed bad values from it and faulted. The free only found the damage. It did not cause it.\n- The block just before it starts at `ffffc00242317370` and holds 0x40 bytes. Its contents are `FABNET-RX-FRAME:SENSOR-0042-TEMPERATURE-READING-21.5C-OK-0000000000000000\u2026`. That is 78 bytes with the terminator, 14 more than the block holds. The extra bytes overwrote the next block's header.\n- `fabnet!BuildFrame` does the copy. It calls `strlen` on the source string and passes `strlen+1` to `memcpy`. It never compares that length to the destination size. `ReceiveThread` (fabnet.c:89) passes `g_banner` as that source.\n- The triage output says every block of this kind overruns its neighbour.\n\nRoot cause: `fabnet!BuildFrame` copies `strlen(src)+1` bytes into a 0x40-byte pool block with no bounds check, so the 78-byte `g_banner` overruns it by 14 bytes. That corrupts the next block's pool header, and `TrimCache`'s `ExFreePool` then faults.\n\nFix here: in `fabnet!BuildFrame`, which is called from `ReceiveThread` at fabnet.c:89, cap the copy at the destination block's size (0x40 bytes). Or allocate the block for the longest string it will hold. Run the driver under Driver Verifier with special pool to confirm no other overruns remain. Nothing needs to change in `TrimCache`.",
+ "error": null
+}

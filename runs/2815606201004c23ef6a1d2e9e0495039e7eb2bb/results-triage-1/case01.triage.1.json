@@ -1,0 +1,53 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 26.9,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command"
+ ],
+ "commands": [
+  "uf fabnet!DrainQueue; uf fabnet!LogEvent"
+ ],
+ "turns": 4,
+ "cost_usd": 0.0804013,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 15808,
+  "cache_read_input_tokens": 55993,
+  "output_tokens": 1155,
+  "output_tokens_details": {
+   "thinking_tokens": 168
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15808,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 612,
+    "cache_read_input_tokens": 21025,
+    "cache_creation_input_tokens": 2200,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2200
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The disassembly confirms it. `DrainQueue` takes `g_queueLock` with `KeAcquireSpinLockRaiseToDpc`, which raises IRQL to 2. While it holds the lock, it calls `LogEvent` (at `DrainQueue+0x26`). `LogEvent` calls `ExAllocatePoolWithTag(1, 0x80, 'FLog')`, and pool type 1 is **PagedPool**.\n\nThe bugcheck is `IRQL_NOT_LESS_OR_EQUAL` (0xA). The allocator touched paged pool at `ffff8280b76d5042` (a write) while at IRQL 2. The stack is `fabnet!QueueWorker` \u2192 `DrainQueue` \u2192 `LogEvent` \u2192 `ExAllocatePoolWithTag` \u2192 `ExAllocateHeapPool`. Only fabnet.sys is on the stack. The other frames are nt.\n\nI didn't find the cause of the unusual trap frame. `rdi` is 0 there, which doesn't match the faulting address.\n\nRoot cause: `fabnet!DrainQueue` holds the spin lock `g_queueLock`, so it runs at DISPATCH_LEVEL. In that state it calls `fabnet!LogEvent`, which allocates from paged pool (`ExAllocatePoolWithTag` with PagedPool). The paged pool access faulted at IRQL 2, which caused the bugcheck.\n\nFix here: in `fabnet.c`, change `LogEvent` (line 116) to allocate non-paged pool, for example `ExAllocatePool2(POOL_FLAG_NON_PAGED, 0x80, 'gLoF')`. Alternatively, in `DrainQueue` (lines 124\u2013129), release `g_queueLock` before calling `LogEvent`.",
+ "error": null
+}

@@ -1,0 +1,53 @@
+{
+ "case": "case07",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 18.7,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command"
+ ],
+ "commands": [
+  "!thread ffffc504eb6b6040; !thread ffffc504eb6b3040"
+ ],
+ "turns": 4,
+ "cost_usd": 0.083114,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 16407,
+  "cache_read_input_tokens": 58960,
+  "output_tokens": 1157,
+  "output_tokens_details": {
+   "thinking_tokens": 29
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 16407,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 765,
+    "cache_read_input_tokens": 22730,
+    "cache_creation_input_tokens": 2758,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2758
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The dump is a hang, not a crash. Someone sent an NMI to a machine that had stopped responding, and that NMI produced bugcheck 0x80 (NMI_HARDWARE_FAILURE). The status byte is 0x10, which has neither the parity-error bit nor the I/O-check bit set. No hardware reported a fault, and the CPU that took the NMI was idle. `!analyze` blames AuthenticAMD.sys, but that name is only the processor vendor string and the CPU isn't the cause.\n\nThe real problem is a deadlock between two of our own locks in fabnet.sys. I confirmed it from the stacks of both threads:\n- **`fabnet!StatsWorker`** (thread ffffc504eb6b6040) is stuck in `ExAcquireResourceExclusiveLite` from `fabnet!PublishStats+0x40` (fabnet.c:162). The triage output shows it already holds `g_statsLock` and is waiting for `g_routeLock`. I did not check lock ownership separately.\n- **`fabnet!RouteWorker`** (thread ffffc504eb6b3040) is stuck in the same call from `fabnet!UpdateRoutes+0x40` (fabnet.c:150). The triage output shows it already holds `g_routeLock` and is waiting for `g_statsLock`.\n- Both threads had been waiting about 3 seconds, and neither can proceed. The triage output says four more threads are queued behind them.\n\nRoot cause: fabnet.sys has a lock-order inversion (ABBA deadlock). `UpdateRoutes` (called from `RouteWorker`) holds `g_routeLock` and then takes `g_statsLock`. `PublishStats` (called from `StatsWorker`) holds `g_statsLock` and then takes `g_routeLock`. The system hung, and the NMI was only used to capture the dump.\n\nFix here: in fabnet.c, `UpdateRoutes` (line ~150) and `PublishStats` (line ~162). Make every path take `g_routeLock` and `g_statsLock` in the same fixed order, for example routeLock first and then statsLock. Alternatively, release one lock before taking the other, for example by copying the stats under `g_statsLock` and then publishing them under `g_routeLock`.",
+ "error": null
+}

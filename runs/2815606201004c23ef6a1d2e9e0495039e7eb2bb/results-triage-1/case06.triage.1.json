@@ -1,0 +1,53 @@
+{
+ "case": "case06",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 67.3,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command"
+ ],
+ "commands": [
+  "db ffffc002`42317370 L60; u fabnet!BuildFrame L30"
+ ],
+ "turns": 4,
+ "cost_usd": 0.05785900000000001,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 10218,
+  "cache_read_input_tokens": 53370,
+  "output_tokens": 1163,
+  "output_tokens_details": {
+   "thinking_tokens": 54
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 10218,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 760,
+    "cache_read_input_tokens": 17419,
+    "cache_creation_input_tokens": 1880,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1880
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`fabnet.sys` caused the crash: it overran a pool block and corrupted the next block's header. The bugcheck was 0x50 (PAGE_FAULT_IN_NONPAGED_AREA), 35 seconds after boot.\n\n- **Where it crashed:** the `CacheJanitor` system thread called `TrimCache`, at fabnet.c:98-99. That called `ExFreePool` on the block at `ffffc002'423173c0` (tag 'FMet', from `g_meta`). The free faulted inside `ExFreeHeapPool` while reading `ffff80f9000019b0`.\n- **Why the free faulted:** the 16-byte pool header in front of that block was overwritten with text and zeros instead of its tag. The free followed bad pointers from that header.\n- **What overwrote it:** the block in front, at `ffffc002'42317370`, is only 0x40 bytes. It holds the 78-byte string `FABNET-RX-FRAME:SENSOR-0042-TEMPERATURE-READING-21.5C-OK-0000...`, which is 14 bytes more than the block holds. I dumped the memory and saw the text run straight into the next block's header.\n- **Which code does it:** `ReceiveThread` (fabnet.c:89) passes `g_banner` to `BuildFrame`. `BuildFrame` disassembles to `strlen(src)+1` followed by `memcpy`, with no check against the destination size. The earlier blocks carry the same text in their headers, so every block of this kind overruns its neighbour.\n\n`TrimCache` is only where the damage was found. To confirm the fix, run Driver Verifier with special pool on `fabnet.sys`. It stops at the overrunning write itself.\n\nRoot cause: `fabnet!BuildFrame` copies the banner string (78 bytes) into a 0x40-byte pool block using `strlen+1` with no bound. This overwrites the next block's pool header, and `TrimCache`'s `ExFreePool` then faults on that corrupted header.\nFix here: `fabnet!BuildFrame`, the unbounded `memcpy` called from `ReceiveThread` at fabnet.c:89. Cap the copy at the block size (0x40), or allocate the buffer for the longest text.",
+ "error": null
+}

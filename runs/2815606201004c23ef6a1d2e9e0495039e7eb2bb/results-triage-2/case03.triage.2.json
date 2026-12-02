@@ -1,0 +1,53 @@
+{
+ "case": "case03",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 17.8,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command"
+ ],
+ "commands": [
+  "uf fabnet!LogEvent; uf fabnet!DrainQueue; !pool ffff8280b76d5042; .formats 676f4c46"
+ ],
+ "turns": 4,
+ "cost_usd": 0.0658243,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 12189,
+  "cache_read_input_tokens": 55183,
+  "output_tokens": 1153,
+  "output_tokens_details": {
+   "thinking_tokens": 120
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 12189,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 632,
+    "cache_read_input_tokens": 18211,
+    "cache_creation_input_tokens": 3059,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3059
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The disassembly confirms the cause: `DrainQueue` calls `LogEvent` while it holds a spin lock, and `LogEvent` allocates paged pool.\n\n- `fabnet!DrainQueue` calls `KeAcquireSpinLockRaiseToDpc` on `g_queueLock`. That raises IRQL to 2 (DISPATCH_LEVEL).\n- It then calls `fabnet!LogEvent` with the lock still held, when the queue is empty (`g_queue` points to itself). The lock is only released after `LogEvent` returns, through `KeReleaseSpinLock`.\n- `LogEvent` calls `ExAllocatePoolWithTag(1, 0x80, 'FLog')`. Pool type 1 is `PagedPool`.\n- The paged-pool allocator touched pageable memory (`ffff8280b76d5042`) at IRQL 2. That raised bugcheck 0xA (IRQL_NOT_LESS_OR_EQUAL), with a write access. The machine crashed 56 seconds after boot.\n\nRoot cause: `fabnet!DrainQueue` (fabnet.c:124-129) holds the spin lock `g_queueLock`, which raises IRQL to DISPATCH_LEVEL, and calls `fabnet!LogEvent`. `LogEvent` (fabnet.c:116) allocates paged pool with `ExAllocatePoolWithTag(PagedPool, ...)`, and paged pool can't be touched at DISPATCH_LEVEL.\nFix here: In `fabnet!LogEvent`, change the allocation to non-paged pool, for example `ExAllocatePool2(POOL_FLAG_NON_PAGED, 0x80, 'goLF')`. Or in `fabnet!DrainQueue`, release `g_queueLock` before calling `LogEvent`.",
+ "error": null
+}

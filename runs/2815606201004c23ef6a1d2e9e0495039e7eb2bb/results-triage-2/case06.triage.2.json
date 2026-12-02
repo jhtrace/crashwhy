@@ -1,0 +1,53 @@
+{
+ "case": "case06",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 57.9,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command"
+ ],
+ "commands": [
+  "uf fabnet!BuildFrame"
+ ],
+ "turns": 4,
+ "cost_usd": 0.0777418,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 15285,
+  "cache_read_input_tokens": 53918,
+  "output_tokens": 1119,
+  "output_tokens_details": {
+   "thinking_tokens": 43
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15285,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 731,
+    "cache_read_input_tokens": 17688,
+    "cache_creation_input_tokens": 6678,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 6678
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The dump shows a pool overrun in fabnet.sys. `BuildFrame` copies a string into a pool block without checking the block's size.\n\n- **Crash:** Bugcheck 0x50 (PAGE_FAULT_IN_NONPAGED_AREA). The fault happened inside `nt!ExFreeHeapPool`, called from `fabnet!TrimCache` (fabnet.c:99), which `fabnet!CacheJanitor` runs.\n- **Damaged block:** `TrimCache` frees a block with tag 'FMet' (from `g_meta`) at ffffc002\\`423173c0. The 16-byte pool header in front of that block holds ASCII text instead of a valid header. The free follows bad pointers and faults, so the free only exposed the damage.\n- **Overrun:** The block in front of it starts at ffffc002\\`42317370 and is 0x40 bytes. It holds the 78-byte string `FABNET-RX-FRAME:SENSOR-0042-...` (`g_banner`), which is 14 bytes past its end. Its own header is also text, so the block before it was overrun the same way. Every block of this kind overruns its neighbour.\n- **Source of the write:** `fabnet!ReceiveThread` (fabnet.c:89) passes `g_banner` to `fabnet!BuildFrame`. `BuildFrame` calls `strlen(src)`, adds 1, and passes that as the length to `memcpy`. It never compares that length with the destination block's size.\n\nRoot cause: `fabnet!BuildFrame` copies `strlen(src)+1` bytes of `g_banner` into a 0x40-byte pool block with no bounds check. The 78-byte string overruns into the next block's pool header, and the later `ExFreePool` in `TrimCache` faults on that damaged header.\n\nFix here: `fabnet!BuildFrame`, called from `ReceiveThread` at fabnet.c:89. Limit the copy to the destination block's size (0x40 bytes), or allocate for the longest string (at least 78 bytes). Driver Verifier with special pool on fabnet.sys will stop at the overrunning write itself if you want to confirm.",
+ "error": null
+}

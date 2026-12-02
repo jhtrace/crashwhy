@@ -1,0 +1,53 @@
+{
+ "case": "case02",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 18.5,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command"
+ ],
+ "commands": [
+  "dq fabnet!g_ring L1; !pte ffff9781`d55b4000; uf fabnet!InspectRing"
+ ],
+ "turns": 4,
+ "cost_usd": 0.0686052,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 12870,
+  "cache_read_input_tokens": 58052,
+  "output_tokens": 1130,
+  "output_tokens_details": {
+   "thinking_tokens": 49
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 12870,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 690,
+    "cache_read_input_tokens": 21080,
+    "cache_creation_input_tokens": 871,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 871
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The bugcheck is 0x50 (PAGE_FAULT_IN_NONPAGED_AREA). It's a use-after-unmap in our driver, fabnet.sys. The crash shows up in the other vendor's driver, contosoflt.sys.\n\n- **Where it faulted:** `contosoflt!Flt_Inspect+0x10` ran `movzx eax, byte ptr [rcx]` with `rcx = ffff9781d55b4000`. That address isn't mapped. `!pte` shows the PTE is 0, so it's not valid.\n- **Who passed the address:** `fabnet!InspectRing` loaded `fabnet!g_ring` from memory and passed it as argument 1 (`rcx`), with a length of 0x4000. The call came from the `fabnet!Inspector` system thread. `g_ring` still holds `ffff9781d55b4000`, so it is a stale pointer.\n- **How it went stale:** `fabnet!ResetRing` (fabnet.c:218) passes `g_ring` to `MmUnmapLockedPages` and never clears it. `fabnet!MapRing` (fabnet.c:214) is where it gets set. The Inspector thread keeps using the old address after the unmap.\n- **Not contosoflt's fault:** contosoflt only read the buffer it was given. I didn't have its PDB, so that is based on the stack and registers.\n\nRoot cause: `fabnet!ResetRing` unmaps the ring buffer but leaves `fabnet!g_ring` pointing at it. `fabnet!InspectRing`, running on the Inspector thread, then passes that dangling pointer to `contosoflt!Flt_Inspect`, which faults reading it.\nFix here: in fabnet.sys, set `g_ring` to NULL when `ResetRing` unmaps it. Have `InspectRing` check for NULL before calling contosoflt. Also synchronize `ResetRing` with the Inspector thread, with a lock or by stopping the thread before the unmap, so the pointer can't be used mid-release.",
+ "error": null
+}

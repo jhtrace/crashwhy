@@ -1,0 +1,53 @@
+{
+ "case": "case02",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 18.8,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command"
+ ],
+ "commands": [
+  "dq fabnet!g_ring L1; !pte ffff9781`d55b4000; uf fabnet!InspectRing; uf fabnet!ResetRing"
+ ],
+ "turns": 4,
+ "cost_usd": 0.068605,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 12762,
+  "cache_read_input_tokens": 56570,
+  "output_tokens": 1188,
+  "output_tokens_details": {
+   "thinking_tokens": 33
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 12762,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 768,
+    "cache_read_input_tokens": 20340,
+    "cache_creation_input_tokens": 1503,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1503
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The system crashed with bugcheck 0x50 (PAGE_FAULT_IN_NONPAGED_AREA). The bug is in our driver, fabnet.sys, even though the faulting instruction is in contosoflt.sys.\n\n**What happened**\n- `contosoflt!Flt_Inspect+0x10` read address `ffff9781d55b4000` and faulted. `!pte` shows the PTE is zero, so the page is not mapped.\n- The call came from our own system thread: `fabnet!Inspector` \u2192 `fabnet!InspectRing` \u2192 `contosoflt!Flt_Inspect`.\n- `InspectRing` loads `fabnet!g_ring` and passes it to contosoflt as argument 1, with a length of 0x4000. `g_ring` still holds `ffff9781d55b4000`, which is the address that faulted.\n- `fabnet!ResetRing` passes `g_ring` to `MmUnmapLockedPages`. It then frees the MDL's pages and the MDL itself. It never sets `g_ring` or `g_ringMdl` to NULL.\n- So `g_ring` is left pointing at an unmapped range. The `Inspector` thread keeps using it without any check or lock, and contosoflt just reads the address it was given.\n\n**Fix**\n- In `ResetRing`, clear `g_ring` and `g_ringMdl` before or as you unmap and free.\n- Synchronize `InspectRing` with `ResetRing`. Either hold a lock or reference count across the call into contosoflt, or stop the `Inspector` thread before resetting.\n- `InspectRing` should also check `g_ring` for NULL before calling out.\n- Nothing needs changing in contosoflt.\n\nRoot cause: `fabnet!ResetRing` unmaps and frees the ring buffer but leaves `fabnet!g_ring` pointing at it. The `fabnet!Inspector` thread then passes that stale pointer to `contosoflt!Flt_Inspect`, which faults reading unmapped memory.\nFix here: `fabnet!ResetRing` and `fabnet!InspectRing` in fabnet.c (around lines 218\u2013228). Clear `g_ring` and `g_ringMdl` on release, and synchronize the two functions or stop the Inspector thread first.",
+ "error": null
+}
