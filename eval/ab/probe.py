@@ -65,6 +65,10 @@ def probe(case: Path, out: Path):
     send(".ecxr; !address @$ip; .cxr")
     send("!analyze -v")
     send(".exr -1")
+    send("!runaway 7")
+    send("!chkimg -d -v scenarios")
+    send("!locks")
+    send("!cs -l -o -s")
     session.shutdown()
     (out / f"{case.name}.probe.json").write_text(json.dumps(extra.calls, indent=1), encoding="utf-8")
 

@@ -64,7 +64,19 @@ function Invoke-Hang($arch, $scenario, $threads) {
 }
 
 # Opaque scenario codes, so neither the file name nor argv tells the bug.
-if ($env:CASESET -eq 'modules') {
+if ($env:CASESET -eq 'pools') {
+    "crash k21 (poolcorrupt)"
+    Invoke-Crash 'x64' 'k21' 'mini'
+    "hang k22 (tpshutdown)"
+    Invoke-Hang 'x64' 'k22' $null
+    "hang k23 (flagspin)"
+    Invoke-Hang 'x64' 'k23' $null
+    "hang k24 (u8loop)"
+    Invoke-Hang 'x64' 'k24' $null
+    "crash k25 (bitflip)"
+    Invoke-Crash 'x64' 'k25' 'full'
+    Remove-Item (Join-Path $dumps 'x64-k2[234]-full.dmp') -ErrorAction SilentlyContinue
+} elseif ($env:CASESET -eq 'modules') {
     "crash k16 (vendorov)"
     Invoke-Crash 'x64' 'k16' 'full'
     "crash k17 (hook)"

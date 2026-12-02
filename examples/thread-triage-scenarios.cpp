@@ -48,6 +48,20 @@
 //              uploader hands the stale pointer to the codec, which crashes reading it
 //   uafgone    a cleanup thread deletes the session and exits without clearing the
 //              pointer; the memory is reused, and a worker later calls through it
+//
+// Pools and runaway CPU: the place that shows the symptom is far from the bug, or
+// there is no bug in the code at all.
+//
+//   poolcorrupt  an order is written to after it went back to a free-list pool; the
+//                write lands on the free-list link, and intake crashes allocating later
+//   tpshutdown   shutdown holds the job lock while it waits for the thread pool's job
+//                callbacks; the running callback waits for that lock (hang)
+//   flagspin     workers busy-wait for a ready flag; the loader failed and returned
+//                without setting it or reporting (100% CPU, hang)
+//   u8loop       an index pass counts with an 8-bit counter up to 300, so it never
+//                ends (100% CPU, hang)
+//   bitflip      one bit of the code in memory differs from the file (bad RAM or a
+//                patch), and a correct function jumps into nowhere: not a code bug
 
 #include <windows.h>
 
@@ -605,6 +619,167 @@ static DWORD WINAPI SessionWorker(void*)
     return TouchSession();
 }
 
+struct Order {
+    unsigned long long state;  // the pool keeps its free-list link here while free
+    unsigned long long id;
+    char item[48];
+};
+static const unsigned long long kOrderDone = 0x454E4F44;  // "DONE"
+static CRITICAL_SECTION g_poolLock;
+static Order* g_poolHead;
+static Order g_orderSlots[64];
+
+static __declspec(noinline) Order* AcquireOrder()
+{
+    EnterCriticalSection(&g_poolLock);
+    Order* o = g_poolHead;
+    g_poolHead = reinterpret_cast<Order*>(o->state);
+    LeaveCriticalSection(&g_poolLock);
+    o->state = 0;
+    return o;
+}
+
+static __declspec(noinline) void ReleaseOrder(Order* o)
+{
+    EnterCriticalSection(&g_poolLock);
+    o->state = reinterpret_cast<unsigned long long>(g_poolHead);
+    g_poolHead = o;
+    LeaveCriticalSection(&g_poolLock);
+}
+
+static __declspec(noinline) void FinishOrder(Order* o)
+{
+    ReleaseOrder(o);
+    o->state = kOrderDone;  // written after the order went back to the pool
+}
+
+static DWORD WINAPI OrderWorker(void*)
+{
+    Order* o = AcquireOrder();
+    o->id = 1001;
+    strcpy_s(o->item, "widget");
+    FinishOrder(o);
+    return 0;
+}
+
+static DWORD WINAPI OrderIntake(void*)
+{
+    Sleep(300);
+    for (unsigned long long id = 2000;; ++id) {
+        Order* o = AcquireOrder();
+        o->id = id;
+        Sleep(10);
+    }
+}
+
+static CRITICAL_SECTION g_jobLock;
+static PTP_WORK g_jobWork;
+static volatile LONG g_jobsDone;
+
+static void CALLBACK ProcessJob(PTP_CALLBACK_INSTANCE, void*, PTP_WORK)
+{
+    Sleep(200);
+    EnterCriticalSection(&g_jobLock);
+    ++g_jobsDone;
+    LeaveCriticalSection(&g_jobLock);
+}
+
+static __declspec(noinline) void StopJobs()
+{
+    EnterCriticalSection(&g_jobLock);
+    WaitForThreadpoolWorkCallbacks(g_jobWork, FALSE);  // waits while holding the lock
+    CloseThreadpoolWork(g_jobWork);
+    LeaveCriticalSection(&g_jobLock);
+}
+
+static volatile bool g_catalogReady;
+static volatile long g_prices;
+
+static __declspec(noinline) bool LoadCatalog()
+{
+    HANDLE f = CreateFileW(L"catalog.dat", GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return false;  // neither sets the flag nor tells anyone
+    CloseHandle(f);
+    g_catalogReady = true;
+    return true;
+}
+
+static DWORD WINAPI CatalogLoader(void*)
+{
+    LoadCatalog();
+    return 0;
+}
+
+static __declspec(noinline) void WaitForCatalog()
+{
+    while (!g_catalogReady)
+        YieldProcessor();
+}
+
+static DWORD WINAPI PriceWorker(void*)
+{
+    WaitForCatalog();
+    InterlockedIncrement(&g_prices);
+    return 0;
+}
+
+static volatile int g_index[512];
+
+static __declspec(noinline) void CompactIndex(int count)
+{
+    for (unsigned char i = 0; i < count; ++i)
+        g_index[i] = g_index[i] / 2;
+}
+
+static DWORD WINAPI IndexMaintenance(void*)
+{
+    CompactIndex(300);
+    return 0;
+}
+
+static volatile int g_taxTable[8] = {5, 7, 10, 12, 15, 18, 20, 25};
+
+static __declspec(noinline) int RateFor(int bracket)
+{
+    return g_taxTable[bracket & 7];
+}
+
+static __declspec(noinline) int ComputeTax(int amount, int bracket)
+{
+    return amount * RateFor(bracket) / 100;
+}
+
+static volatile int g_taxTotal;
+
+static DWORD WINAPI Billing(void*)
+{
+    for (int i = 0;; ++i) {
+        g_taxTotal = g_taxTotal + ComputeTax(1000 + i, i);
+        Sleep(10);
+    }
+}
+
+// Stands in for a failing memory cell: one bit of a call's displacement in the
+// loaded code flips. The source and the file on disk stay correct.
+static void PrepareBilling()
+{
+    unsigned char* code = reinterpret_cast<unsigned char*>(&ComputeTax);
+    if (code[0] == 0xE9)  // incremental linking: follow the jump thunk
+        code += 5 + *reinterpret_cast<int*>(code + 1);
+    unsigned char* target = reinterpret_cast<unsigned char*>(&RateFor);
+    for (int i = 0; i < 64; ++i) {
+        if (code[i] == 0xE8 && code + i + 5 + *reinterpret_cast<int*>(code + i + 1) == target) {
+            DWORD old;
+            VirtualProtect(code + i + 3, 1, PAGE_EXECUTE_READWRITE, &old);
+            code[i + 3] ^= 0x40;
+            VirtualProtect(code + i + 3, 1, old, &old);
+            FlushInstructionCache(GetCurrentProcess(), code + i, 5);
+            return;
+        }
+    }
+}
+
 static void Ready()
 {
     printf("READY %lu\n", GetCurrentProcessId());
@@ -729,6 +904,35 @@ int main(int argc, char** argv)
             memset(text, 'R', sizeof(UserSession));
             reuse.push_back(text);
         }
+    }
+    else if (s == "poolcorrupt") {
+        InitializeCriticalSection(&g_poolLock);
+        for (auto& slot : g_orderSlots) ReleaseOrder(&slot);
+        Spawn(OrderWorker);
+        Spawn(OrderIntake);
+    }
+    else if (s == "tpshutdown") {
+        InitializeCriticalSection(&g_jobLock);
+        g_jobWork = CreateThreadpoolWork(ProcessJob, nullptr, nullptr);
+        SubmitThreadpoolWork(g_jobWork);
+        Sleep(50);
+        Ready();
+        StopJobs();
+    }
+    else if (s == "flagspin") {
+        Spawn(CatalogLoader);
+        for (int i = 0; i < 3; ++i) Spawn(PriceWorker);
+        Sleep(1500);
+        Ready();
+    }
+    else if (s == "u8loop") {
+        Spawn(IndexMaintenance);
+        Sleep(1500);
+        Ready();
+    }
+    else if (s == "bitflip") {
+        PrepareBilling();
+        Spawn(Billing);
     }
     else {
         fprintf(stderr, "unknown scenario %s\n", argv[1]);
