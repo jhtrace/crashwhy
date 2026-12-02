@@ -1,0 +1,57 @@
+{
+ "case": "case02",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 31.0,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "ub fabnet!InspectRing+0x22 L10; uf fabnet!InspectRing; uf contosoflt!Flt_Inspect; !pte ffff9781d55b4000; !pte ffff9781d55b3000",
+  "dq fabnet!g_ring L1; !pool poi(fabnet!g_ring); uf fabnet!Housekeeping; x fabnet!*; lm m fabnet",
+  "uf fabnet!ResetRing; uf fabnet!MapRing"
+ ],
+ "turns": 6,
+ "cost_usd": 0.1078194,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 19816,
+  "cache_read_input_tokens": 104574,
+  "output_tokens": 1807,
+  "output_tokens_details": {
+   "thinking_tokens": 280
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 19816,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 961,
+    "cache_read_input_tokens": 27165,
+    "cache_creation_input_tokens": 1732,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1732
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Summary of what I found: the crash is in our own driver, even though the faulting instruction is in contosoflt.\n\n**Evidence**\n- Bugcheck 0x50 (PAGE_FAULT_IN_NONPAGED_AREA). The read of `ffff9781d55b4000` faulted in `contosoflt!Flt_Inspect+0x10`. That function is a simple FNV hash loop over `(buffer, length)`.\n- The caller is `fabnet!InspectRing`, which runs on the `fabnet!Inspector` system thread. It passes `g_ring` and a length of 0x4000.\n- The PTE for that address is zero, so the page is unmapped.\n- `fabnet!MapRing` sets `g_ring` by allocating pages with `MmAllocatePagesForMdlEx` and mapping them with `MmMapLockedPagesSpecifyCache`.\n- `fabnet!Housekeeping` calls `fabnet!ResetRing` after a delay. `ResetRing` calls `MmUnmapLockedPages`, then `MmFreePagesFromMdl`, then `ExFreePoolWithTag` on the MDL.\n- `ResetRing` never sets `g_ring` to NULL. It takes no lock and doesn't wait for the `Inspector` thread to finish. `g_ring` still points at the unmapped VA (`g_ring = ffff9781d55b4000`).\n- `InspectRing` doesn't check that pointer or take any lock, so it hands the dangling pointer to the contosoflt helper. The helper does exactly what it was told and faults.\n\nThis is a use-after-unmap race inside fabnet. contosoflt is only the function that touched the bad pointer, and its input was invalid.\n\nRoot cause: `fabnet!ResetRing` (called from `Housekeeping`) unmaps and frees the ring buffer's MDL pages while `g_ring` still points at them. Meanwhile `fabnet!InspectRing` on the `Inspector` thread passes that stale pointer, with length 0x4000, to `contosoflt!Flt_Inspect`, which reads the unmapped page and bugchecks.\n\nFix here: in fabnet, `ResetRing`/`InspectRing`. Synchronize the two with a lock or by stopping the `Inspector` thread first, and set `g_ring` and `g_ringMdl` to NULL after teardown. `InspectRing` should check `g_ring` under that same lock before calling `Flt_Inspect`. No change is needed in contosoflt.",
+ "error": null
+}

@@ -1,0 +1,57 @@
+{
+ "case": "case08",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 29.3,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "uf fabnet!TrimCache; uf fabnet!CacheJanitor; dq fabnet!g_Cache L4; x fabnet!*",
+  "dq fabnet!g_meta L20",
+  "!pool ffffc002423173c0; db ffffc002423173a0 L40; ln fabnet!g_queueLock"
+ ],
+ "turns": 6,
+ "cost_usd": 0.08949089999999998,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 14633,
+  "cache_read_input_tokens": 102309,
+  "output_tokens": 2070,
+  "output_tokens_details": {
+   "thinking_tokens": 575
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 14633,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1054,
+    "cache_read_input_tokens": 22748,
+    "cache_creation_input_tokens": 964,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 964
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Status: I've traced the crash to `fabnet!TrimCache`, and I'm now deciding what the bad pointers it frees mean.\n\n**What the dump shows**\n- The bugcheck is 0x50 (PAGE_FAULT_IN_NONPAGED_AREA) on the System process, 35 seconds after boot.\n- The faulting stack is `fabnet!CacheJanitor` \u2192 `fabnet!TrimCache+0x2e` \u2192 `ExFreePoolWithTag` \u2192 `ExFreeHeapPool`. `ExFreeHeapPool` faulted while it read pool metadata for the pointer it was given.\n- `TrimCache` walks the whole `g_meta` array, from `g_meta` up to `g_queueLock`. For each slot it calls `ExFreePoolWithTag(slot, 'FMet')`, then sets the slot to NULL. It never checks for NULL, and it never checks that the pointer is the start of an allocation.\n- The first two slots (`g_meta[0]` and `g_meta[1]`) are already NULL. After that, `g_meta` holds pointers like `ffffc002423173c0` that are not the start of a pool block. That address sits inside an `FFrm` pool block that starts at `ffffc00242317040`, and the bytes there look like string data (`21.5C-OK-0000\u2026`) or zeros.\n- `ExFreePool` was therefore handed interior pointers and NULLs. It treated the bytes around them as a pool header, got a garbage size and address, and faulted at `ffff80f9000019b0`.\n\nI didn't check where `g_meta` is filled in, so I can't say which code puts those pointers there. `FAULTING_SOURCE_LINE` points to `fabnet.c` line 99.\n\nRoot cause: our driver `fabnet.sys` crashes in `TrimCache`, which the `CacheJanitor` system thread runs. `TrimCache` calls `ExFreePoolWithTag` on every slot of the `g_meta` array. Some slots are NULL and the rest are not pool allocations of that tag, so the free corrupts or faults on invalid pool memory.\n\nFix here: in `fabnet.c`, `TrimCache` (around line 99) and the code that fills `g_meta`. Free only slots that hold a pointer returned by `ExAllocatePool2` with tag `FMet`. Skip NULL slots. Set a slot to NULL after freeing it, and don't point `g_meta` entries at memory that is part of another allocation. Also check that the loop bound (`g_queueLock`) matches the real `g_meta` array size.",
+ "error": null
+}

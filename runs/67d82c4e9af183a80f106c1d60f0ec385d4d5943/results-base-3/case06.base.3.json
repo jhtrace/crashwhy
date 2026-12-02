@@ -1,0 +1,55 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 21.5,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  ".reload /f fabnet.sys; u fabnet!TrimCache; ln fabnet!TrimCache; lmvm fabnet",
+  "u fabnet!TrimCache L40; dq fabnet!g_meta L8; dt fabnet!g_meta"
+ ],
+ "turns": 5,
+ "cost_usd": 0.06384880000000001,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 10644,
+  "cache_read_input_tokens": 69588,
+  "output_tokens": 1429,
+  "output_tokens_details": {
+   "thinking_tokens": 178
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 10644,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 925,
+    "cache_read_input_tokens": 17258,
+    "cache_creation_input_tokens": 2468,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2468
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in our driver, fabnet.sys. `fabnet!TrimCache` frees a pointer that isn't a valid pool allocation. I didn't check which `g_meta` slot held the bad pointer. The dump's memory reads for `g_meta` itself failed, so this rests on the stack and disassembly.\n\n- **Bugcheck:** PAGE_FAULT_IN_NONPAGED_AREA (0x50). The faulting read was at `ffff80f9000019b0`, from `nt!ExFreeHeapPool+0x1c4`.\n- **Stack:** `fabnet!CacheJanitor` calls `fabnet!TrimCache+0x2e`, which calls `ExFreePoolWithTag` (the stack shows `nt!ExFreePool`), which faults. The system had only been up about 35 seconds.\n- **Disassembly:** `TrimCache` loops over the 64 pointer slots from `g_meta` up to `g_queueLock`. For each slot it calls `ExFreePoolWithTag(g_meta[i], 'FMet')`, then sets the slot to NULL.\n- **Missing checks:** The loop never checks whether a slot is NULL before freeing it. It also takes no lock around the array.\n- **Likely failure:** The pool free then reads a header at a bogus address. That points to a stale, garbage or never-allocated slot, or to a slot that another thread has already freed or is still filling in.\n\nRoot cause: `fabnet!TrimCache`, run from the `CacheJanitor` thread, calls `ExFreePoolWithTag` on every `g_meta[]` slot with no NULL check and no synchronization. A slot holding an invalid pointer, such as one that is uninitialized, already freed or being updated concurrently, makes `ExFreePool` fault at `ffff80f9000019b0`.\n\nFix here: In fabnet's `TrimCache`, skip NULL slots and swap each pointer out atomically before freeing it, for example with `InterlockedExchangePointer`. Hold the lock that protects `g_meta` while doing this. Then find why a slot can hold a bad pointer, whether that is a missed initialization, a double free, or a race with the code that fills `g_meta`.",
+ "error": null
+}

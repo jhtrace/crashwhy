@@ -1,0 +1,55 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 45.2,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  ".trap 0xffffa7874aea0840; u fabnet!LogEvent; dq ffff8280b76b1018 L4; !pool ffff8280b76b1018; db ffff8280b76b1000 L40; !verifier",
+  "u fabnet!DrainQueue L20; u fabnet!QueueWorker L14; !irql"
+ ],
+ "turns": 5,
+ "cost_usd": 0.0930563,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 17063,
+  "cache_read_input_tokens": 76103,
+  "output_tokens": 1717,
+  "output_tokens_details": {
+   "thinking_tokens": 349
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 17063,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 835,
+    "cache_read_input_tokens": 22473,
+    "cache_creation_input_tokens": 2007,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2007
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in our driver, fabnet.sys. It is a bug in the code, not memory corruption from another driver.\n\n**What happened**\n- The bugcheck is `IRQL_NOT_LESS_OR_EQUAL` (0xA). The faulting stack is `fabnet!QueueWorker` \u2192 `fabnet!DrainQueue` \u2192 `fabnet!LogEvent` \u2192 `ExAllocatePoolWithTag` \u2192 `nt!ExAllocateHeapPool`. The fault is a write to a paged-pool address while the processor was at IRQL 2 (DISPATCH_LEVEL). `!irql` confirms DISPATCH_LEVEL.\n- `DrainQueue` (fabnet.c) calls `KeAcquireSpinLockRaiseToDpc(&g_queueLock)`. That raises the IRQL to DISPATCH_LEVEL. When the queue is empty, it then calls `LogEvent` while still holding the lock. It releases the lock only afterwards.\n- `LogEvent` (fabnet.c line 116) calls `ExAllocatePoolWithTag(PagedPool, 0x80, 'FLog')`. The disassembly shows `ecx=1`, which is PagedPool, with size 0x80 and tag `FLog`.\n- Paged pool can't be safely allocated at DISPATCH_LEVEL. The allocator touched a paged-pool page that wasn't safely accessible at that IRQL, so the system bugchecked.\n- Driver Verifier was not enabled. Nothing points to a third-party driver.\n\n**Fix**\n- In `LogEvent`, allocate from `NonPagedPoolNx`. Do this at the very least, because `LogEvent` is called under a spinlock.\n- Better, move the `LogEvent` call out of the lock in `DrainQueue`. Record that the queue was empty, release the lock, then log.\n\nRoot cause: `fabnet!DrainQueue` calls `fabnet!LogEvent` while holding the spinlock `g_queueLock` (IRQL DISPATCH_LEVEL). `LogEvent` allocates PagedPool (tag 'FLog'), which is illegal at that IRQL and caused bugcheck 0xA.\nFix here: fabnet.c. Allocate with `NonPagedPoolNx` at fabnet.c line 116 in `LogEvent`, or call `LogEvent` only after `KeReleaseSpinLock` in `DrainQueue`.",
+ "error": null
+}

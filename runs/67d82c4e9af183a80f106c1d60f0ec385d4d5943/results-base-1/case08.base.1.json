@@ -1,0 +1,55 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 25.8,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "uf fabnet!TrimCache; dq fabnet!g_Cache L4; lm m fabnet",
+  "dq fabnet!g_meta L40"
+ ],
+ "turns": 5,
+ "cost_usd": 0.0811305,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 13522,
+  "cache_read_input_tokens": 78885,
+  "output_tokens": 1913,
+  "output_tokens_details": {
+   "thinking_tokens": 537
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 13522,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1364,
+    "cache_read_input_tokens": 21458,
+    "cache_creation_input_tokens": 1145,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1145
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in our driver, fabnet.sys, not in Windows or a third-party driver.\n\n**What happened**\n- The bugcheck is 0x50, PAGE_FAULT_IN_NONPAGED_AREA. It hit a read of `ffff80f9000019b0`, which is in unmapped paged session pool.\n- The faulting thread is a system thread running `fabnet!CacheJanitor`. It calls `fabnet!TrimCache+0x2e` (source line fabnet.c:99), which calls `ExFreePoolWithTag`. The fault happens inside `nt!ExFreeHeapPool`, which was handed a bad pointer.\n- The machine had been up only 35 seconds, so this ran at startup.\n- `TrimCache` has no validation. It walks the `g_meta` pointer array from `g_meta` up to `g_queueLock`. For each slot it calls `ExFreePoolWithTag(slot, 'FMet')` and then sets the slot to NULL. It doesn't check for NULL, and it doesn't take a lock.\n- In the dump, `g_meta[0]` and `g_meta[1]` are already NULL. The rest are pool pointers. The last slot is `ffffc002\\`41a771b0`, which doesn't match the pattern of the others. Freeing a NULL or invalid slot gives the bad pool-header lookup that faulted. I did not trace which slot was being freed at the moment of the crash, so which bad entry caused it is inferred.\n\n**What to fix**\n- In `TrimCache` in fabnet.c, skip NULL entries before freeing.\n- Take the same lock that protects `g_meta` while the janitor trims. The janitor thread appears to race with whatever allocates and frees the array.\n- Make sure every slot holds a pointer that came from `ExAllocatePool2` or `ExAllocatePoolWithTag` with the `'FMet'` tag, and that nothing else frees it. A double free is possible.\n- Check that the loop bound (`g_queueLock`) matches the real length of the array.\n\nRoot cause: `fabnet!TrimCache` (fabnet.c:99, called from `CacheJanitor`) frees entries in the `g_meta` array with `ExFreePoolWithTag` without validating them, so a NULL or stale or invalid slot reaches `nt!ExFreeHeapPool` and causes bugcheck 0x50.\nFix here: fabnet.sys, `TrimCache` in fabnet.c. Add a NULL check on each `g_meta` slot, serialize the trim with the code that allocates and frees the array, and make sure entries are never freed twice or from an out-of-range slot.",
+ "error": null
+}

@@ -1,0 +1,55 @@
+{
+ "case": "case08",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 22.0,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "uf fabnet!TrimCache; ub fabnet!CacheJanitor+0x21 L6",
+  "dq fabnet!g_meta L20; ln fabnet!g_queueLock"
+ ],
+ "turns": 5,
+ "cost_usd": 0.0772564,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 13396,
+  "cache_read_input_tokens": 79184,
+  "output_tokens": 1573,
+  "output_tokens_details": {
+   "thinking_tokens": 368
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 13396,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1009,
+    "cache_read_input_tokens": 21720,
+    "cache_creation_input_tokens": 756,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 756
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`fabnet.sys` crashed the system. This is bugcheck 0x50 (PAGE_FAULT_IN_NONPAGED_AREA), and the bad free comes from `fabnet!TrimCache`. I didn't open the source file, so the cause below comes from the disassembly and the `g_meta` contents.\n\n- **Crash path:** The System process thread running `fabnet!CacheJanitor` called `fabnet!TrimCache+0x2e`. That called `ExFreePoolWithTag`, which went into `nt!ExFreeHeapPool`. There it read `ffff80f9000019b0`, an unmapped session-pool address, and faulted.\n- **What `TrimCache` does:** It loops over the `g_meta` pointer array and calls `ExFreePoolWithTag(g_meta[i], 'FMet')` on each entry. After each free it sets the entry to NULL. It has no NULL check and no lock. `g_queueLock` is right after the array, and the loop doesn't take it.\n- **State in the dump:** `g_meta[0]` and `g_meta[1]` are already NULL. The other entries are still live pointers. So `TrimCache` has already run on this array, or those entries were never allocated, and the janitor thread calls it again on a timer. Freeing a NULL or stale pointer sends the pool code to a garbage address, which is the fault we see.\n- **Timing:** The machine had been up only 36 seconds, so this happened early, on the first janitor passes.\n\nRoot cause: `fabnet!TrimCache` (called from `CacheJanitor`, fabnet.c line 99) frees every `g_meta[]` entry without checking for NULL and without synchronization. It ends up freeing an already-freed or NULL entry, and the pool free then faults, giving bugcheck 0x50.\nFix here: In fabnet.sys `TrimCache`, skip NULL entries and take the lock around the loop. Swap each pointer out of `g_meta[i]` before freeing it, and stop `CacheJanitor` from running `TrimCache` concurrently or repeatedly on the same array.",
+ "error": null
+}

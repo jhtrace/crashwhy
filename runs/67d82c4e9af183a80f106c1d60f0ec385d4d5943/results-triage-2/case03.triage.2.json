@@ -1,0 +1,55 @@
+{
+ "case": "case03",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 23.9,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "r irql; .reload /f fabnet.sys; ub fabnet!LogEvent+0x25 L8; u fabnet!LogEvent L14; u fabnet!DrainQueue L16; !pool ffff8280b76d5042",
+  ".reload /f fabnet.sys; u fabnet!LogEvent L14; u fabnet!DrainQueue L16; !pool ffff8280b76d5042; db ffff8280b76d5000 L60"
+ ],
+ "turns": 5,
+ "cost_usd": 0.06570240000000001,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 10688,
+  "cache_read_input_tokens": 69864,
+  "output_tokens": 1594,
+  "output_tokens_details": {
+   "thinking_tokens": 274
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 10688,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 933,
+    "cache_read_input_tokens": 17043,
+    "cache_creation_input_tokens": 2726,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2726
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a paged-pool allocation made in `fabnet.sys` while a spinlock was held, so the code was running at DISPATCH_LEVEL. I read the disassembly and stack from the dump. I did not check the fabnet source, because no PDB or source was available to me.\n\n- **Bugcheck:** 0xA (IRQL_NOT_LESS_OR_EQUAL) at IRQL 2. A write touched pageable address `ffff8280b76d5042` from `nt!ExAllocateHeapPool+0x2e6`.\n- **Stack:** `fabnet!QueueWorker` calls `fabnet!DrainQueue`, which calls `fabnet!LogEvent`, which calls `ExAllocatePoolWithTag`.\n- **Lock held:** `DrainQueue` takes `g_queueLock` with `KeAcquireSpinLockRaiseToDpc`. It then calls `LogEvent` before releasing the lock. This is the path taken when `g_queue` is empty, and `LogEvent` is passed a string.\n- **Wrong pool type:** `LogEvent` calls `ExAllocatePoolWithTag(1, 0x80, 'FLog')`. Pool type 1 is `PagedPool`, which must not be used at IRQL >= DISPATCH_LEVEL. The allocator touched paged-pool memory that wasn't resident, and that caused the fault.\n- **Not corruption:** The failing address wasn't in the dump, so I couldn't inspect it. I saw no sign of another driver being involved.\n\nRoot cause: `fabnet!LogEvent` allocates `PagedPool` (type 1, tag 'FLog'), and `fabnet!DrainQueue` calls it while holding the spinlock `g_queueLock` at DISPATCH_LEVEL, so the paged-pool access faulted.\nFix here: In fabnet, change the allocation in `LogEvent` to `NonPagedPoolNx`, for example `ExAllocatePool2(POOL_FLAG_NON_PAGED, 0x80, 'FLog')`. Better still, move the `LogEvent` call in `DrainQueue` out of the `g_queueLock` section, and release the lock before logging.",
+ "error": null
+}

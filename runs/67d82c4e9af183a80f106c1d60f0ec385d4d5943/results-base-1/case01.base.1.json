@@ -1,0 +1,53 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 26.8,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command"
+ ],
+ "commands": [
+  "uf fabnet!LogEvent; ub fabnet!DrainQueue+0x32 L8; .frame /r 5; r; !irql; dv"
+ ],
+ "turns": 4,
+ "cost_usd": 0.082432,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 15446,
+  "cache_read_input_tokens": 55080,
+  "output_tokens": 1512,
+  "output_tokens_details": {
+   "thinking_tokens": 277
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15446,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 939,
+    "cache_read_input_tokens": 20140,
+    "cache_creation_input_tokens": 2723,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2723
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is caused by our driver, fabnet.sys. `fabnet!LogEvent` asks for paged pool while the caller holds a spin lock, so the processor is at DISPATCH_LEVEL.\n\n- **Bugcheck:** it is `IRQL_NOT_LESS_OR_EQUAL` (0xA). A write hit `ffff8280b76d5042`, which is paged pool, while the processor was at IRQL 2 (DISPATCH_LEVEL). The faulting instruction is inside `nt!ExAllocateHeapPool`.\n- **Call path:** the stack runs `fabnet!QueueWorker` \u2192 `fabnet!DrainQueue` \u2192 `fabnet!LogEvent` \u2192 `ExAllocatePoolWithTag` \u2192 `ExAllocateHeapPool`.\n- **Lock held:** `DrainQueue` calls `KeAcquireSpinLockRaiseToDpc(&g_queueLock)`. The debugger confirms IRQL 2 on the crashing CPU.\n- **The bad call:** `LogEvent` calls `ExAllocatePoolWithTag(1, 0x80, 'FLog')`. Pool type 1 is `PagedPool`, which must not be used at DISPATCH_LEVEL or above.\n- **Trigger:** the \"queue empty\" message at `DrainQueue+0x2d` makes `DrainQueue` call `LogEvent` with the lock still held. The paged-pool allocator then touches a pageable address and the system crashes.\n- **Second bug:** the copy loop in `LogEvent` (fabnet.c, around line 116) uses a bogus bound, `rbx+0x7FFFFF7E`. It is effectively unbounded and could overrun the 0x80-byte buffer on a long string. Fix it too.\n\nRoot cause: `fabnet!LogEvent` allocates PagedPool (`ExAllocatePoolWithTag(PagedPool, 0x80, 'FLog')`), and `fabnet!DrainQueue` calls it while holding the spin lock `g_queueLock`, so the allocation runs at DISPATCH_LEVEL.\nFix here: in fabnet.c, change `LogEvent` to allocate `NonPagedPoolNx` (or use a preallocated or lookaside buffer), or have `DrainQueue` release `g_queueLock` before calling `LogEvent`. Also put a correct bound on the string-copy loop in `LogEvent`.",
+ "error": null
+}

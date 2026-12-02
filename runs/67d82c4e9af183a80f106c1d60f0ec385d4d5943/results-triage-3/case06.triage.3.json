@@ -1,0 +1,55 @@
+{
+ "case": "case06",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 29.0,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "ub fabnet!TrimCache+0x2e L12; u fabnet!TrimCache L14; .lines; lmvm fabnet",
+  "dt fabnet!g_meta; ?? sizeof(fabnet!g_meta); x fabnet!g_*; dq fabnet!g_meta L48"
+ ],
+ "turns": 5,
+ "cost_usd": 0.0699948,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 10946,
+  "cache_read_input_tokens": 70468,
+  "output_tokens": 1914,
+  "output_tokens_details": {
+   "thinking_tokens": 395
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 10946,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1325,
+    "cache_read_input_tokens": 18115,
+    "cache_creation_input_tokens": 1911,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1911
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in our driver. `fabnet!TrimCache` frees a pool pointer that isn't a valid allocation.\n\n**What happened**\n- The bugcheck is 0x50 (PAGE_FAULT_IN_NONPAGED_AREA), 35 seconds after boot.\n- The faulting instruction is a read inside `nt!ExFreeHeapPool+0x1c4`, at address `ffff80f9000019b0`. That address is not mapped.\n- The call chain is `fabnet!CacheJanitor` \u2192 `fabnet!TrimCache+0x2e` \u2192 `ExFreePool` \u2192 `ExFreeHeapPool`. It is a system worker thread that belongs to fabnet.\n- `TrimCache` loops over the 64-entry `g_meta` pointer array. For each slot it calls `ExFreePoolWithTag(g_meta[i], 'teMF')`, then sets the slot to 0.\n- It never checks whether a slot is NULL, and it takes no lock. It never checks that the pointer is still a live `'FMet'` allocation either. `g_queueLock` is the loop's end marker, not a lock.\n- `ExFreeHeapPool` read the pool header of the pointer it was given and faulted. So the pointer was garbage or already freed, not a real allocation.\n- The `g_meta` slots that I could read hold valid-looking pool addresses (`ffffc002423\u2026`). The first two slots and the tail of the array were not readable in this dump. I couldn't see which slot held the bad pointer.\n- The likely cause is a race or double free. `g_meta` entries are freed here with no synchronization, and they are probably also freed or reused elsewhere in the driver, for example in the unload or shutdown path.\n\n**What to fix in fabnet.sys**\n- Make `TrimCache` free each slot safely. Use `InterlockedExchangePointer(&g_meta[i], NULL)` and free only if the old value is non-NULL.\n- Stop `CacheJanitor` from running at the same time as the code that allocates or frees `g_meta`. Take a lock, or stop and wait for the thread before teardown.\n- Audit every other place that frees or overwrites `g_meta[]` and `g_frames[]` for double frees or stale pointers.\n- Turn on Driver Verifier special pool for fabnet.sys to catch the original bad free.\n\nRoot cause: `fabnet!TrimCache` (run from the `CacheJanitor` thread) calls `ExFreePoolWithTag` on `g_meta[]` entries without a NULL, ownership or locking check. One entry was a stale or invalid pointer, probably a double free or a race, and `ExFreeHeapPool` faulted reading its pool header at `ffff80f9000019b0`.\nFix here: `TrimCache` in fabnet.sys. Swap each `g_meta[i]` to NULL atomically and free it only if it was non-NULL, and make the other code that frees `g_meta` use the same lock or interlocked exchange.",
+ "error": null
+}

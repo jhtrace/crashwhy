@@ -1,0 +1,59 @@
+{
+ "case": "case10",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 36.5,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "u fabnet!InspectRing fabnet!InspectRing+0x30; u contosoflt!Flt_Inspect L8; !pool ffff9781d55b4000; db ffff9781d55b3ff0 L20",
+  "dq fabnet!g_ring L1; dd fabnet!g_ring+8 L4; x fabnet!*; ub fabnet!InspectRing",
+  "u fabnet!MapRing fabnet!ResetRing+0x40; u fabnet!DriverEntry+0x2b2-0x80 fabnet!DriverEntry+0x2d0",
+  "u fabnet!Inspector L8; s -b fabnet!DriverEntry L600 e8; .lines; lmvm fabnet; lmvm contosoflt"
+ ],
+ "turns": 7,
+ "cost_usd": 0.132633,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 23241,
+  "cache_read_input_tokens": 128270,
+  "output_tokens": 2681,
+  "output_tokens_details": {
+   "thinking_tokens": 754
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 23241,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1519,
+    "cache_read_input_tokens": 30600,
+    "cache_creation_input_tokens": 1722,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1722
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a read past the end of fabnet's own ring buffer. The fabnet code that sets up and passes that buffer is the bug. The third-party driver only reads what it was given. I couldn't see the ring's contents or size in the dump, so the exact off-by-N is inferred, not read out.\n\n**What happened**\n- Bugcheck 0x50 (PAGE_FAULT_IN_NONPAGED_AREA) came 39 seconds after boot. It was a read of `ffff9781d55b4000`, which is not mapped. The address is exactly page-aligned, so the read ran off the end of a mapping.\n- The faulting instruction is the byte-read loop at the start of `contosoflt!Flt_Inspect+0x10`. This is a hashing loop (FNV seed `811C9DC5h`) that reads the whole length it is given.\n- The call stack is `fabnet!Inspector` \u2192 `fabnet!InspectRing` \u2192 `contosoflt!Flt_Inspect`.\n- `fabnet!InspectRing` calls `Flt_Inspect(g_ring, 0x4000, &out)`. It passes a hard-coded 0x4000 bytes and `g_ring` as the buffer.\n- `fabnet!MapRing` builds `g_ring` by calling `MmAllocatePagesForMdlEx` for 0x4000 bytes. It never checks how many bytes the MDL actually got, and it maps whatever came back with `MmMapLockedPagesSpecifyCache`. `MmAllocatePagesForMdlEx` can return fewer pages than requested.\n- `InspectRing` also doesn't check that `g_ring` is non-NULL or still valid, and it uses the full 0x4000 as the length. The mapping seems to end before that, so the hash loop faults at the first unmapped page.\n- `fabnet!ResetRing` unmaps and frees the ring but doesn't clear `g_ring` or `g_ringMdl`. The `Inspector` thread loops forever with no synchronization against it. If a reset happens, the thread would read freed memory the same way. I didn't see who calls `ResetRing`, so this is a second possible cause of the same crash.\n\nRoot cause: fabnet.sys `InspectRing` hands `contosoflt!Flt_Inspect` a fixed 0x4000-byte length on `g_ring`. The ring's mapping is shorter than that, or has been unmapped by `ResetRing`, so the read runs past the end into an unmapped page.\n\nFix here: in fabnet.sys, `MapRing` and `InspectRing` (with `ResetRing`). In `MapRing`, check that `MmGetMdlByteCount(g_ringMdl)` equals 0x4000 and that the map call succeeded. In `InspectRing`, pass the real mapped size and skip the call when `g_ring` is NULL. In `ResetRing`, stop or lock out the `Inspector` thread, and set `g_ring` and `g_ringMdl` to NULL after freeing.",
+ "error": null
+}

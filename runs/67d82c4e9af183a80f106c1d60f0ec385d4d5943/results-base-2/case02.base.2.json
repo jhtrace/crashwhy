@@ -1,0 +1,57 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 26.5,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "u fabnet!InspectRing fabnet!InspectRing+0x30; u contosoflt!Flt_Inspect contosoflt!Flt_Inspect+0x30; !pool ffff9781d55b4000; db ffff9781d55b3ff0 L10",
+  "dq fabnet!g_ring L2; x fabnet!*; !pte ffff9781d55b4000; uf fabnet!DriverEntry",
+  "uf fabnet!MapRing; uf fabnet!ResetRing; uf fabnet!Housekeeping"
+ ],
+ "turns": 6,
+ "cost_usd": 0.15223450000000002,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 30237,
+  "cache_read_input_tokens": 113485,
+  "output_tokens": 1991,
+  "output_tokens_details": {
+   "thinking_tokens": 192
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 30237,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1083,
+    "cache_read_input_tokens": 37018,
+    "cache_creation_input_tokens": 2301,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2301
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-unmap bug in fabnet.sys. Its own housekeeping thread unmapped the ring buffer while another fabnet thread was still reading it.\n\n**What happened**\n- The bugcheck is `PAGE_FAULT_IN_NONPAGED_AREA (0x50)`, a read of `ffff9781d55b4000`. It happened 39 seconds after boot.\n- The faulting instruction is in `contosoflt!Flt_Inspect+0x10`. It is a hash loop that reads one byte at a time from the buffer passed to it.\n- Because that frame is in contosoflt, the automated analysis blames contosoflt.sys. That is only where the fault surfaced.\n- The call stack shows the caller was `fabnet!Inspector`, then `fabnet!InspectRing`, then `Flt_Inspect`.\n- `InspectRing` passes `g_ring` (the pointer saved in `fabnet!g_ring`) with length 0x4000, so contosoflt did what it was told.\n- `rdx` is still 0x4000 at the fault, so the very first byte read failed. The whole buffer was already unmapped.\n- The PTE for that address is zero. `g_ring` still holds the stale address `ffff9781d55b4000`.\n- `MapRing` creates the ring. It allocates pages with `MmAllocatePagesForMdlEx` and maps them with `MmMapLockedPagesSpecifyCache`, then stores the result in `g_ring`.\n- `Housekeeping` is another fabnet thread. About 5 seconds after starting, it calls `ResetRing`. That calls `MmUnmapLockedPages` and `MmFreePagesFromMdl`.\n- `ResetRing` never clears `g_ring` and takes no lock or reference. `Inspector` keeps looping on the dangling pointer and faults.\n- There is a second bug in `ResetRing`. It tail-calls `ExFreePoolWithTag(g_ringMdl, 0)` with a null tag, which is the wrong way to free an MDL. It should use `ExFreePool` or `IoFreeMdl`.\n\n**What to fix**\n- Don't free the ring while `Inspector` can still use it. Use a lock or rundown protection around `g_ring`, or stop and wait for the Inspector thread before calling `ResetRing`.\n- Set `g_ring` to NULL after unmapping, and have `InspectRing` check for NULL.\n- Free the MDL with the correct API.\n\ncontosoflt.sys is not at fault. It only reads the buffer it was given.\n\nRoot cause: fabnet.sys frees and unmaps the shared ring buffer (`g_ring`) in `Housekeeping` \u2192 `ResetRing` while the `Inspector` thread (`InspectRing`) is still reading it. The stale pointer is passed to `contosoflt!Flt_Inspect`, which faults on the unmapped page.\nFix here: fabnet.sys, in `ResetRing`/`Housekeeping` and `InspectRing`. Synchronize the unmap with the reader, NULL `g_ring` after unmapping, and free the MDL with the correct API instead of `ExFreePoolWithTag(..., 0)`.",
+ "error": null
+}

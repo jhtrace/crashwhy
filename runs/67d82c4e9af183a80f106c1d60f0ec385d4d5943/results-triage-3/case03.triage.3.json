@@ -1,0 +1,53 @@
+{
+ "case": "case03",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 17.3,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command"
+ ],
+ "commands": [
+  "!pool ffff8280b76d5042; uf fabnet!LogEvent; uf fabnet!DrainQueue; .lastevent"
+ ],
+ "turns": 4,
+ "cost_usd": 0.059519699999999995,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 10452,
+  "cache_read_input_tokens": 52817,
+  "output_tokens": 1241,
+  "output_tokens_details": {
+   "thinking_tokens": 170
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 10452,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 768,
+    "cache_read_input_tokens": 16592,
+    "cache_creation_input_tokens": 2940,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2940
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in our driver. `fabnet!LogEvent` makes a paged-pool allocation while `fabnet!DrainQueue` holds a spinlock, so the code is running at DISPATCH_LEVEL.\n\n- **Bugcheck:** `IRQL_NOT_LESS_OR_EQUAL` (0xA). The code wrote to `ffff8280b76d5042` at IRQL 2. The fault came from `nt!ExAllocateHeapPool+0x2e6`, which paged-pool allocation reaches.\n- **Stack:** `fabnet!QueueWorker` calls `fabnet!DrainQueue`, which calls `fabnet!LogEvent`, then `nt!ExAllocatePoolWithTag`, then the fault.\n- **`DrainQueue`:** it calls `KeAcquireSpinLockRaiseToDpc(&g_queueLock)`, which raises IRQL to 2. When the queue is empty, it calls `LogEvent` before it releases the lock with `KeReleaseSpinLock`.\n- **`LogEvent`:** it calls `ExAllocatePoolWithTag(1, 0x80, 'FLog')`. Pool type 1 is `PagedPool`. Paged pool can't be touched at IRQL 2, because its pages and allocator metadata may be paged out. That is what produced the fault.\n\nI couldn't inspect the faulting pool page directly because it isn't in the dump. The code and stack above fully explain the failure.\n\nRoot cause: `fabnet!LogEvent` allocates `PagedPool` (tag `FLog`) while `fabnet!DrainQueue` holds `g_queueLock` at DISPATCH_LEVEL. That causes a page fault at IRQL 2, bugcheck 0xA.\nFix here: In fabnet, change `LogEvent`'s allocation to `NonPagedPoolNx`. Better, move the `LogEvent` call in `DrainQueue` (the empty-queue path) to after `KeReleaseSpinLock`.",
+ "error": null
+}

@@ -1,0 +1,53 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 18.2,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command"
+ ],
+ "commands": [
+  "u fabnet!LogEvent L20; !pool ffff8280b76d5042; r; .frame 5; ub fabnet!DrainQueue+0x32 L10"
+ ],
+ "turns": 4,
+ "cost_usd": 0.0634214,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 11216,
+  "cache_read_input_tokens": 54274,
+  "output_tokens": 1311,
+  "output_tokens_details": {
+   "thinking_tokens": 153
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 11216,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 830,
+    "cache_read_input_tokens": 17325,
+    "cache_creation_input_tokens": 2973,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2973
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The system crashed with bug check 0xA (IRQL_NOT_LESS_OR_EQUAL). The cause is in our driver, fabnet.sys.\n\n- The crash was a write to a paged-pool address (`ffff8280b76d5042`) at IRQL 2 (DISPATCH_LEVEL). It happened inside `nt!ExAllocateHeapPool`.\n- The stack is `fabnet!QueueWorker` \u2192 `fabnet!DrainQueue` \u2192 `fabnet!LogEvent` \u2192 `ExAllocatePoolWithTag`.\n- `DrainQueue` calls `KeAcquireSpinLockRaiseToDpc(&g_queueLock)`. That raises IRQL to 2.\n- The call to `LogEvent` is at `fabnet!DrainQueue+0x2d`, in a path that checks whether `g_queue` is empty. The lock is still held when it runs.\n- `LogEvent` allocates with `ExAllocatePoolWithTag(1, 0x80, 'FLog')`. Pool type 1 is `PagedPool`.\n- Paged pool can't be safely allocated at DISPATCH_LEVEL. The pool bookkeeping it touches may be paged out, so the access faulted.\n\nNothing suggests a third-party driver was involved. The dump has no pool page for the faulting address, so I didn't check for pool corruption. The disassembly already shows the cause.\n\nRoot cause: `fabnet!LogEvent` allocates `PagedPool` (type 1, tag 'FLog'). `fabnet!DrainQueue` calls it while holding the spinlock `g_queueLock`, at IRQL DISPATCH_LEVEL, and the allocation faults.\nFix here: In fabnet.sys, change the `LogEvent` allocation to `NonPagedPoolNx` (or `ExAllocatePool2` with `POOL_FLAG_NON_PAGED`). Alternatively, release `g_queueLock` before `DrainQueue` calls `LogEvent`, for example by logging after `KeReleaseSpinLock`. The first fix is the safer one, because it makes `LogEvent` safe at any IRQL up to DISPATCH_LEVEL.",
+ "error": null
+}

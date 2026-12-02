@@ -1,0 +1,65 @@
+{
+ "case": "case04",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 49.8,
+ "tool_calls": 9,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "u fabnet!ComputeFee fabnet!ComputeFee+0x20; ln fffff80143f31910; !address fffff80143f31910; lm m fabnet",
+  "lmv m fabnet; !dh fabnet -f; dps fffff80143f31910 L2; lm",
+  "!chkimg -d fabnet; .lines; lsa fabnet!ComputeFee; x fabnet!*",
+  "db fffff80143b310f8 L10; !chkimg -d fabnet -v; u fabnet!Flt_Inspect L8; !pte fffff80143b310fd",
+  "lsa fabnet!Billing; lsa fabnet!CacheJanitor; lsa fabnet!TrimCache; u fabnet!CacheJanitor L14; u fabnet!TrimCache L20",
+  "dq fabnet!g_meta L8; dq fabnet!g_frames L8; lsa fabnet!DriverEntry+0x3e0; ln fffff80143b310fd",
+  "u fabnet!DriverEntry+0x23c fabnet!DriverEntry+0x2f0; lsa fabnet!DriverEntry+0x23c; lsa fabnet!DriverEntry+0x2b2"
+ ],
+ "turns": 10,
+ "cost_usd": 0.1795203,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 30254,
+  "cache_read_input_tokens": 242403,
+  "output_tokens": 3422,
+  "output_tokens_details": {
+   "thinking_tokens": 1131
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 30254,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 975,
+    "cache_read_input_tokens": 36893,
+    "cache_creation_input_tokens": 2440,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2440
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Root cause found: fabnet patches its own code on purpose.\n\n**What happened**\n- The bugcheck is 0x50, PAGE_FAULT_IN_NONPAGED_AREA, with an execute fault at `fffff801'43f31910`. The faulting instruction pointer is bad, so `ComputeFee` called a wild address. The thread is fabnet's `Billing` thread (`Billing+0x2d` \u2192 `ComputeFee+0xf`).\n- `ComputeFee` is `amount * RateFor(bracket) / 100`. The in-memory call is `e8 11 08 40 00`. The on-disk call should be `e8 11 08 00 00`, which targets `RateFor` at `fabnet+0x1910`.\n- `!chkimg` shows exactly one corrupted byte in the whole image: `fabnet!ComputeFee+0xd` is `0x40` instead of `0x00`. That moves the call target 0x400000 bytes away, to an unmapped address.\n- The cause is in `DriverEntry` (`PrepareBilling`, `fabnet.c` ~line 278-290), which I read from its disassembly. It scans `ComputeFee` for the `E8` call to `RateFor`. It then builds an MDL over the code bytes with `IoAllocateMdl` and `MmBuildMdlForNonPagedPool`. It maps the MDL with `MmMapLockedPagesSpecifyCache`, using a protection flag of `ExDefaultMdlProtection | 0x10`. It then does `*writable ^= 0x40` on the mapped byte and unmaps it. This writes into read-only driver code through a second, writable mapping. The `Billing` thread starts about 1.5 s later and jumps to the corrupted call.\n- No third-party driver is to blame. The other module that stands out is `contosoflt`, which fabnet imports (`Flt_Inspect`), but nothing in this dump points at it.\n\n**What I did not check:** I did not read the rest of `PrepareBilling` past the `xor` and unmap. I also did not look into why the code patches itself, which is the design question for the fabnet owners.\n\nRoot cause: fabnet.sys modifies its own code at load time. `PrepareBilling` in `DriverEntry` maps the `ComputeFee` code page through a writable MDL and XORs a byte of the `call RateFor` displacement with 0x40. The `Billing` thread then calls the wrong address (`fffff801'43f31910`), which causes the 0x50 bugcheck.\nFix here: In fabnet.c, remove the self-patching code in `PrepareBilling`/`DriverEntry` (the `IoAllocateMdl` / `MmMapLockedPagesSpecifyCache` / `*writable ^= 0x40` block, around line 278-290). If the patch is meant to be a runtime switch, use a function pointer or a data flag instead of writing to code.",
+ "error": null
+}

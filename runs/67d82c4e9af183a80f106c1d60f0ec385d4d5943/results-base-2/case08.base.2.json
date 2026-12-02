@@ -1,0 +1,57 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 31.8,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "uf fabnet!TrimCache; ln fabnet!CacheJanitor",
+  "dq fabnet!g_meta L22; dt fabnet!g_queueLock",
+  "!pool ffffc002423173c0; dq ffffc002423173b0 L8; dq ffffc00242317450 L4"
+ ],
+ "turns": 6,
+ "cost_usd": 0.0835986,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 13243,
+  "cache_read_input_tokens": 98286,
+  "output_tokens": 2077,
+  "output_tokens_details": {
+   "thinking_tokens": 486
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 13243,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1072,
+    "cache_read_input_tokens": 21553,
+    "cache_creation_input_tokens": 772,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 772
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm still analyzing the dump. So far, the crash is in fabnet's cache cleanup, and the pool headers it frees look overwritten. I have enough to write this up.\n\n**What happened**\n- The bugcheck is 0x50 (PAGE_FAULT_IN_NONPAGED_AREA). It happened 35 seconds after boot, in the System process.\n- The call chain is `fabnet!CacheJanitor` \u2192 `fabnet!TrimCache+0x2e` \u2192 `ExFreePoolWithTag` \u2192 `nt!ExFreeHeapPool+0x1c4`. The fault is a read of an invalid address, `ffff80f9000019b0`.\n- `TrimCache` (fabnet.c:99) walks the `g_meta` array of pool pointers. It calls `ExFreePoolWithTag(g_meta[i], 'FMet')` on each entry and then sets the entry to NULL. It has no check on whether the entry is valid.\n- The first two entries were freed and NULLed normally. The pool block for the third entry has a destroyed header. The bytes just before the pointer (`ffffc002423173b0`) read `30303030 30303030 ...`, which is the ASCII text \"00000000\". Those bytes should hold the pool header. Because the header is garbage, the kernel computed a bogus size or segment and read invalid memory.\n- The header at the next block (`...42317450`) has the same ASCII-zero fill. This is a pattern, not random damage. fabnet is writing text over the headers of its own `g_meta` allocations. The likely cause is an unbounded write into the preceding block, such as a `sprintf` or memset that runs past the end of its buffer.\n\nI did not decompile fabnet's other routines, so I don't know which one writes the text. The writer is not `TrimCache`, which only frees.\n\n**What to fix**\n1. Find the code in fabnet.sys that fills the `g_meta` buffers with ASCII \"0\" characters or formats text into them. Add a size limit so the write stays inside the allocation. Look at the code that writes to the block just before each `'FMet'` allocation.\n2. Enable Driver Verifier special pool on fabnet.sys. It will crash at the faulty write instead of later in `TrimCache`.\n3. Optionally, make `TrimCache` skip NULL entries. This only hides the symptom and does not fix the overrun.\n\nRoot cause: fabnet.sys overwrites the pool headers of its own `g_meta` allocations with ASCII \"0\" characters (a buffer overrun). When `fabnet!TrimCache`, run from `CacheJanitor`, frees one of those blocks, `ExFreeHeapPool` reads through the corrupt header and faults (bugcheck 0x50).\nFix here: fabnet.sys, in the code that writes into the `g_meta` blocks. Bound that write to the allocation size. Then check `TrimCache` (fabnet.c:99) and add a NULL check on each entry.",
+ "error": null
+}

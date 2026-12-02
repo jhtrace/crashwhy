@@ -1,0 +1,63 @@
+{
+ "case": "case10",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 40.4,
+ "tool_calls": 8,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "u fabnet!InspectRing fabnet!InspectRing+0x2c; u contosoflt!Flt_Inspect contosoflt!Flt_Inspect+0x18; lmvm contosoflt",
+  "dq fabnet!g_ring L1; !pool poi(fabnet!g_ring); dps fabnet!g_ring L8; x fabnet!*",
+  "u fabnet!MapRing fabnet!ReceiveThread; u fabnet!ResetRing fabnet!ReceiveThread; u fabnet!DriverEntry+278 fabnet!DriverEntry+2f0",
+  ".trap; r rcx,rdx,r9; .frame 5; dv; !pte ffff9781d55b4000; !pte ffff9781d55b3000",
+  "u contosoflt!Flt_Inspect L16; u fabnet!Flt_Inspect L8",
+  "db ffff9781d55b3ff0 L10; db ffff9781d55b0000 L10; db ffff9781d55b1000 L4; db ffff9781d55b2000 L4"
+ ],
+ "turns": 9,
+ "cost_usd": 0.1384569,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 21031,
+  "cache_read_input_tokens": 178329,
+  "output_tokens": 3646,
+  "output_tokens_details": {
+   "thinking_tokens": 1425
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 21031,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1256,
+    "cache_read_input_tokens": 29236,
+    "cache_creation_input_tokens": 875,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 875
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "fabnet.sys most likely caused this crash, though I couldn't confirm that from the dump.\n\n**What crashed**\n- The bugcheck is PAGE_FAULT_IN_NONPAGED_AREA (0x50). It was a read of `ffff9781d55b4000`, and the machine had been up only 39 seconds.\n- The faulting stack is `fabnet!Inspector` \u2192 `fabnet!InspectRing+0x22` \u2192 `contosoflt!Flt_Inspect+0x10`. contosoflt.sys is a third-party driver.\n- `Flt_Inspect` is a plain byte-by-byte hash loop: it reads `rcx++`, `edx` times. Its code is correct for the buffer and length it is given.\n\n**Why I blame fabnet**\n- `fabnet!InspectRing` passes `Flt_Inspect` the pointer `g_ring` and a hard-coded length of `0x4000`. It never checks that the mapping really covers that much.\n- `fabnet!MapRing` builds `g_ring` like this:\n  - It calls `MmAllocatePagesForMdlEx` for 0x4000 bytes.\n  - It only checks that the returned MDL is non-NULL.\n  - It does not check that the MDL's `ByteCount` is the full 0x4000. That API is allowed to return fewer pages than requested.\n  - It then maps the MDL with `MmMapLockedPagesSpecifyCache` and stores the result in `g_ring`, again without checking the result or the mapped size.\n- The fault is at a page-aligned address, `ffff9781d55b4000`. That fits the mapping being shorter than `0x4000`, or `g_ring` being stale or unmapped, so the read ran off the end.\n- I couldn't confirm either one. The pages for `g_ring`, `g_ringMdl` and the ring itself are not in the dump, and `!pte` and `!pool` failed.\n\n**What to fix**\n- In `fabnet!MapRing`, check `MmGetMdlByteCount(mdl)` against the size you requested. Free the MDL and fail if it is short.\n- Check the return value of `MmMapLockedPagesSpecifyCache`.\n- Don't publish `g_ring` until it is valid. `Inspector` can start calling `InspectRing` before it is, so have it check `g_ring` for NULL, or wait for the ring to be mapped.\n- Pass `InspectRing` the actual mapped length instead of `0x4000`.\n\nRoot cause: fabnet.sys passes contosoflt!Flt_Inspect a ring buffer (`g_ring`) and a hard-coded 0x4000 length, but the ring mapping built by `MapRing` (`MmAllocatePagesForMdlEx` + `MmMapLockedPagesSpecifyCache`) is never checked for full size, mapping failure or readiness. The hash loop reads past the mapped pages and takes a page fault in contosoflt.sys at `ffff9781d55b4000`.\nFix here: fabnet.sys, `MapRing` and `InspectRing`. Verify the MDL byte count and the mapping result, and don't expose `g_ring` until it's valid. Pass the real mapped length to `Flt_Inspect`.",
+ "error": null
+}

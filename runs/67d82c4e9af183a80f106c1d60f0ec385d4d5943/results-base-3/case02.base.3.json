@@ -1,0 +1,59 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 27.7,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "u fabnet!InspectRing fabnet!InspectRing+0x30; !pte ffff9781d55b4000; db ffff9781d55b3ff0 L10; ub contosoflt!Flt_Inspect+0x10; u contosoflt!Flt_Inspect L10",
+  "dq fabnet!g_ring L1; !pool ffff9781d55b3000; ln fffff80010a01b86; dps fabnet!g_ring-0x20 L10; x fabnet!*",
+  "u fabnet!MapRing fabnet!MapRing+0x70; u fabnet!ResetRing fabnet!ResetRing+0x40; !mdl poi(fabnet!g_ringMdl)",
+  "dt nt!_MDL 0xffff858a5dc0a330; u fabnet!Inspector fabnet!Inspector+0x20"
+ ],
+ "turns": 7,
+ "cost_usd": 0.11398169999999999,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 19998,
+  "cache_read_input_tokens": 103317,
+  "output_tokens": 2363,
+  "output_tokens_details": {
+   "thinking_tokens": 363
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 19998,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1304,
+    "cache_read_input_tokens": 26426,
+    "cache_creation_input_tokens": 2654,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2654
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The dump is analyzed. The crash is a use-after-free of a ring buffer in our driver, fabnet.sys. The fault shows up inside contosoflt.sys, but only because fabnet passed it a stale pointer.\n\n**What the dump shows**\n- The bugcheck is `PAGE_FAULT_IN_NONPAGED_AREA` (0x50). A read at `ffff9781d55b4000` faulted at `contosoflt!Flt_Inspect+0x10`. The PTE for that address is zero.\n- Flt_Inspect is a simple hash loop, a byte read followed by an FNV-style multiply. It trusts the buffer pointer and length its caller gives it.\n- The stack is `fabnet!Inspector` \u2192 `fabnet!InspectRing` \u2192 `contosoflt!Flt_Inspect`, on a fabnet system thread. `InspectRing` loads the global `fabnet!g_ring` and passes it with a length of 0x4000.\n- `g_ring` is created in `MapRing`. It calls `MmAllocatePagesForMdlEx` for 0x4000 bytes, then `MmMapLockedPagesSpecifyCache`, and stores the mapped address in `g_ring`.\n- `ResetRing` calls `MmUnmapLockedPages` and `MmFreePagesFromMdl`, then `ExFreePoolWithTag` on the MDL. It never sets `g_ring` or `g_ringMdl` to NULL.\n- In the dump, `g_ring` still holds `ffff9781d55b4000`, but that address is no longer mapped. The MDL has `MdlFlags = 0`, which means it is freed and unmapped.\n- `Inspector` loops on `InspectRing` with a delay and takes no lock or other synchronization against `ResetRing`. The crash came about 39 seconds after boot, so this is a race between the two. `Inspector` read the pointer after `ResetRing` had torn down the mapping.\n\ncontosoflt.sys behaved correctly given what it was handed. The defect is in fabnet's buffer lifetime handling.\n\n**What to fix in fabnet.sys**\n- Make `ResetRing` stop the `Inspector` thread, or otherwise wait for it to finish, before it unmaps and frees the ring.\n- Alternatively, guard `g_ring`, `g_ringMdl` and their users with a lock. Take it in `InspectRing` for the whole Flt_Inspect call, and take it in `ResetRing` for the teardown.\n- In `ResetRing`, set `g_ring` and `g_ringMdl` to NULL after freeing them. Have `InspectRing` check for NULL before it calls Flt_Inspect.\n\nRoot cause: fabnet.sys frees and unmaps its 0x4000-byte ring buffer in `ResetRing`, while the `Inspector` thread keeps using the stale `g_ring` pointer. `InspectRing` passes that pointer to `contosoflt!Flt_Inspect`, which reads the unmapped page and bugchecks with 0x50.\nFix here: fabnet.sys, in `ResetRing`, `InspectRing` and `Inspector`. Synchronize ring teardown with the inspector thread, and NULL out `g_ring` and `g_ringMdl` after freeing them. No change is needed in contosoflt.sys.",
+ "error": null
+}

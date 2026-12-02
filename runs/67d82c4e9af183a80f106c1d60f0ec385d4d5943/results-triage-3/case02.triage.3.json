@@ -1,0 +1,57 @@
+{
+ "case": "case02",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 28.9,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "u fabnet!InspectRing fabnet!InspectRing+0x30; uf contosoflt!Flt_Inspect; !pte ffff9781d55b4000; !address ffff9781d55b3000",
+  "dq fabnet!g_ring L1; !pool ffff9781d55b0000; !pool ffff9781d55b3000; ln ffff9781d55b4000; x fabnet!*",
+  "u fabnet!ResetRing fabnet!ResetRing+0x40; u fabnet!MapRing fabnet!MapRing+0x70; dq fabnet!g_ringMdl L1; dt nt!_MDL ffff858a`5dc0a330"
+ ],
+ "turns": 6,
+ "cost_usd": 0.1062162,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 19184,
+  "cache_read_input_tokens": 103022,
+  "output_tokens": 1915,
+  "output_tokens_details": {
+   "thinking_tokens": 277
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 19184,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1007,
+    "cache_read_input_tokens": 26109,
+    "cache_creation_input_tokens": 2155,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2155
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've traced the crash to a stale pointer that fabnet passes to the contosoflt driver. Here is what I found.\n\n**What crashed:** Bugcheck 0x50 (PAGE_FAULT_IN_NONPAGED_AREA). The fault came from the `fabnet!Inspector` system thread. `fabnet!InspectRing` calls `contosoflt!Flt_Inspect(g_ring, 0x4000, &out)`. `Flt_Inspect` is a simple byte-hash loop, and it faulted on its first read of `g_ring` at `ffff9781d55b4000`. The PTE for that address is zero, so the page is not mapped.\n\n**Why the address is bad:** `g_ring` is a 16 KB view that `fabnet!MapRing` creates. `MapRing` allocates pages with `MmAllocatePagesForMdlEx` and maps them with `MmMapLockedPagesSpecifyCache`. `fabnet!ResetRing` then calls `MmUnmapLockedPages`, `MmFreePagesFromMdl` and `ExFreePoolWithTag` on the MDL. It never sets `g_ring` or `g_ringMdl` to NULL, and nothing stops `Inspector` from running. The dump shows `g_ring` and the MDL's `MappedSystemVa` both still holding the unmapped address, and the MDL has not been cleared.\n\n**Why contosoflt isn't the cause:** Its code is correct for the buffer it was given. It only appears in the bugcheck because that is where the read happened.\n\n**Next step in the fabnet source:** Fix the lifetime of the ring buffer in the code that calls `ResetRing`, `MapRing` and `Inspector`.\n- Stop or synchronize the `Inspector` thread before `ResetRing` frees the ring.\n- Take a lock around the ring pointer.\n- Set `g_ring` and `g_ringMdl` to NULL after freeing.\n- Have `InspectRing` check for NULL before it calls `Flt_Inspect`.\n\nRoot cause: fabnet's `ResetRing` unmaps and frees the ring buffer (`g_ring`/`g_ringMdl`) without clearing the pointers or stopping the `Inspector` thread. `InspectRing` then passes the stale, unmapped address to `contosoflt!Flt_Inspect`, which faults reading it.\nFix here: In fabnet, make `ResetRing` and `Inspector`/`InspectRing` synchronize. Quiesce the thread or hold a lock during the reset, NULL `g_ring` and `g_ringMdl` after freeing, and have `InspectRing` skip the call when `g_ring` is NULL.",
+ "error": null
+}

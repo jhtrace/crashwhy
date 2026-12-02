@@ -1,0 +1,53 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 77.7,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command"
+ ],
+ "commands": [
+  ".reload /f; ub fabnet!LogEvent+0x25 L8; u fabnet!LogEvent L14; u fabnet!DrainQueue L20; r; !irql"
+ ],
+ "turns": 4,
+ "cost_usd": 0.0661106,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 11816,
+  "cache_read_input_tokens": 54266,
+  "output_tokens": 1340,
+  "output_tokens_details": {
+   "thinking_tokens": 180
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 11816,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 851,
+    "cache_read_input_tokens": 17322,
+    "cache_creation_input_tokens": 3575,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3575
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The system bugchecked with IRQL_NOT_LESS_OR_EQUAL (0xA). Our driver `fabnet.sys` allocated paged pool while it held a spinlock.\n\n- **Stack:** `fabnet!QueueWorker` calls `fabnet!DrainQueue`, which calls `fabnet!LogEvent`. That calls `ExAllocatePoolWithTag` and faults inside `nt!ExAllocateHeapPool`. The faulting address `ffff8280b76d5042` was being written at IRQL 2 (DISPATCH_LEVEL).\n- **Where the IRQL comes from:** `DrainQueue` calls `KeAcquireSpinLockRaiseToDpc(&g_queueLock)`. If the queue is empty, it calls `LogEvent` before it releases the lock. The debugger confirms the saved IRQL on the crashing CPU is 2.\n- **The bad call:** `LogEvent` disassembles to `ExAllocatePoolWithTag(1, 0x80, 'FLog')`. Pool type 1 is `PagedPool`. Paged pool can't be touched at DISPATCH_LEVEL, because its pages or metadata may not be resident, so the access faults.\n- **Other drivers:** I found no sign of another vendor's driver being involved. Several modules, such as `win32k` and `contosoflt`, had no symbols. The crash stack is only `fabnet` and `nt`.\n\nRoot cause: `fabnet!LogEvent` allocates `PagedPool` (`ExAllocatePoolWithTag(1, 0x80, 'FLog')`). `fabnet!DrainQueue` calls it while holding the spinlock `g_queueLock` at DISPATCH_LEVEL, which triggers the page fault.\nFix here: in `fabnet.sys`, change the `LogEvent` allocation to `NonPagedPoolNx` (or use `ExAllocatePool2` with `POOL_FLAG_NON_PAGED`). Better still, move the `LogEvent` call in `DrainQueue` (the empty-queue branch) to after `KeReleaseSpinLock`, so nothing logs or allocates while the lock is held.",
+ "error": null
+}

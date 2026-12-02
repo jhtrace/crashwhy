@@ -1,0 +1,57 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 28.0,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "uf fabnet!TrimCache; lsa fabnet!TrimCache+0x2e",
+  "dq fabnet!g_meta L40; x fabnet!g_*",
+  "!pool ffffc002423173c0; dq ffffc002423173a0 L12; !pool ffffc00242317460"
+ ],
+ "turns": 6,
+ "cost_usd": 0.0890066,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 14582,
+  "cache_read_input_tokens": 99406,
+  "output_tokens": 2071,
+  "output_tokens_details": {
+   "thinking_tokens": 675
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 14582,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1015,
+    "cache_read_input_tokens": 22625,
+    "cache_creation_input_tokens": 1039,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1039
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm checking the pool memory around the pointers `fabnet` was freeing. It looks like the pool headers were overwritten. I have enough to conclude.\n\n**What happened:** The system hit bugcheck 0x50 (PAGE_FAULT_IN_NONPAGED_AREA) 35 seconds after boot. The `CacheJanitor` system thread in `fabnet.sys` called `TrimCache` (fabnet.c:99). `TrimCache` loops over `g_meta[0..63]` and calls `ExFreePoolWithTag(g_meta[i], 'FMet')`. `nt!ExFreeHeapPool` then read a bad address, `ffff80f9000019b0`, which is a bogus pool-header lookup.\n\n**Why the free fails:** The `g_meta` blocks are in the same nonpaged pool as `fabnet`'s `FFrm` frame buffers, and their memory holds the ASCII text of the frame `FABNET-RX-FRAME:SENSOR-0042-TEMPERATURE-READING-21.5C-OK-0000\u2026`. That text is the same as `fabnet!g_banner`, which is the received frame payload. So the frame data was written past the end of an `FFrm` buffer, into the next pool block. It overwrote that block's pool header and contents. When `TrimCache` later freed the damaged `g_meta` block, the pool code followed the garbage header and faulted. Since the free failed, the real bug is the overrun that happened earlier, not `TrimCache`.\n\nI didn't read the `fabnet` source for the copy that overruns. I inferred the overrun from the pool contents. `TrimCache` and `ExFreePool` are only where the damage showed up.\n\nRoot cause: `fabnet.sys` copies received frame data past the end of its `FFrm` pool buffer. That corrupts the neighbouring `g_meta` pool block's header, and the free in `fabnet!TrimCache` (called from `CacheJanitor`) then bugchecks.\n\nFix here: In `fabnet.c`, find where received frames are copied into the `FFrm` buffers and bound the copy to the allocated size. Validate the frame length against the buffer size before copying. Then test with Driver Verifier special pool enabled on `fabnet.sys`, which should flag the overrun at the faulting write. `TrimCache` at line 99 needs no change.",
+ "error": null
+}

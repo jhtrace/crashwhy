@@ -1,0 +1,61 @@
+{
+ "case": "case10",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 35.4,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "u fabnet!InspectRing fabnet!InspectRing+0x30; u contosoflt!Flt_Inspect contosoflt!Flt_Inspect+0x20; lm m contosoflt; lm m fabnet",
+  "dq fabnet!g_ring L1; !pool @@(poi(fabnet!g_ring)) ; x fabnet!*; !address ffff9781d55b3ff0",
+  "u fabnet!MapRing fabnet!Flt_Inspect; u fabnet!ResetRing fabnet!ReceiveThread; u fabnet!DriverEntry+2b2-0x60 fabnet!DriverEntry+2f0",
+  "r; !pte ffff9781d55b3000 ffff9781d55b2000 ffff9781d55b1000 ffff9781d55b0000; dq fabnet!g_ringMdl L1; db fabnet!g_ring L8",
+  ".trap; .frame 4; r; .frame 5; dq @rsp L8"
+ ],
+ "turns": 8,
+ "cost_usd": 0.1519342,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 25878,
+  "cache_read_input_tokens": 161062,
+  "output_tokens": 3228,
+  "output_tokens_details": {
+   "thinking_tokens": 1151
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25878,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1381,
+    "cache_read_input_tokens": 34011,
+    "cache_creation_input_tokens": 949,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 949
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in fabnet.sys. It passes a 0x4000-byte length to a contosoflt routine, but the ring buffer is shorter than that. The dump didn't preserve the ring or MDL data, so I couldn't confirm the buffer's size directly.\n\n- **Bugcheck:** `PAGE_FAULT_IN_NONPAGED_AREA (0x50)`. The CPU read `ffff9781d55b4000`, a page that isn't mapped. This happened 39 seconds after boot.\n- **Stack:** `fabnet!Inspector` \u2192 `fabnet!InspectRing+0x22` \u2192 `contosoflt!Flt_Inspect+0x10`, which faulted. contosoflt.sys is a third-party driver, and it has only export symbols.\n- **The call:** `InspectRing` loads `fabnet!g_ring` into rcx and sets edx to `0x4000`. It then calls `Flt_Inspect`, which hashes the buffer one byte at a time. The faulting instruction is `movzx eax, byte ptr [rcx]`, so it ran past the end of the mapped memory.\n- **Where the ring comes from:** `fabnet!MapRing` calls `MmAllocatePagesForMdlEx` for 0x4000 bytes, then maps the result with `MmMapLockedPagesSpecifyCache`.\n  - It never checks that the MDL covers the full 0x4000 bytes. `MmAllocatePagesForMdlEx` is allowed to return fewer pages than requested.\n  - It never checks that the mapping call succeeded.\n  - `InspectRing` hardcodes `0x4000` instead of using the actual MDL byte count.\n- **Why I think the mapping is short:** the fault is exactly at a page boundary (`...d55b4000`). A full 0x4000-byte mapping starting at the ring's base wouldn't be read past its end. So the mapping is probably shorter than 0x4000 bytes.\n- **Related bug:** `ResetRing` unmaps and frees the ring but doesn't clear `g_ring` or `g_ringMdl`. Anything that uses the ring afterwards is a use-after-free. I didn't find evidence that this caused this crash.\n\ncontosoflt is behaving as designed. It trusts the caller's length, so I don't see a contosoflt defect here.\n\nRoot cause: fabnet.sys (`InspectRing`/`MapRing`) hands `Flt_Inspect` in contosoflt.sys a hardcoded 0x4000-byte length for `g_ring`. The ring mapping isn't verified to be that long, so the hash loop reads past the mapped pages and faults.\n\nFix here: in fabnet.sys, make `MapRing` check that the MDL's `ByteCount` is at least 0x4000 and that the mapping succeeded. It should fail the driver load or retry otherwise. Pass `InspectRing` the validated length instead of a constant. Have `ResetRing` set `g_ring` and `g_ringMdl` to NULL after freeing them, and have `InspectRing` bail out when `g_ring` is NULL.",
+ "error": null
+}

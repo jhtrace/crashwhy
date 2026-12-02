@@ -1,0 +1,65 @@
+{
+ "case": "case10",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 37.5,
+ "tool_calls": 9,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "u fabnet!InspectRing fabnet!InspectRing+0x30; u contosoflt!Flt_Inspect L8; lmvm contosoflt; lmvm fabnet",
+  "dq fabnet!g_ring L1; !pool poi(fabnet!g_ring); db ffff9781d55b3ff0 L20; r rcx,rdx; ln poi(fabnet!g_ring)",
+  "x fabnet!*ring*; uf fabnet!Inspector; .frame 4; r",
+  "uf fabnet!MapRing; uf fabnet!ResetRing",
+  "uf contosoflt!Flt_Inspect; uf fabnet!Flt_Inspect",
+  ".frame /r 4; !pte ffff9781d55b3000; !pte ffff9781d55b4000; uf fabnet!DriverEntry",
+  "uf fabnet!Housekeeping; !thread ffff858a5d817040 "
+ ],
+ "turns": 10,
+ "cost_usd": 0.1711515,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 29617,
+  "cache_read_input_tokens": 178335,
+  "output_tokens": 3481,
+  "output_tokens_details": {
+   "thinking_tokens": 1135
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 29617,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1281,
+    "cache_read_input_tokens": 36718,
+    "cache_creation_input_tokens": 1980,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1980
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free in fabnet.sys, not a bug in contosoflt.sys. contosoflt only hashes the buffer it's handed. I couldn't read the ring pointer or ring memory from the dump, so the sequence below comes from the disassembly and the stack, not from the freed memory itself.\n\n**What the dump shows**\n- The bugcheck is `PAGE_FAULT_IN_NONPAGED_AREA` (0x50), a read of `ffff9781d55b4000` at about 39 seconds of uptime.\n- The faulting instruction is in `contosoflt!Flt_Inspect+0x10`, a byte-by-byte hash loop.\n- The caller is `fabnet!InspectRing`, running on the `fabnet!Inspector` system thread. It passes `g_ring` as the buffer with length 0x4000 on every pass.\n- `MapRing` sets `g_ring` and `g_ringMdl`. It allocates 0x4000 bytes with `MmAllocatePagesForMdlEx` and maps them with `MmMapLockedPagesSpecifyCache`. It never checks that the MDL covers the full 0x4000 bytes.\n- `Inspector` loops forever: `InspectRing`, sleep, `InspectRing`.\n- The `Housekeeping` thread sleeps about 30 seconds and then calls `ResetRing`. `ResetRing` unmaps the pages with `MmUnmapLockedPages` and frees them with `MmFreePagesFromMdl`. It then frees the MDL, but it never sets `g_ring` or `g_ringMdl` to NULL, and nothing stops or synchronizes with the `Inspector` thread.\n- So `Inspector` keeps hashing the unmapped, freed range on its next pass, and the access faults.\n\n**Fix in fabnet.sys**\n- Stop or synchronize `Inspector` before `ResetRing` tears the ring down. For example, use an event or a lock that both threads honor, or have `Inspector` hold a lock while it reads the ring.\n- In `ResetRing`, set `g_ring` and `g_ringMdl` to NULL under that lock. `InspectRing` should skip its work when `g_ring` is NULL.\n- Check the MDL returned by `MmAllocatePagesForMdlEx` for a full 0x4000 bytes. If it's partial, free it and fail.\n- Free the MDL with `ExFreePool` and no tag, as the code does today. That is the correct call for an MDL from `MmAllocatePagesForMdlEx`.\n- The `ExFreePoolWithTag` call at the end of `ResetRing` passes a tag of 0, which may need a look.\n\nRoot cause: fabnet.sys frees and unmaps its shared ring buffer in `ResetRing` (called from `Housekeeping` after about 30 seconds) while the `Inspector` thread keeps using the stale `g_ring` pointer. `Inspector` passes it to `contosoflt!Flt_Inspect`, which reads the freed memory and takes a page fault. contosoflt.sys is only the victim.\nFix here: in fabnet.sys, `ResetRing`/`Housekeeping`/`Inspector`/`InspectRing`. Synchronize teardown with the `Inspector` thread and NULL `g_ring` and `g_ringMdl` before and after freeing, so `InspectRing` never uses a freed ring.",
+ "error": null
+}

@@ -1,0 +1,53 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 21.0,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command"
+ ],
+ "commands": [
+  "uf fabnet!LogEvent; uf fabnet!DrainQueue; .lines; ln fabnet!LogEvent"
+ ],
+ "turns": 4,
+ "cost_usd": 0.0764306,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 14400,
+  "cache_read_input_tokens": 53606,
+  "output_tokens": 1345,
+  "output_tokens_details": {
+   "thinking_tokens": 205
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 14400,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 763,
+    "cache_read_input_tokens": 19404,
+    "cache_creation_input_tokens": 2413,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2413
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The dump shows that fabnet calls `ExAllocatePoolWithTag(PagedPool, 0x80, 'FLog')` from `LogEvent` while the spinlock is held at DISPATCH_LEVEL (IRQL 2).\n\n**What happened**\n- The bugcheck is IRQL_NOT_LESS_OR_EQUAL (0xA). The faulting address `ffff8280b76d5042` is in paged pool. It was written at IRQL 2, and the page was not resident.\n- The stack is `fabnet!QueueWorker` \u2192 `fabnet!DrainQueue` \u2192 `fabnet!LogEvent+0x25` \u2192 `nt!ExAllocatePoolWithTag` \u2192 `nt!ExAllocateHeapPool`, where the fault hits.\n- `DrainQueue` calls `KeAcquireSpinLockRaiseToDpc(&g_queueLock)`. That raises IRQL to DISPATCH_LEVEL, and the lock is only released after the `LogEvent` call returns.\n- In the disassembly, `LogEvent` passes `ecx=1` (PagedPool) to the allocator. Paged pool can't be touched at IRQL 2, because its pages may be paged out.\n- The unlocked-path call is a \"queue empty\" log message. Even when the queue is empty, `LogEvent` still runs under the lock.\n\n**Secondary bug:** `LogEvent` has a bounds problem in its string-copy loop. When the copy fills the whole buffer, it writes the terminating NUL through `r8-1`. That is a minor off-by-one concern, not the cause of this crash.\n\nRoot cause: fabnet's `LogEvent` (fabnet.c:116) allocates PagedPool (type 1) while `DrainQueue` holds the `g_queueLock` spinlock at DISPATCH_LEVEL, so the allocator touches non-resident paged pool at IRQL 2.\n\nFix here: In fabnet.c `LogEvent`, allocate from NonPagedPoolNx instead of PagedPool. Alternatively, move the `LogEvent` call in `DrainQueue` so it runs after `KeReleaseSpinLock`. Also check the NUL-terminator write at the end of the copy loop for an off-by-one.",
+ "error": null
+}

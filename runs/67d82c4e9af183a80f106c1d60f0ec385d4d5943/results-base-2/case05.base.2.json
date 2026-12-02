@@ -1,0 +1,59 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 29.9,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "u fabnet!ComputeFee L12; ln fffff80143f31910; !pool fffff80143f31910; lmvm fabnet",
+  "x fabnet!*; .lines; ln fabnet!ComputeFee+0xa; !dh fabnet -f",
+  "!chkimg -d fabnet; !address fffff80143f31910; lm",
+  "db fabnet!ComputeFee+8 L8; u fabnet!RateFor L4; !lmi fabnet"
+ ],
+ "turns": 7,
+ "cost_usd": 0.117836,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 20771,
+  "cache_read_input_tokens": 124000,
+  "output_tokens": 2232,
+  "output_tokens_details": {
+   "thinking_tokens": 554
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 20771,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1061,
+    "cache_read_input_tokens": 28909,
+    "cache_creation_input_tokens": 944,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 944
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash was caused by our driver, fabnet.sys. I could not check the loaded code against the fabnet.sys file on disk (`!chkimg` couldn't read the image file). So I can't tell whether the bad call bytes come from the build or were changed in memory.\n\n**What happened**\n- The bugcheck is `PAGE_FAULT_IN_NONPAGED_AREA` (0x50). It is an execute fault, with the faulting instruction address equal to the address it tried to run, `fffff801\\`43f31910`.\n- That address is not mapped. It is outside fabnet's image, which spans `43b30000` to `43b36000`, and outside every other loaded module.\n- The stack is `fabnet!Billing+0x2d` \u2192 `fabnet!ComputeFee+0xf` \u2192 jump to `0xfffff80143f31910`. This is a system thread, 41 seconds after boot.\n- The crashing instruction in `ComputeFee` (fabnet.c line 261) is `call fffff801\\`43f31910`. It was encoded as `e8 11 08 40 00`.\n- The helper it should call is `fabnet!RateFor`, at `fffff801\\`43b31910`. That function is `and ecx,7` followed by a read from `g_rates`.\n- The call target is exactly 0x400000 higher than `RateFor`. The displacement is `0x00400811` where it should be `0x00000811`.\n- So the call to `RateFor` has a corrupt displacement and lands in unmapped memory. The code itself looks sound.\n\n**Not the cause**\n- No third-party driver is on the faulting path. The stack contains only nt and fabnet.\n\n**Remaining question**\n- A displacement that is off by exactly 0x400000 points to the build or link step rather than random memory corruption.\n- The module has no base relocation directory, and its image base is 0x140000000.\n- Check that the fabnet.sys being deployed is the one built with `fabnet.pdb`. Check for post-link patching or a rebase step that adjusts relative calls.\n\nRoot cause: In fabnet.sys, `ComputeFee` (fabnet.c line 261, called from `Billing`) makes a call to `RateFor` whose displacement is off by 0x400000. The call goes to unmapped address `fffff80143f31910` instead of `fabnet!RateFor` at `fffff80143b31910`, which causes the 0x50 execute fault.\nFix here: Rebuild fabnet.sys cleanly and redeploy it. Compare the `ComputeFee` \u2192 `RateFor` call bytes with the file on disk. Look for any post-link patching or rebasing step that corrupts relative calls. If `RateFor` is meant to be local, make it `static` or inline it.",
+ "error": null
+}

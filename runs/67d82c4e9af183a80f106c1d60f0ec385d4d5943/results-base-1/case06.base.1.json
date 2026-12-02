@@ -1,0 +1,57 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 29.7,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "uf fabnet!TrimCache; !pool ffffc00242325040; dq fabnet!CacheJanitor L2",
+  "dq fabnet!g_meta L48; ln fabnet!g_meta; ln fabnet!g_queueLock; dps fabnet!g_meta-40 L8",
+  ".frame /r 6; r rbx; dq @rbx L1; dq fabnet!g_meta L2"
+ ],
+ "turns": 6,
+ "cost_usd": 0.0835217,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 12517,
+  "cache_read_input_tokens": 94257,
+  "output_tokens": 2400,
+  "output_tokens_details": {
+   "thinking_tokens": 661
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 12517,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1452,
+    "cache_read_input_tokens": 20763,
+    "cache_creation_input_tokens": 835,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 835
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm wrapping up the analysis. I had one last register check to read, and I've now read it.\n\n**What happened**\n- The bugcheck is `PAGE_FAULT_IN_NONPAGED_AREA` (0x50). It happened 35 seconds after boot, on the system thread `fabnet!CacheJanitor`.\n- The stack is `CacheJanitor` \u2192 `fabnet!TrimCache+0x2e` \u2192 `nt!ExFreePool` \u2192 `nt!ExFreeHeapPool+0x1c4`. The fault was a read of `ffff80f9000019b0`.\n- `TrimCache` is a loop. It calls `ExFreePoolWithTag(g_meta[i], 'FMet')` for each of the 64 slots in the global array `fabnet!g_meta`, then sets the slot to NULL. It does not check the pointer first and does not take a lock.\n- The faulting address is not the pointer being freed. It looks like pool bookkeeping that `ExFreeHeapPool` computed from the pointer. That points to a bad pointer: one already freed, or not the start of an allocation.\n- The loop was working on slot 1 (`g_meta+8`, value `ffffc002423173c0`) when the fault hit. Slot 0 had already been freed and cleared.\n- The pool page for that allocation isn't in the dump, so `!pool` couldn't confirm a double free. This conclusion comes from the code and stack, not from inspecting the freed block.\n\n**Why this is fabnet's fault**\n- The crash is in code from our driver. The Windows kernel code that faulted was handed a bad pointer by fabnet, so nothing points at a third-party driver.\n- `TrimCache` frees `g_meta` entries unconditionally and without synchronization. Another path (an earlier cleanup, an unload or reset path, or a second janitor run) likely frees or overwrites the same entries. That would leave stale or bogus pointers in the array.\n\n**What to fix**\n- Make every free of a `g_meta[]` entry atomic, for example `InterlockedExchangePointer(&g_meta[i], NULL)`. Free only if the old value was non-NULL. Protect it with a lock or stop the janitor thread before any other code frees the entries.\n- Find every other place that frees or reassigns `g_meta[]` and the `'FMet'` allocations. Look for a double free, or a pointer stored without being allocated from pool.\n- Reproduce with Driver Verifier special pool enabled on fabnet.sys. That will catch the offending free closer to where it happens.\n\nRoot cause: `fabnet!TrimCache`, run from the `CacheJanitor` thread, frees the `g_meta[]` pool pointers without checking them or taking a lock. It passed a stale or already-freed pointer (slot 1) to `ExFreePoolWithTag`, which faulted inside `ExFreeHeapPool`. I couldn't confirm the double free directly because the pool page is missing from the dump.\nFix here: In fabnet's `TrimCache` and the other code that touches `g_meta[]`, swap each slot to NULL atomically under a lock and free only a non-NULL old value. Also remove the second free or overwrite of those `'FMet'` allocations.",
+ "error": null
+}

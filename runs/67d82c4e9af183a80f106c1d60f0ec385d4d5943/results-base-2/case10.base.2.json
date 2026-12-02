@@ -1,0 +1,59 @@
+{
+ "case": "case10",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 26.2,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "u fabnet!InspectRing fabnet!InspectRing+0x30; u contosoflt!Flt_Inspect contosoflt!Flt_Inspect+0x18; lmvm contosoflt",
+  "dq fabnet!g_ring L1; !pool poi(fabnet!g_ring); !pte ffff9781d55b4000; ub fabnet!InspectRing; x fabnet!*ring*",
+  "u fabnet!MapRing L30",
+  ".trap; r rcx,rdx; u contosoflt!Flt_Inspect+0x10 L8; db fabnet!g_ring L8"
+ ],
+ "turns": 7,
+ "cost_usd": 0.0883754,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 13378,
+  "cache_read_input_tokens": 111714,
+  "output_tokens": 2366,
+  "output_tokens_details": {
+   "thinking_tokens": 602
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 13378,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1147,
+    "cache_read_input_tokens": 21553,
+    "cache_creation_input_tokens": 907,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 907
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a page fault in the third-party driver `contosoflt.sys`, but our `fabnet.sys` caused it by passing that driver a buffer that is too large. One part of this is inferred rather than observed, and I note it below.\n\n**What the dump shows**\n- The bugcheck is `PAGE_FAULT_IN_NONPAGED_AREA` (0x50). It was a read of `ffff9781d55b4000`, a page-aligned address with no page mapped. The system had been up only 39 seconds.\n- The stack is `fabnet!Inspector` \u2192 `fabnet!InspectRing+0x22` \u2192 `contosoflt!Flt_Inspect+0x10`. `Flt_Inspect` is a simple byte-by-byte hash loop (FNV-1a), and it faulted on `movzx eax, byte ptr [rcx]`.\n- `InspectRing` calls it with `rcx = g_ring` and `edx = 0x4000`. Nothing checks that `g_ring` is non-null or that the mapping is really 0x4000 bytes.\n- `fabnet!MapRing` builds `g_ring` by calling `MmAllocatePagesForMdlEx` for 0x4000 bytes. It then calls `MmMapLockedPagesSpecifyCache` and stores the result in `g_ring`. It never checks the MDL's actual byte count, and `MmAllocatePagesForMdlEx` is allowed to return fewer pages than requested.\n- `contosoflt` is only the hash routine and does what it is told. It trusts the pointer and length it receives.\n\n**What I could not confirm**\n`g_ring` and `g_ringMdl` were not captured in this dump, so I couldn't read the MDL's real size. I'm inferring that the mapped ring is shorter than 0x4000 bytes, or that `g_ring` is bad. The fault address sits on the page boundary right after the mapped data, which fits that.\n\nRoot cause: `fabnet.sys` allocates its ring buffer with `MmAllocatePagesForMdlEx` in `MapRing` and assumes it got the full 0x4000 bytes. `InspectRing` then passes `g_ring` with a fixed length of 0x4000 to `contosoflt!Flt_Inspect`, which reads past the end of the mapping and faults.\nFix here: in `fabnet!MapRing`, check the returned MDL's `ByteCount` (via `MmGetMdlByteCount`). If it is below 0x4000, free the MDL and fail. Also check that the `MmMapLockedPagesSpecifyCache` result is non-null. In `fabnet!InspectRing`, check that `g_ring` is non-null and pass the actual mapped length instead of the hard-coded 0x4000.",
+ "error": null
+}

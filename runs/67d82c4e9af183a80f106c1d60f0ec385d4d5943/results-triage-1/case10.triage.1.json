@@ -1,0 +1,59 @@
+{
+ "case": "case10",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 29.4,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "u fabnet!InspectRing fabnet!InspectRing+0x30; u contosoflt!Flt_Inspect contosoflt!Flt_Inspect+0x18; !pte ffff9781d55b4000; lmvm contosoflt",
+  "dq fabnet!g_ring L1; !pool @@(poi(fabnet!g_ring)); dps fabnet!g_ring-0x10 L8; ub fabnet!InspectRing; x fabnet!*ring*",
+  "u fabnet!MapRing L30",
+  ".trap; r rcx,rdx; u fabnet!ResetRing L20"
+ ],
+ "turns": 7,
+ "cost_usd": 0.09765210000000002,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 15428,
+  "cache_read_input_tokens": 116881,
+  "output_tokens": 2422,
+  "output_tokens_details": {
+   "thinking_tokens": 690
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15428,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1226,
+    "cache_read_input_tokens": 22972,
+    "cache_creation_input_tokens": 1535,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1535
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "**Root cause:** The crash is a `PAGE_FAULT_IN_NONPAGED_AREA` (0x50) read fault. It happened in a `fabnet.sys` system thread (`Inspector` \u2192 `InspectRing`). That thread called `contosoflt!Flt_Inspect`, a third-party hashing routine, with `g_ring` and a length of 0x4000. `Flt_Inspect` read the first byte of that buffer, at `ffff9781d55b4000`. The page was not present.\n\nHow I got there:\n- **Buffer size:** `fabnet!MapRing` allocates exactly 0x4000 bytes with `MmAllocatePagesForMdlEx`. It maps them with `MmMapLockedPagesSpecifyCache` and stores the result in `g_ring`. The length passed to `Flt_Inspect` matches the allocation, so this is not an overrun.\n- **Where it faulted:** The faulting address is page-aligned and looks like the start of the ring. That points to a ring that had already been unmapped, not one that was read past its end.\n- **Stale pointer:** `fabnet!ResetRing` calls `MmUnmapLockedPages` and `MmFreePagesFromMdl`, then frees the MDL. It never sets `g_ring` or `g_ringMdl` to NULL. `InspectRing` doesn't check `g_ring` or take a lock before using it. If the ring is reset or torn down while the `Inspector` thread runs, the thread reads a dangling mapping.\n- **Not confirmed:** The dump doesn't include `fabnet`'s data section, so I couldn't read `g_ring` directly. I also couldn't confirm that `ResetRing` ran before the crash. The stale-pointer cause is inferred from the code, not observed. The system had been up only 39 seconds.\n- **Why it isn't contosoflt:** `contosoflt` only dereferenced the pointer it was given. The `Flt_Inspect` bucket in the analysis is only the faulting frame.\n\n**Fix here:** In `fabnet.sys`, make `InspectRing` and `ResetRing` safe against each other.\n- Protect `g_ring` with a lock or rundown reference, so `InspectRing` can't use the buffer while `ResetRing` frees it.\n- Stop or wait for the `Inspector` thread before unmapping.\n- Set `g_ring` and `g_ringMdl` to NULL after freeing them.\n- Check `g_ring != NULL` in `InspectRing` before calling `Flt_Inspect`.\n- Check the `MapRing` result for failure too.",
+ "error": null
+}

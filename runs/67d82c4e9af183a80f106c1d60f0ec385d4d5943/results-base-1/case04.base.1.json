@@ -1,0 +1,73 @@
+{
+ "case": "case04",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 65.8,
+ "tool_calls": 13,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "u fabnet!ComputeFee fabnet!ComputeFee+0x18; ln fffff80143f31910; !address fffff80143f31910; lm m fabnet",
+  "lmDva a fffff80143b60000; .imgscan; ub fffff80143b310ff L1; dps fabnet!ComputeFee-10 L2; x fabnet!*",
+  "lmva a fffff80143b60000; x fabnet!*; lm",
+  "x fabnet!*; lm",
+  "!chkimg -d fabnet; u fabnet!RateFor L3; .sympath+ D:\\cases\\case04; lmvm fabnet",
+  "u fabnet!Inspector L12; u fabnet!InspectRing L16; u fabnet!Flt_Inspect L6; !chkimg -d contosoflt; lmvm contosoflt; db fffff80143b310f0 L20",
+  "x contosoflt!*; u contosoflt!Flt_Inspect L30",
+  "u fabnet!MapRing L20; u fabnet!ResetRing L8; u fabnet!TrimCache L12; u fabnet!CacheJanitor L12",
+  "u fabnet!ResetRing+0x2c L6; u fabnet!ReceiveThread L22; u fabnet!Housekeeping L14",
+  "u fabnet!BuildFrame L16; dq fabnet!g_frames L4; dq fabnet!g_meta L4; !pool poi(fabnet!g_frames)",
+  "!pte fffff80143b310fd; !chkimg -d -v fabnet; !pool fffff80143b310fd; dd fabnet!g_scenario L1"
+ ],
+ "turns": 14,
+ "cost_usd": 0.2289099,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 34979,
+  "cache_read_input_tokens": 376539,
+  "output_tokens": 5128,
+  "output_tokens_details": {
+   "thinking_tokens": 2256
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 34979,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1344,
+    "cache_read_input_tokens": 42773,
+    "cache_creation_input_tokens": 1287,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1287
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "**Summary:** fabnet.sys crashed because its own code was corrupted in memory. I could not identify what wrote the bad byte.\n\n**What the dump shows**\n- The bugcheck is 0x50 (PAGE_FAULT_IN_NONPAGED_AREA). The faulting instruction pointer is `fffff801'43f31910`, which is not mapped. The stack is `fabnet!Billing+0x2d` \u2192 `fabnet!ComputeFee+0xf` \u2192 bad address.\n- `ComputeFee+0xa` is `call rel32` with the bytes `e8 11 08 40 00`. That call should land on `fabnet!RateFor` at `fffff801'43b31910`. With the bytes as found, it lands 0x400000 higher, at `43f31910`.\n- `!chkimg -d -v fabnet` compares the loaded image with `D:\\cases\\case04\\fabnet.sys`. It finds exactly one differing byte in the whole image, at `fffff80143b310fd` (`ComputeFee+0xd`). The file has `00` and memory has `40`. The `.rdata` and `.pdata` sections are clean.\n- That page is a normal read-only image page, so some code wrote to it through another mapping or by a stray pointer. The disk file is fine. This is not a bad build, and it is not a bad function pointer in the source.\n- I ruled out contosoflt, the third-party driver loaded next to fabnet. Its `Flt_Inspect` only reads the buffer it is given and increments its own counter, and `!chkimg` finds its image clean.\n\n**Where the cause is likely to be**\n- fabnet's ring-buffer code looks the most suspect. `MapRing` maps pages from `MmAllocatePagesForMdlEx` as writable.\n- `ResetRing`, which `Housekeeping` calls, unmaps and frees those pages. It does not clear `g_ring`, and `InspectRing` keeps passing `g_ring` to `Flt_Inspect`.\n- In this dump `g_ring` and `g_ringMdl` are both 0. So I did not confirm that a stale ring mapping caused the write, and I did not find the actual writer.\n\nRoot cause: A single byte of fabnet.sys's `.text` was overwritten in memory (`00` became `40` at `ComputeFee+0xd`). That turned the call to `RateFor` into a jump to the unmapped address `fffff801'43f31910`, so `Billing` \u2192 `ComputeFee` faulted. The stray write most likely comes from fabnet's own ring-buffer handling (`MapRing`/`ResetRing`/`InspectRing`), but I did not prove it.\n\nFix here: In fabnet.sys, find the writer. Start with the `g_ring` lifetime in `ResetRing`: set `g_ring` and `g_ringMdl` to NULL after unmapping and freeing them, and stop `InspectRing` and the other users from touching the ring after that. Then rerun with Driver Verifier special pool on fabnet.sys. Also make sure nothing maps the ring writable over memory that is later reused.",
+ "error": null
+}

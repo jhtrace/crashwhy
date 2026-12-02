@@ -1,0 +1,55 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 23.4,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "u fabnet!InspectRing fabnet!InspectRing+0x30; uf contosoflt!Flt_Inspect; dq fabnet!InspectRing-0x40 L2; x fabnet!*",
+  "uf fabnet!ResetRing; uf fabnet!MapRing; !pte ffff9781d55b4000; dt nt!_MDL ffff858a`5dc0a330"
+ ],
+ "turns": 5,
+ "cost_usd": 0.1009739,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 18992,
+  "cache_read_input_tokens": 83019,
+  "output_tokens": 1668,
+  "output_tokens_details": {
+   "thinking_tokens": 231
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 18992,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 936,
+    "cache_read_input_tokens": 25894,
+    "cache_creation_input_tokens": 2179,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2179
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash was caused by a use-after-free in our driver, fabnet.sys. The vendor driver contosoflt.sys only took the fault.\n\n**What the dump shows**\n- The bugcheck is 0x50 (PAGE_FAULT_IN_NONPAGED_AREA). It reads `ffff9781d55b4000` at `contosoflt!Flt_Inspect+0x10`, a byte-by-byte hash loop.\n- The call stack is `fabnet!Inspector` \u2192 `fabnet!InspectRing` \u2192 `contosoflt!Flt_Inspect`. fabnet makes the call and passes the buffer.\n- `InspectRing` passes `g_ring` (`ffff9781d55b4000`) and a length of 0x4000 to `Flt_Inspect`. contosoflt only reads the buffer it is given.\n- The PTE for that address is zero, so the page is not mapped.\n- `g_ringMdl` still describes that exact range: `MappedSystemVa = ffff9781d55b4000`, `ByteCount = 0x4000`. So the ring was mapped earlier by `MapRing` and has since been torn down.\n- `fabnet!ResetRing` is what tears it down. It calls `MmUnmapLockedPages(g_ring, g_ringMdl)`, then `MmFreePagesFromMdl`, then `ExFreePoolWithTag` on the MDL.\n- `ResetRing` never sets `g_ring` or `g_ringMdl` to NULL. It also takes no lock or event to keep the `Inspector` thread from using the ring at the same time.\n- `Inspector` keeps calling `InspectRing` with the stale `g_ring`. The machine had been up only 39 seconds.\n\nI did not trace who calls `ResetRing`, so I haven't confirmed which path frees the ring while `Inspector` is still running.\n\nRoot cause: fabnet.sys frees and unmaps its ring buffer (`ResetRing`) but leaves the `g_ring` pointer dangling, and its `Inspector` thread then passes that freed 0x4000-byte buffer to `contosoflt!Flt_Inspect`, which faults reading it.\n\nFix here: in fabnet.sys, `ResetRing` (and the `Inspector`/`InspectRing` path). Stop or synchronize the `Inspector` thread before the ring is unmapped. Set `g_ring` and `g_ringMdl` to NULL after freeing. Have `InspectRing` check for NULL under the same lock before calling `Flt_Inspect`. contosoflt.sys needs no change.",
+ "error": null
+}

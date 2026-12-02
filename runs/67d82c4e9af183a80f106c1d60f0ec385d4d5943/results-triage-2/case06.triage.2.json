@@ -1,0 +1,61 @@
+{
+ "case": "case06",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 39.8,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_kd_dump",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command",
+  "run_kd_command"
+ ],
+ "commands": [
+  "uf fabnet!TrimCache; ub fabnet!TrimCache+0x2e; lmv m fabnet",
+  "dq fabnet!g_meta L40; x fabnet!*",
+  ".frame /r 6; r rbx; dq fabnet!g_meta L4; dq fabnet!g_frames L4; !pool ffffc00242317460; lm m contosoflt",
+  "dc ffffc002423173c0-10 L8; dc ffffc00242317460-10 L8; uf fabnet!CacheJanitor; x fabnet!g_frames; dq fabnet!g_frames+0x10 L4",
+  "!pool ffffc00242316d30 2; u fabnet!DriverEntry+0x350 L30"
+ ],
+ "turns": 8,
+ "cost_usd": 0.13118220000000003,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 21558,
+  "cache_read_input_tokens": 151542,
+  "output_tokens": 2976,
+  "output_tokens_details": {
+   "thinking_tokens": 1054
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 21558,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1146,
+    "cache_read_input_tokens": 27628,
+    "cache_creation_input_tokens": 3011,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3011
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in our driver. `fabnet!TrimCache` hands `ExFreePoolWithTag` pointers that are not valid pool allocations. Two limits on the evidence: the dump doesn't cover the pool pages, so I couldn't confirm the allocation layout. I also didn't find the code that fills `g_meta`.\n\n- **Bugcheck:** 0x50 PAGE_FAULT_IN_NONPAGED_AREA, a read of `ffff80f9000019b0`. The fault is inside `nt!ExFreeHeapPool`.\n- **Call chain:** `fabnet!CacheJanitor` calls `fabnet!TrimCache+0x2e`. `TrimCache` calls `ExFreePoolWithTag` on `g_meta[2]`, whose value is `ffffc002423173c0`. The system had been up only 35 seconds.\n- **What `TrimCache` does:** it loops over all 64 entries of `g_meta`. It frees each one with tag `'FMet'` and then zeroes the slot. It never checks for NULL and never checks that the pointer was the base of a pool allocation.\n- **Why the free is bad:** the `g_meta` entries are pointers into one region (`ffffc002423167xx` to `ffffc002423186xx`). The 16 bytes just before the entry I examined hold ASCII `'0'` characters, not a pool header. `ExFreeHeapPool` read that data as a header and chased a garbage address.\n- **Other bad slots:** the first two `g_meta` slots, and slots 0x30 onward, were not readable in the dump.\n\nMost likely `g_meta` holds pointers into the middle of a larger buffer, or into some other structure. They are not pointers returned by an allocation call. Freeing them individually corrupts the pool or crashes, as it did here. `contosoflt` is loaded and `fabnet` imports `Flt_Inspect` from it. I found no sign that it caused this crash.\n\nRoot cause: `fabnet!TrimCache`, run from `CacheJanitor`, calls `ExFreePoolWithTag` on every `g_meta[i]` slot. The entries it hits are not valid pool allocation bases (no pool header, and some slots are unset or invalid). `nt!ExFreeHeapPool` then reads a bogus header address, `ffff80f9000019b0`, and bugchecks.\n\nFix here: in `fabnet.sys`, `TrimCache` (the `g_meta` free loop) and the code that fills `g_meta`.\n- Free only pointers that were returned by `ExAllocatePool2` or `ExAllocatePoolWithTag`, and free each one once.\n- Skip NULL slots.\n- If the entries are slices of a single buffer, free that buffer's base once.\n- Keep `CacheJanitor` from running `TrimCache` while the table is still being built or torn down.",
+ "error": null
+}
