@@ -711,7 +711,8 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
             if passed:
                 callee = passed[2] or _strip_offset(inner)
                 add_target(passed[0], passed[1], "pointer",
-                           f"the pointer {_strip_offset(site)} passed to {callee}, where the crash is",
+                           f"the pointer {_strip_offset(site) if '!' in site else site} passed to {callee}, "
+                           "where the crash is",
                            [event_index])
                 break
 
@@ -827,6 +828,11 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
         for n, hit in enumerate(hits):
             after = parse_instructions(detail.get(f"u{n}", []))[1:]
             action = _classify_hit(hit, after, target.address, action_of)
+            if action == "read" and target.kind == "buffer":
+                # A buffer handed to a call as a later argument can sit a
+                # dozen instructions before the call.
+                after = parse_instructions(run(f"u {hit.address:x} L14"))[1:]
+                action = _classify_hit(hit, after, target.address, action_of)
             module = next((m for m in modules if m.start <= hit.address < m.end), None)
             begin = end = None
             for line in detail.get(f"f{n}", []):
@@ -846,7 +852,7 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
             if target.kind == "buffer" and action.startswith("call") and action not in toucher.calls:
                 call = next((i for i in after if i.mnemonic in ("call", "jmp")), None)
                 if call is not None:
-                    args = call_arguments(parse_instructions(run(f"ub {call.address:x} L6")) + [call])
+                    args = call_arguments(parse_instructions(run(f"ub {call.address:x} L12")) + [call])
                     callee = action[5:] if action.startswith("call ") else ""
                     if call.memrefs:
                         for line in run(f"dps {call.memrefs[0][1]:x} L1"):
@@ -1170,6 +1176,22 @@ def _explain(report: TargetReport, event_index, null_fault: bool = True) -> None
         if report.touchers and not writers:
             facts.append("No instruction in your modules stores to it directly; it may be set "
                          "through a pointer or by another module.")
+        if (report.summary is None and not null_fault and event_index is not None and event_index in waiters
+                and "passed to" in target.why):
+            others = [t for t in report.touchers if event_index not in t.threads
+                      and any(a.startswith("call") or a == "free" for a in t.actions)]
+            callee = target.why.split("passed to ", 1)[1].split(",")[0]
+            report.summary = (
+                f"A bad pointer handed to another module: thread {event_index} crashed in {callee} reading "
+                f"memory that is not there (released, or never mapped). The pointer came from "
+                f"`{target.label}`, which " + (reader.function if reader else "your code")
+                + (_at(next(iter(reader.sources.values()), None)) if reader else "") + " passed to it. "
+                + ("Other code that hands the same pointer to a call: " + ", ".join(
+                    t.function + (f" ({_threads(t.threads)} in it now)" if t.threads else " (no thread is in it now)")
+                    for t in others) + "; check whether it releases the memory without clearing the pointer. "
+                   if others else "")
+                + "The module that crashed only received the pointer; the bug is most likely in the code "
+                "that owns and releases that memory.")
         if report.summary is None and null_fault and event_index is not None and event_index in waiters:
             report.summary = (f"A null `{target.label}`: {crashed}. "
                               + ("Code that sets it: " + ", ".join(
