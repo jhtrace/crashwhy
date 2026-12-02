@@ -1,0 +1,59 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 22.4,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".ecxr; ub scenarios!HandleRequest+7 L0; u scenarios!HandleRequest L6; u scenarios!RequestLoop L10; .lines; ln scenarios!HandleRequest",
+  "dq scenarios!g_config L1; uf scenarios!LoadConfig; ~*k 3",
+  "~44s; kc 6; ln 00007ff6`99aa8a2b; uf 00007ff6`99aa8a2b-0x2b; ~45s; k 8; ~46s; k 8",
+  "uf scenarios!ReloadConfig; ~45s; .ecxr; r rip; ~46s; .ecxr; r rip"
+ ],
+ "turns": 7,
+ "cost_usd": 0.1584425,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 31147,
+  "cache_read_input_tokens": 148025,
+  "output_tokens": 1902,
+  "output_tokens_details": {
+   "thinking_tokens": 239
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 31147,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 830,
+    "cache_read_input_tokens": 37186,
+    "cache_creation_input_tokens": 3041,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3041
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "- Kind: crash. It's an access violation, c0000005, reading address 0x24. The other threads were still running and had not hung.\n- Threads: thread 47 (tid 0x1868) is the one the dump's exception record points to. Threads 45 and 46 are also inside `WerpReportFault` under `UnhandledExceptionFilter`, so other `RequestLoop` threads probably hit the same fault. The racing writer is the `ConfigWatcher` thread. I saw it on thread 44, which is asleep in `ConfigWatcher`.\n- Root cause: this is a data race on the global `g_config`. `ReloadConfig`, called in a loop by `ConfigWatcher`, sets `g_config = nullptr` and then calls `Sleep(0x28)`. It only afterwards allocates the new object and publishes it. `HandleRequest` reads `g_config->field` (offset 0x24) with no lock. A request that ran during that window read NULL and faulted.\n- Fix here: `ReloadConfig` in app.cpp, lines 433\u2013438. Build the new config first, then replace `g_config` with one atomic pointer swap, and don't null it in between. The `Sleep` at line 434 widens the window. Also free the old config only after readers are done with it, for example with a `shared_ptr`, RCU or a lock. A reader-side null check or lock in `HandleRequest` (app.cpp:451) would also work, but the writer is the bug.\n- Evidence:\n  - `scenarios!HandleRequest+0x7: mov eax,dword ptr [rax+24h]` faults with `rax=0` and `Attempt to read from address 0000000000000024`.\n  - The disassembly of `HandleRequest` is `mov rax,[scenarios!g_config]` followed by `mov eax,[rax+24h]`. The stack is `HandleRequest` \u2190 `RequestLoop`.\n  - `ReloadConfig` disassembly:\n    - `mov qword ptr [scenarios!g_config],0` (line 433)\n    - `call Sleep` with `ecx=0x28` (line 434)\n    - `operator new(0x28)` (line 435)\n    - `mov dword ptr [rax+24h],ecx`, which is the field that gets read\n    - `mov qword ptr [g_config],rbx` (line 438)\n  - At dump time `g_config` was already non-null again (`000001e1\\`01504dc0`). That fits a transient NULL window rather than a config that was never loaded.",
+ "error": null
+}

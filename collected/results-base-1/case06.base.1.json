@@ -1,0 +1,57 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 334.2,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "~*k 8",
+  ".lines; ~44s; k 6; .frame /c 4; ln scenarios!RenderPage+0x78; uf scenarios!RenderPage",
+  "~0s; .frame /c 9; .frame 9; ln scenarios!main+0x8e8; dt scenarios!g_pool; ~*e? "
+ ],
+ "turns": 6,
+ "cost_usd": 0.16317940000000003,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 33858,
+  "cache_read_input_tokens": 96134,
+  "output_tokens": 1811,
+  "output_tokens_details": {
+   "thinking_tokens": 256
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 33858,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1029,
+    "cache_read_input_tokens": 40149,
+    "cache_creation_input_tokens": 2789,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2789
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "- **Kind:** hang. This is a thread-pool deadlock. The dump has no exception, only the 0x80000007 \"wake debugger\" event.\n- **Threads:** the four `WorkQueue` pool workers, threads 44 (0x19e8), 45 (0x1778), 46 (0xa84) and 47 (0x48c). They all run `RenderPage`. The main thread (0, 0x1abc) is blocked behind them. The `msvcp140!_Cnd_wait` frame in the WER wait chain points at thread 44.\n- **Root cause:** `RenderPage` runs as a task on `g_pool`. It submits a second task to the same `g_pool` and blocks on that task's `future::get()`. With 4 workers and 4 `RenderPage` tasks, every worker ends up waiting on a child task. The children sit in the queue and no worker is free to run them. The main thread waits on its own future, so the process hangs.\n- **Fix here:** `RenderPage`, at `app.cpp` lines 419\u2013420 (`D:\\a\\mcp-windbg\\mcp-windbg\\build\\app.cpp`). Don't block a pool worker on a task submitted to that same pool. Run the nested work inline (call it directly), or make it a continuation instead of waiting. Alternatively, use a separate pool for the nested work.\n- **Evidence:**\n  - `!analyze` reports `APPLICATION_HANG_80000007_msvcp140.dll!_Cnd_wait`. The wait chain is `0x1abc --> 0x19e8`.\n  - Threads 44, 45, 46 and 47 have the same stack:\n    ```\n    msvcp140!_Cnd_wait+0x2a\n    scenarios!std::_Associated_state<int>::_Get_value+0xae\n    scenarios!RenderPage+0x78            (app.cpp:420)\n    scenarios!std::_Packaged_state<int __cdecl(void)>::_Call_immediate+0x24\n    scenarios!WorkQueue::Run+0x13c\n    ```\n  - The disassembly of `RenderPage` shows it loading `scenarios!g_pool` and calling `WorkQueue::Submit` (line 419). It then calls `future::get` on the result (line 420, `call [rax+10h]` at `+0x75`).\n  - Thread 0 is waiting in `std::future<int>::get` called from `main+0x8e8` (`app.cpp:561`).\n  - The other threads are idle: `NtWaitForWorkViaWorkerFactory` (threads 1\u201327), `PollQueue` sleeping, `CompletionLoop` and `WaitForShutdown`.\n  - I didn't dump the queue contents. A timeout closed the session before I could check, so the queued child tasks are inferred from the stacks.",
+ "error": null
+}

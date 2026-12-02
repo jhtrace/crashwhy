@@ -1,0 +1,60 @@
+{
+ "case": "case05",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 23.5,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "triage_threads",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".ecxr; ln scenarios!CacheJanitor; dq 000002a299eb0870 L14; !heap -x 000002a299eb08a0",
+  "da 000002a299eb0870; .lines; ~44s; kP; uf scenarios!PacketWriter",
+  "uf scenarios!BuildPacket; da 00007ff6`99ab6140",
+  "dq scenarios!g_packet L1; !heap -x poi(scenarios!g_packet)"
+ ],
+ "turns": 8,
+ "cost_usd": 0.1023528,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 17413,
+  "cache_read_input_tokens": 119988,
+  "output_tokens": 2067,
+  "output_tokens_details": {
+   "thinking_tokens": 315
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 17413,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1112,
+    "cache_read_input_tokens": 26229,
+    "cache_creation_input_tokens": 266,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 266
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "- **Kind:** crash. The process died with a heap-corruption fail-fast, `c0000374`.\n- **Threads:**\n  - Thread 44 (tid 0x?, `PacketWriter`) caused the corruption. It is idle in a wait now, but it made the bad write earlier.\n  - Thread 45 (tid 0x1650, `CacheJanitor`) only hit it. Its `HeapFree` found the damaged neighbouring block and raised the exception.\n- **Root cause:** `BuildPacket` copies a 66-character string literal into the `g_packet` heap block with an unbounded `strcpy`. It starts at `g_packet+8`, and the block only has room for about 0x20 bytes from there. The copy ran past the end of the block and overwrote the next heap block's header. Later, `CacheJanitor` freed that block and the heap detected the damage.\n- **Fix here:**\n  - Change `BuildPacket`, `app.cpp:470`, the `strcpy(g_packet+8, \u2026)` call. Bound the copy to the real buffer size, for example with `strncpy_s` or `memcpy` after a length check. If the payload really is that long, make the `g_packet` allocation larger.\n  - The call that passes the over-long literal is `PacketWriter`, `app.cpp:476`.\n  - `CacheJanitor`, `app.cpp:483`, is only where the damage was detected.\n- **Evidence:**\n  - **Crash stack:** `ntdll!RtlFreeHeap` \u2192 `scenarios!CacheJanitor+0x27` (`app.cpp:483`) \u2192 `RtlpAnalyzeHeapFailure`. This produced exception `c0000374`.\n  - **Heap check:** `!heap -x` reported `Block 000002a299eb0890 previous size 9778 does not match previous block size 4` and `invalid block Previous`.\n  - **Text in the block header:** `da 000002a299eb0870` shows `\"OM-PACKET-WRITER-THIS-PAYLOAD-IS\"` followed by `\"-TOO-LONG-0.23456789ABCDEF\"`. The string runs through 0x890, where the next block's header should be.\n  - **Source string:** the literal at `00007ff6'99ab6140` is `\"HELLO-FROM-PACKET-WRITER-THIS-PAYLOAD-IS-TOO-LONG-0123456789ABCDEF\"`.\n  - **Copy destination:** `g_packet` is `000002a2'99eb0860`. `BuildPacket` calls `strcpy(g_packet+8, \"<that literal>\")`, so the copy starts at 0x\u20260870.\n\nI didn't run `!heap -x` successfully on `g_packet`, so the exact allocation size isn't confirmed. The overflow itself is clear from the overwritten header and the string text.",
+ "error": null
+}

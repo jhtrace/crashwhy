@@ -1,0 +1,77 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 41.8,
+ "tool_calls": 15,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "~*k 6",
+  "!cs -l; ~44s; .frame 4; u scenarios!LookupPlugin; lines; ln scenarios!LookupPlugin",
+  "dt ntdll!_RTL_CRITICAL_SECTION scenarios!g_registryLock",
+  "!cs scenarios!g_registryLock",
+  "dd scenarios!g_registryLock L8; x scenarios!g_*; ~44 kb 3; dq @rsp L0",
+  "~0s; .frame 3; ln @$ip; uf scenarios!main",
+  "u scenarios!main+0x380 scenarios!main+0x3e5; .lines; ln scenarios!main+0x3e0; ?? scenarios!g_registryLock",
+  "uf scenarios!Ready",
+  "s-d scenarios L?0x20000 99abaab8 0001",
+  "uf scenarios!Stage",
+  "x scenarios!*Plugin*; x scenarios!*Registry*; ~44 s; dv",
+  "uf scenarios!RegisterPlugin",
+  "uf scenarios!LookupPlugin; .lines; ln 00007ff6`99aa8e7c"
+ ],
+ "turns": 16,
+ "cost_usd": 0.2013745,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 33688,
+  "cache_read_input_tokens": 336105,
+  "output_tokens": 3296,
+  "output_tokens_details": {
+   "thinking_tokens": 555
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 33688,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 906,
+    "cache_read_input_tokens": 39687,
+    "cache_creation_input_tokens": 1418,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1418
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "- Kind: hang\n- Threads: The four threads blocked in `LookupPlugin` are 44 (0x184c), 45 (0x15f8), 46 (0x1540) and 47 (0x17ec). The thread that leaked the lock is a thread that called `RegisterPlugin`. It no longer appears in the dump, so I can't say which one it was.\n- Root cause: `RegisterPlugin` (app.cpp:288) calls `EnterCriticalSection(&g_registryLock)` and returns without calling `LeaveCriticalSection`. The lock stays held by a thread that has already finished. Every later `LookupPlugin` call then blocks forever on the same lock.\n- Fix here: `RegisterPlugin`, app.cpp lines 288\u2013290. Add `LeaveCriticalSection(&g_registryLock)` before the return, or use an RAII lock guard. Calling `RegisterPlugin` from `main` or a thread would also acquire the lock, but nothing in the dump shows who does.\n- Evidence:\n  - Threads 44\u201347 have the same stack: `ntdll!NtWaitForAlertByThreadId`, `RtlpWaitOnCriticalSection`, `RtlpEnterCriticalSectionContended`, `RtlEnterCriticalSection`, then `scenarios!LookupPlugin+0x1c`. That is the call at app.cpp:295.\n  - The contended critical section is `RCX = 00007ff6\\`99abaab8`, which is `scenarios!g_registryLock`. It appears as the first argument in the `RtlpEnterCriticalSectionContended` frame.\n  - `uf scenarios!RegisterPlugin` shows only `lea rcx,[g_registryLock]`, `call EnterCriticalSection`, `xor eax,eax` and `ret`. There is no `LeaveCriticalSection` at app.cpp lines 287\u2013290.\n  - `LookupPlugin` does pair Enter with Leave (app.cpp 295\u2013296), so the missing release is in `RegisterPlugin`.\n  - The `.exr` is the \"Wake debugger\" code 0x80000007, the hang-dump trigger, not a fault. Thread 0 is only parked in `Sleep(INFINITE)` at `main+0x3e0` (app.cpp:582) after printing \"ready\", so it isn't the cause.\n  - The memory holding `g_registryLock` isn't in the dump (`dd` shows `????????`). I therefore could not read `OwningThread` directly. The cause rests on the disassembly and the thread stacks.\n  - The `Stage` threads that use `g_locks` don't appear in the dump, so they aren't part of this hang.",
+ "error": null
+}

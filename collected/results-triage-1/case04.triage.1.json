@@ -1,0 +1,64 @@
+{
+ "case": "case04",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 49.0,
+ "tool_calls": 9,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "triage_threads",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".sympath+ D:\\cases\\case04; .reload /f scenarios.exe; lm m scenarios; ~404s; kP; ~405s; kP; ~406s; kP; ~407s; kP; ~408s; kP",
+  ".reload /f scenarios.exe",
+  "~404s; kP; ~405s; kP; ~406s; kP; ~407s; kP; ~408s; kP",
+  "~404s; ub scenarios+0x89f5 L20; u scenarios+0x89f5 L20; r",
+  "u scenarios+0x8c20 L30; u scenarios+0x8900 L30",
+  "u scenarios+0x8c50 L20; u scenarios+0x8f60 L20; u scenarios+0x9dc0 L20; dq scenarios+0x1ab58 L2"
+ ],
+ "turns": 10,
+ "cost_usd": 0.1309253,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 21035,
+  "cache_read_input_tokens": 164853,
+  "output_tokens": 3026,
+  "output_tokens_details": {
+   "thinking_tokens": 720
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 21035,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1457,
+    "cache_read_input_tokens": 26913,
+    "cache_creation_input_tokens": 3204,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3204
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "- **Kind:** hang. It's a deadlock, not a crash. The dump has no exception, only a debugger wake-up (`80000007`).\n- **Threads:** 405, 406 and 407 form the deadlock cycle. Threads 408\u2013419 are blocked behind it. Thread 404 is a separate, unrelated infinite loop.\n- **Root cause:**\n  - Thread 405 takes the SRW lock at `scenarios+0x1ab58` exclusively, then waits on an event (`scenarios+0x1abd0`) with an infinite timeout while still holding the lock.\n  - The only code that signals that event runs in thread 407. It must first enter the critical section at `scenarios+0x1aba8`, and thread 406 holds that critical section while waiting for the same SRW lock (shared).\n  - The cycle is 405 \u2192 event \u2192 407 \u2192 critical section \u2192 406 \u2192 SRW lock \u2192 405. Threads 408\u2013419 wait for the same SRW lock (shared).\n  - The lock-order inversion between the SRW lock and the critical section, plus the infinite wait inside the lock, causes it.\n- **Fix here:**\n  - **Function:** the thread routine at `scenarios+0x8c60`, which holds the SRW lock across the wait. The call at `+0x8c88` is `WaitForSingleObject(hEvent, INFINITE)`. Release the SRW lock before waiting, or use a finite timeout.\n  - **Alternative:** make the thread routines at `scenarios+0x8930` (406) and `scenarios+0x9dd0` (407) take the two locks in a consistent order.\n  - **Source lines:** there is no PDB in `D:\\cases\\case04` (`.reload` says \"cannot find the file\"), so I can't give source line numbers, only these addresses.\n- **Evidence:**\n  - **Thread 405:** `ntdll!NtWaitForSingleObject` \u2190 `KERNELBASE!WaitForSingleObjectEx` \u2190 `scenarios+0x8c8e`. The code before that call is `AcquireSRWLockExclusive(scenarios+0x1ab58)`, `Sleep(0xC8)`, then `WaitForSingleObject([scenarios+0x1abd0], 0xFFFFFFFF)`.\n  - **Thread 406:** `RtlAcquireSRWLockShared` \u2190 `scenarios+0x8959`. The code before that is `EnterCriticalSection(scenarios+0x1aba8)`, `Sleep(0x12C)`, then `AcquireSRWLockShared(scenarios+0x1ab58)`.\n  - **Thread 407:** `RtlEnterCriticalSection` \u2190 `scenarios+0x9dec`. The triage report says it waits on critical section `7ff699ababa8`. The code after that call loads `[scenarios+0x1abd0]` and calls an import (`scenarios+0x1d0a0`). I didn't resolve that import, but I take it to be `SetEvent`.\n  - **Threads 408\u2013419:** `RtlAcquireSRWLockShared` \u2190 `scenarios+0x8f8c`, waiting on the same SRW lock.\n  - **Thread 404, not part of the deadlock:** spinning at `scenarios+0x89f5` in `imul rax,rcx; add rax,rdx; mov [rsp+10h],rax; jmp` with no exit. That is a pure CPU burn of about 4.9 s.\n  - **Limits:** the dump has no critical section data, so `!locks` couldn't show owners. The cycle is inferred from the stacks and disassembly.",
+ "error": null
+}
