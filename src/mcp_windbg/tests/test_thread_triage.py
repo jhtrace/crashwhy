@@ -486,3 +486,26 @@ def test_the_likely_cause_comes_first_with_the_line_to_check():
     top = report.split("### Most likely cause", 1)[1].split("###", 1)[0]
     assert report.index("### Most likely cause") < report.index("### Threads worth a look")
     assert "An orphaned lock" in top and "scenarios!RegisterPlugin takes it (" in top
+
+
+# The hard cases of the A/B evaluation: each report opens with the cause.
+_LIKELY = {
+    "x64-race-mini": ["A race on `scenarios!g_config`", "scenarios!ReloadConfig (", "app.cpp:433)"],
+    "x64-race-mini-nopdb": ["A race on `scenarios+0x1abe0`", "the store of 0 is in scenarios+0x9100"],
+    "x64-overrun-full": ["A heap overrun: scenarios!BuildPacket passes `scenarios!g_packet`", "to strcpy ("],
+    "x64-overrun-full-nopdb": ["A heap overrun: scenarios+0x8820 passes `scenarios+0x1abf0`"],
+    "x64-orphan-mini-nopdb": ["An orphaned lock", "scenarios+0x90b0 takes it"],
+    "x64-starve-mini-nopdb": ["Thread pool starvation", "the loop at scenarios+0x94bc calls each task through "
+                              "a pointer (`call qword ptr [rax+10h]`)", "Thread 0 waits at the same place"],
+    "x64-chain-400-mini-nopdb": ["A deadlock through locks and events", "waits for handle `scenarios+0x1abd0`",
+                                 "waits for critical section `scenarios+0x1aba8`",
+                                 "waits for SRW lock `scenarios+0x1ab58`"],
+}
+
+
+@pytest.mark.parametrize("name", sorted(_LIKELY))
+def test_the_hard_cases_open_with_their_cause(name):
+    _, _, report = _scenario(name)
+    top = report.split("### Most likely cause", 1)[1].split("\n###", 1)[0]
+    for text in _LIKELY[name]:
+        assert text in top, (name, text, top)
