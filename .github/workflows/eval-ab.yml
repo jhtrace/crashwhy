@@ -6,7 +6,7 @@ on:
 permissions:
   contents: write
 env:
-  MODEL: sonnet
+  MODEL: claude-sonnet-5-5
   CASESET: hard
 jobs:
   dumps:
@@ -59,8 +59,38 @@ jobs:
         name: key
         path: key
 
+  probe:
+    needs: dumps
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+    - uses: actions/checkout@v7
+    - uses: astral-sh/setup-uv@v7
+    - uses: actions/download-artifact@v4
+      with:
+        name: cases
+        path: D:\cases
+    - name: Install WinDbg
+      shell: pwsh
+      run: |
+        if (-not (Test-Path 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe')) { winget install --id Microsoft.WinDbg --accept-source-agreements --accept-package-agreements --silent }
+    - name: Probe
+      shell: pwsh
+      env:
+        PYTHONIOENCODING: utf-8
+      run: |
+        uv python install 3.12
+        uv sync
+        uv run python eval\ab\probe.py D:\cases probe *>&1 | Tee-Object probe-log.txt
+        Move-Item probe-log.txt probe\
+    - uses: actions/upload-artifact@v4
+      with:
+        name: results-probe
+        path: probe
+
   agent:
     needs: dumps
+    if: "!contains(github.event.head_commit.message, '[probe]')"
     runs-on: windows-latest
     timeout-minutes: 300
     strategy:
@@ -114,7 +144,7 @@ jobs:
         path: results
 
   publish:
-    needs: agent
+    needs: [agent, probe]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -127,11 +157,15 @@ jobs:
       with:
         name: key
         path: collected/key
-    - name: Commit everything to ab-results
+    - name: Add this run to ab-results
       run: |
         git config user.name explore-bot
         git config user.email explore-bot@users.noreply.github.com
-        git checkout -B ab-results
-        git add -f collected
+        mkdir -p /tmp/run && cp -r collected /tmp/run/
+        git fetch origin ab-results
+        git checkout -B ab-results origin/ab-results
+        rm -rf runs/$GITHUB_SHA && mkdir -p runs/$GITHUB_SHA
+        cp -r /tmp/run/collected/. runs/$GITHUB_SHA/
+        git add -f runs
         git commit -m "ab results $GITHUB_SHA" || true
-        git push -f origin ab-results
+        for i in 1 2 3 4; do git push origin ab-results && break; git pull --rebase origin ab-results; done
