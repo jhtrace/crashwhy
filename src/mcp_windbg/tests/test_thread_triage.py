@@ -464,10 +464,7 @@ async def test_the_tool_runs_init_commands_an_open_held_back(handler):
 
 
 @pytest.mark.anyio
-async def test_the_tool_rejects_kernel_and_unknown_sessions(handler):
-    server_module._sessions["kd-0123abcd"] = {"session": object(), "kind": "kd", "label": "kernel"}
-    with pytest.raises(server_module.MCPError, match="is a kd session"):
-        await handler(None, CallToolRequestParams(name="triage_threads", arguments={"session_id": "kd-0123abcd"}))
+async def test_the_tool_rejects_unknown_sessions(handler):
     with pytest.raises(server_module.MCPError, match="Unknown session_id"):
         await handler(None, CallToolRequestParams(name="triage_threads", arguments={"session_id": "cdb-ffffffff"}))
 

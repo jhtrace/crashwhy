@@ -199,8 +199,12 @@ async def on_list_tools(ctx, params) -> ListToolsResult:
         Tool(
             name="triage_threads",
             description="""
-            Find the likely cause of a crash or hang in a user-mode session (from open_cdb_dump or
-            open_cdb_remote). Run it right after opening any dump, crash or hang, before reading
+            Find the likely cause of a crash or hang. Works on a user-mode session (open_cdb_dump,
+            open_cdb_remote) and on a kernel dump (open_kd_dump): for a blue screen it reads past the
+            module !analyze blames to what led there (a pool overrun found by a later free, a spin
+            lock held across a pageable call, a pointer your driver passed another driver after
+            releasing it, a flipped bit in loaded code, an ERESOURCE cycle in an NMI hang dump).
+            Run it right after opening any dump, crash or hang, before reading
             code by hand: besides the stacks it reads your code for what led to the failure, which
             !analyze and the crashing stack do not show (another thread that nulled the pointer a
             crash read, the copy that overran a heap block, a cycle of threads waiting on locks and

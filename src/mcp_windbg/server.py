@@ -14,7 +14,7 @@ from .cdb_session import CDBSession
 from .debug_session import DEFAULT_WAIT_FOR_BREAK_TIMEOUT, MAX_RETAINED_LINE_CHARS, DebuggerError
 from .kd_session import KDSession
 from .filter_script import FilterScript, load_filter_script
-from . import thread_triage
+from . import kernel_triage, thread_triage
 from .server_api import (
     ListDumps,
     OpenCdbDump,
@@ -744,6 +744,14 @@ def _create_server(
         analysis = session.send_command("!analyze -v", timeout=effective)
         results.append("### Crash Analysis\n```\n" + "\n".join(analysis) + "\n```\n\n")
         results.extend(_optional_sections(session, args, effective))
+        results.append(
+            "### Next\nRun `triage_threads` with this session_id before reading code by hand. "
+            "`!analyze` names the module on top of the faulting stack; the triage reads what led "
+            "there (the pool block whose overrun the free tripped on, the lock held across a "
+            "pageable call, the pointer your driver handed another driver and where it was freed, "
+            "a changed bit in loaded code, the lock cycle in a hang dump) and names the source "
+            "lines to check.\n"
+        )
         return [TextContent(type="text", text="".join(results))]
 
     def _handle_run_command(args, kind, tool_default, server_timeout) -> list[TextContent]:
@@ -763,7 +771,8 @@ def _create_server(
         return [TextContent(type="text", text="".join(init) + text)]
 
     def _handle_triage_threads(args: TriageThreads, server_timeout) -> list[TextContent]:
-        session = _require_session(args.session_id, "cdb")
+        kind = _sessions.get(args.session_id, {}).get("kind", "cdb")
+        session = _require_session(args.session_id, "kd" if kind == "kd" else "cdb")
         effective = _effective_timeout(args.timeout_seconds, CDB_COMMAND_TIMEOUT, server_timeout)
         init = []
         record = _sessions.get(args.session_id, {})
@@ -772,7 +781,10 @@ def _create_server(
             # The triage stops a running target with its first command, so the
             # init commands an open held back run first, as run_cdb_command does.
             init = _init_sections(session, pending, effective)
-        report = thread_triage.triage_threads(session, effective)
+        if kind == "kd":
+            report = kernel_triage.triage_kernel(session, effective)
+        else:
+            report = thread_triage.triage_threads(session, effective)
         return [TextContent(type="text", text="".join(init) + report)]
 
     def _handle_close(session_id, kind, resume=None) -> list[TextContent]:
