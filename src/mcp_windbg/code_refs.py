@@ -325,11 +325,18 @@ def _classify_hit(hit: Instruction, after: Sequence[Instruction], address: int,
     loads_arg = _writes_register(hit, _ARG0) or hit.mnemonic == "push"
     if loads_arg:
         for ins in after:
-            if ins.mnemonic == "call":
-                target = _call_target(ins)
+            if ins.mnemonic in ("call", "jmp") and _call_target(Instruction(ins.address, "call", ins.operands)):
+                target = _call_target(Instruction(ins.address, "call", ins.operands))
                 action = action_of(target) if target else None
-                return action or "call"
-            if _writes_register(ins, _ARG0):
+                if action:
+                    return action
+                if target and not target.startswith("@"):
+                    return "call " + target.split("!", 1)[-1]
+                return "call"
+            # Pointer arithmetic on the argument keeps it the same object.
+            if _writes_register(ins, _ARG0) and not (
+                    ins.mnemonic in ("add", "sub", "inc", "dec")
+                    or ins.mnemonic == "lea" and re.search(r"\[[re]cx", ins.operands, re.IGNORECASE)):
                 break
     return "read"
 
@@ -695,10 +702,12 @@ def run_pipeline(run: Callable[[str], List[str]], *, threads: Sequence[ThreadVie
         # Who calls a function that nulls the pointer: the writer may have
         # returned (or been inlined) by the time the dump was written, but its
         # caller is usually still on a stack.
-        if target.kind == "pointer":
-            for toucher in by_function.values():
-                if "write 0" in toucher.actions and toucher.start is not None:
-                    toucher.callers = callers_of(toucher.start)
+        for toucher in by_function.values():
+            wanted = ("write 0" in toucher.actions if target.kind == "pointer" else
+                      target.kind == "buffer" and not toucher.threads
+                      and any(a != "write" for a in toucher.actions))
+            if wanted and toucher.start is not None:
+                toucher.callers = callers_of(toucher.start)
         report = TargetReport(target, list(by_function.values()), bool(ranges_to_search()))
         _explain(report, event_index)
         return report
@@ -873,17 +882,30 @@ def _explain(report: TargetReport, event_index) -> None:
                             else "."))
         return
     if target.kind == "buffer":
-        users = [t for t in report.touchers if t.threads]
-        for t in report.touchers:
+        # A function that only stores the pointer (the allocation) is not the
+        # writer; one that hands the block to a copy routine likely is.
+        users = [t for t in report.touchers if any(a != "write" for a in t.actions)]
+        users.sort(key=lambda t: not any(a.startswith("call ") for a in t.actions))
+        for t in users:
+            copies = [a[5:] for a in t.actions if a.startswith("call ")]
             inside = [i for i in t.threads if i != event_index]
+            via = [(name, [i for i in idx if i != event_index]) for name, idx in t.callers]
+            via = [(name, idx) for name, idx in via if idx]
+            text = f"{t.function} " + (f"passes it to {', '.join(copies)}" if copies else "reads it")
             if inside:
                 s, are = _plural(inside)
-                facts.append(f"{t.function} uses it, and thread{s} {', '.join(map(str, inside))} "
-                             f"{are} inside it now: the likely writer past the end of that block.")
-                report.holders.extend(inside)
+                text += f"; thread{s} {', '.join(map(str, inside))} {are} inside it now"
+            elif via:
+                text += "; it is called from " + ", ".join(
+                    f"{name} (thread{_plural(idx)[0]} {', '.join(map(str, idx))} {_plural(idx)[1]} in it now)"
+                    for name, idx in via)
+            if copies:
+                text += ": the likely write past the end of that block"
+            facts.append(text + ".")
+            report.holders.extend(inside + [i for _, idx in via for i in idx])
         if not users:
-            facts.append("Used by " + ", ".join(t.function for t in report.touchers)
-                         + "; none of them is on a stack now, so the write happened earlier.")
+            facts.append("Only stored by " + ", ".join(t.function for t in report.touchers)
+                         + "; no code in your modules reads it directly.")
         return
     if target.kind == "handle":
         signalers = [t for t in report.touchers if "signal" in t.actions or "call" in t.actions]
