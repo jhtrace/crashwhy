@@ -520,6 +520,8 @@ _LIKELY = {
     "x64-tpshutdown-mini-nopdb": ["waits in WaitForThreadpoolWorkCallbacks", "critical section `scenarios+0x1dce0`"],
     "x64-flagspin-mini-nopdb": ["A busy wait that never ends: threads 44, 45, 46", "`scenarios+0x1cbc8`",
                                 "Only scenarios+0x99a0 sets it, and no thread is in it now"],
+    "x64-flagspin-mini": ["A busy wait that never ends", "scenarios!WaitForCatalog (", "`scenarios!g_catalogReady`",
+                          "Only scenarios!LoadCatalog ("],
     "x64-u8loop-mini": ["A loop that cannot end: thread 44 is running scenarios!CompactIndex (",
                         "an 8-bit register (`inc r8b`)"],
     "x64-bitflip-full": ["The code in memory is not the code in the file", "scenarios!ComputeTax+d",
