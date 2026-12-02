@@ -218,6 +218,10 @@ reading `~*k`. A process with hundreds of threads runs `~*k` past the output cap
 what it prints is idle thread pool workers. This tool reads each thread's stack itself and
 returns:
 
+- first, the most likely cause in a sentence or two, when the code points to one, with the
+  source lines to check it against: who stores null to the pointer a crash read, a heap block
+  overrun and the copy into it, a cycle of threads waiting on locks and events, a lock taken
+  and never released, a thread pool whose every worker waits inside a task;
 - the faulting thread's stack at the exception (`.ecxr`), when the dump has one, with the
   exception spelled out: the address an access violation touched and which of your variables
   held it, a call through a null pointer, a fail-fast reason (`abort()` is not reported as a
@@ -237,6 +241,11 @@ returns:
   source file and line, so an assistant that has the source opens the right line;
 - the parameters and locals of your frames on the faulting thread and on the few threads
   ranked most suspicious, and the version and build time of your modules;
+- who else touches what the failure points at, read from the code: the disassembly of your
+  modules is searched for the global the crash read its pointer from, the lock or event a
+  thread waits on, or the heap block before a damaged one, and each function that writes,
+  takes, signals or copies into it is listed with the threads inside it now. This works
+  without your PDBs too, with imports named from the image;
 - the next commands worth running.
 
 | Parameter | Required | Description |
