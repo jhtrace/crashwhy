@@ -33,6 +33,21 @@
 //              a request thread crashes reading through it
 //   overrun    a packet builder writes past its heap block and stays alive; a janitor
 //              freeing the next block is where the heap notices
+//
+// Whose module is it: these load DLLs from thread-triage-modules/. codec.dll is a
+// vendor's (next to the exe, no symbols), shield.dll another product's hook (from
+// Program Files), plugin.dll one of ours.
+//
+//   vendorov   our code hands the vendor codec a 64-byte buffer and says so; the codec
+//              writes past it, and our janitor freeing the next block is where it shows
+//   hook       the injected shield.dll redirected our CreateFileW import and crashes in
+//              its own filter when our logger opens a file (not our bug)
+//   unload     we unload our plugin without it cancelling its thread pool timer; the
+//              timer fires into the unloaded DLL
+//   stale      housekeeping releases a scratch buffer and leaves the pointer; the
+//              uploader hands the stale pointer to the codec, which crashes reading it
+//   uafgone    a cleanup thread deletes the session and exits without clearing the
+//              pointer; the memory is reused, and a worker later calls through it
 
 #include <windows.h>
 
@@ -487,6 +502,109 @@ static DWORD WINAPI CacheJanitor(void*)
     return 0;
 }
 
+extern "C" __declspec(dllimport) int Codec_DecodeFrame(const unsigned char* in, int inLen, char* out, int outCap);
+extern "C" __declspec(dllimport) unsigned Codec_Checksum(const unsigned char* data, int len);
+
+static HANDLE g_frameHeap;
+static char* g_frame;
+static char* g_frameMeta;
+static const int kFrameCapacity = 64;
+
+static __declspec(noinline) void DecodeIncoming()
+{
+    unsigned char packet[48];
+    memcpy(packet, "SENSOR-0042-TEMPERATURE-READING-21.5C-OK-000000", sizeof(packet));
+    Codec_DecodeFrame(packet, sizeof(packet), g_frame, kFrameCapacity);
+    WaitForSingleObject(g_never, INFINITE);  // waits for the next packet
+}
+
+static DWORD WINAPI SensorReader(void*)
+{
+    DecodeIncoming();
+    return 0;
+}
+
+static DWORD WINAPI FrameJanitor(void*)
+{
+    Sleep(300);
+    HeapFree(g_frameHeap, 0, g_frameMeta);
+    for (int i = 0; i < 32; ++i) HeapFree(g_frameHeap, 0, HeapAlloc(g_frameHeap, 0, kFrameCapacity));
+    return 0;
+}
+
+static __declspec(noinline) void OpenLog()
+{
+    HANDLE f = CreateFileW(L"C:\\ProgramData\\scenarios\\service.log", GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+}
+
+static DWORD WINAPI LogWriter(void*)
+{
+    Sleep(200);
+    OpenLog();
+    return 0;
+}
+
+static unsigned char* g_scratch;
+static volatile unsigned g_uploaded;
+
+static __declspec(noinline) void ResetScratch()
+{
+    VirtualFree(g_scratch, 0, MEM_RELEASE);  // the pointer is left as it was
+}
+
+static DWORD WINAPI Housekeeping(void*)
+{
+    Sleep(200);
+    ResetScratch();
+    return 0;
+}
+
+static __declspec(noinline) void UploadChunk()
+{
+    g_uploaded = g_uploaded + Codec_Checksum(g_scratch, 4096);
+}
+
+static DWORD WINAPI Uploader(void*)
+{
+    for (;;) {
+        UploadChunk();
+        Sleep(5);
+    }
+}
+
+struct Session {
+    virtual ~Session() = default;
+    virtual int Touch() { return ++hits; }
+    int hits = 0;
+    char user[40] = "operator";
+};
+static Session* g_session;
+
+static __declspec(noinline) void CloseSession()
+{
+    delete g_session;  // the pointer is not cleared
+}
+
+static DWORD WINAPI SessionCleanup(void*)
+{
+    Sleep(100);
+    CloseSession();
+    return 0;
+}
+
+static __declspec(noinline) int TouchSession()
+{
+    return g_session->Touch();
+}
+
+static DWORD WINAPI SessionWorker(void*)
+{
+    Sleep(400);
+    return TouchSession();
+}
+
 static void Ready()
 {
     printf("READY %lu\n", GetCurrentProcessId());
@@ -573,6 +691,44 @@ int main(int argc, char** argv)
         g_entry = static_cast<char*>(HeapAlloc(g_packetHeap, 0, 48));
         Spawn(PacketWriter);
         Spawn(CacheJanitor);
+    }
+    else if (s == "vendorov") {
+        g_frameHeap = HeapCreate(0, 0, 0);
+        g_frame = static_cast<char*>(HeapAlloc(g_frameHeap, 0, kFrameCapacity));
+        g_frameMeta = static_cast<char*>(HeapAlloc(g_frameHeap, 0, kFrameCapacity));
+        Spawn(SensorReader);
+        Spawn(FrameJanitor);
+    }
+    else if (s == "hook") {
+        LoadLibraryW(L"C:\\Program Files\\Contoso Shield\\shield.dll");  // as an injector would
+        Spawn(LogWriter);
+    }
+    else if (s == "unload") {
+        HMODULE plugin = LoadLibraryW(L"plugin.dll");
+        auto start = reinterpret_cast<void (*)()>(GetProcAddress(plugin, "Plugin_Start"));
+        auto stop = reinterpret_cast<void (*)()>(GetProcAddress(plugin, "Plugin_Stop"));
+        start();
+        Sleep(100);
+        stop();
+        FreeLibrary(plugin);
+    }
+    else if (s == "stale") {
+        g_scratch = static_cast<unsigned char*>(VirtualAlloc(nullptr, 65536, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        Spawn(Uploader);
+        Spawn(Housekeeping);
+    }
+    else if (s == "uafgone") {
+        g_session = new Session();
+        Spawn(SessionCleanup);
+        Spawn(SessionWorker);
+        Sleep(200);
+        // Other work reuses the freed memory, the way a busy service would.
+        std::vector<char*> reuse;
+        for (int i = 0; i < 64; ++i) {
+            char* text = new char[sizeof(Session)];
+            memset(text, 'R', sizeof(Session));
+            reuse.push_back(text);
+        }
     }
     else {
         fprintf(stderr, "unknown scenario %s\n", argv[1]);

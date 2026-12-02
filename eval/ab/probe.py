@@ -49,7 +49,7 @@ def probe(case: Path, out: Path):
     frames = set()
     for t in threads:
         for line in send(f"~{t.index} kn 30"):
-            m = re.search(r"\b(scenarios(?:!\S+|\+0x[0-9a-f]+))", line)
+            m = re.search(r"\b((?:scenarios|codec|shield|plugin)(?:!\S+|\+0x[0-9a-f]+))", line)
             if m:
                 frames.add(m.group(1).split(" ")[0])
     functions = sorted({f.split("+")[0] if "!" in f else f for f in frames})
@@ -60,6 +60,10 @@ def probe(case: Path, out: Path):
     send(".ecxr; r; uf @$ip; .cxr")
     send("!heap -s")
     send("!dh -i scenarios")
+    send("lm")
+    send(".ecxr; kn; dps @rsp L40; .cxr")
+    send(".ecxr; !address @$ip; .cxr")
+    send("!analyze -v")
     send(".exr -1")
     session.shutdown()
     (out / f"{case.name}.probe.json").write_text(json.dumps(extra.calls, indent=1), encoding="utf-8")

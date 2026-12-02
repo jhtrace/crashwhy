@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 PROMPT = """This dump is from a Windows program that crashed or stopped responding: {dump}
-Its PDB files, if it has any, are next to it. Use the windbg tools to find out why, and say what to fix.
+Its PDB files, if it has any, are next to it. Our own code is scenarios.exe and plugin.dll; any other module comes from someone else. Use the windbg tools to find out why, and say what to fix.
 End with two lines: "Root cause: ..." and "Fix here: ...". Do not ask questions."""
 
 BUILTINS = ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebFetch", "WebSearch", "Task",

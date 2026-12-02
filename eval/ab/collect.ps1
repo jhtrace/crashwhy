@@ -64,7 +64,18 @@ function Invoke-Hang($arch, $scenario, $threads) {
 }
 
 # Opaque scenario codes, so neither the file name nor argv tells the bug.
-if ($env:CASESET -eq 'hard') {
+if ($env:CASESET -eq 'modules') {
+    "crash k16 (vendorov)"
+    Invoke-Crash 'x64' 'k16' 'full'
+    "crash k17 (hook)"
+    Invoke-Crash 'x64' 'k17' 'full'
+    "crash k18 (unload)"
+    Invoke-Crash 'x64' 'k18' 'mini'
+    "crash k19 (stale)"
+    Invoke-Crash 'x64' 'k19' 'mini'
+    "crash k20 (uafgone)"
+    Invoke-Crash 'x64' 'k20' 'mini'
+} elseif ($env:CASESET -eq 'hard') {
     "crash k14 (race)"
     Invoke-Crash 'x64' 'k14' 'mini'
     "crash k15 (overrun)"
