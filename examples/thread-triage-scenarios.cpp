@@ -146,14 +146,14 @@ static void StartBackground(int total)
 
 // --- crashes ----------------------------------------------------------------------
 
-struct UserSession {
-    virtual ~UserSession() = default;
+struct Session {
+    virtual ~Session() = default;
     virtual void Close() { closed = true; }
     int id = 7;
     bool closed = false;
 };
 
-static UserSession* g_userSession;
+static Session* g_session;
 
 static __declspec(noinline) void NotifyClosed(Session* session)
 {
@@ -574,13 +574,13 @@ static DWORD WINAPI Uploader(void*)
     }
 }
 
-struct Session {
-    virtual ~Session() = default;
+struct UserSession {
+    virtual ~UserSession() = default;
     virtual int Touch() { return ++hits; }
     int hits = 0;
     char user[40] = "operator";
 };
-static Session* g_session;
+static UserSession* g_userSession;
 
 static __declspec(noinline) void CloseSession()
 {
