@@ -59,6 +59,7 @@ def probe(case: Path, out: Path):
         send(f"uf {function}")
     send(".ecxr; r; uf @$ip; .cxr")
     send("!heap -s")
+    send("!dh -i scenarios")
     send(".exr -1")
     session.shutdown()
     (out / f"{case.name}.probe.json").write_text(json.dumps(extra.calls, indent=1), encoding="utf-8")
