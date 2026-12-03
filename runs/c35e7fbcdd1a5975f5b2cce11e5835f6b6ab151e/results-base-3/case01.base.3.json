@@ -1,0 +1,81 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 41.8,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case01/core",
+  "set solib-search-path /tmp/cases/case01",
+  "frame 1",
+  "x/14i $pc-40",
+  "info registers rdi rsi rax rbx",
+  "info symbol 0x559cc6c25128",
+  "thread apply all -q bt 6",
+  "x/gx 0x559cc6c25128",
+  "disassemble /s ServeSessions",
+  "disassemble 'ServeSessions()'",
+  "info line app.cpp:466",
+  "info functions Session",
+  "disassemble CloseSession"
+ ],
+ "turns": 20,
+ "cost_usd": 0.160602,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 26872,
+  "cache_read_input_tokens": 265280,
+  "output_tokens": 2653,
+  "output_tokens_details": {
+   "thinking_tokens": 159
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 26872,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 768,
+    "cache_read_input_tokens": 33682,
+    "cache_creation_input_tokens": 607,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 607
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Status: I've confirmed the crash site and found the code that nulls the pointer. I'm wrapping up now.\n\n**What the core shows**\n\n- The crashing thread (thread 1) died with SIGSEGV in `strlen`, called from `HandleRequest(\"stats\")` at `/src/fabd/app.cpp:455`.\n- The disassembly shows `HandleRequest` loading the global `g_session` and calling `strlen(g_session + 4)`. In the core, `g_session` is `0x0`, so `strlen` was handed address 4.\n- `CloseSession()` at `app.cpp:439` reads `g_session` and sets it to NULL. It then closes the fd and frees the struct. It takes no lock.\n- `HandleRequest` reads `g_session` with no lock, no NULL check and no copy of the pointer. The other threads are 3 `StatsPoller` threads, a `ControlReader` and a pool of idle workers. `ServeSessions` is joined on the `HandleRequest` thread.\n- I didn't find which thread called `CloseSession`. No other thread was inside it when the core was taken. The mechanism fits the evidence, but the exact interleaving is inferred.\n- `libvendor.so` isn't in the crash path. Its code wasn't running in the crashing thread, and `vendor_render` is only called after the `strlen` that crashed.\n\nRoot cause: `g_session` is a global pointer that `CloseSession()` sets to NULL and frees with no synchronization. `HandleRequest` (`app.cpp:455`) dereferences it with no lock and no NULL check, so `strlen(g_session->name)` ran on a NULL session (address 0x4) and crashed. This is a race between session close and request handling. It would also be a use-after-free if the timing differed.\n\nFix here: in `/src/fabd/app.cpp`, `CloseSession()` (line 439) and `HandleRequest()` (line 455). Guard `g_session` with a mutex, or hold it as a `std::shared_ptr` that each request copies once. `HandleRequest` should check for NULL and return an error, and `CloseSession` should only free the session after in-flight requests have released it.",
+ "error": null
+}

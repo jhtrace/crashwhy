@@ -1,0 +1,88 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 48.3,
+ "tool_calls": 22,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "info sharedlibrary",
+  "frame 1",
+  "info proc mappings",
+  "list app.cpp:270,335",
+  "x/14i 0x0000563a51c312c0",
+  "info symbol 0x7f33eaafc160",
+  "info functions Plugin|Timer|Unload|Load",
+  "x/8gx &g_timers",
+  "info functions ^[A-Za-z_]*$",
+  "x/s 0x563a51c33000",
+  "info symbol 0x563a51c30840",
+  "x/s 0x563a51c320d8",
+  "x/6gx 0x563a8c178d60",
+  "shell ls /tmp/cases/case08; nm -D --defined-only /tmp/cases/case08/plugin.so; strings -a /tmp/cases/case08/fabd | grep -i -E \"plugin|timer|dlclose|unload\"",
+  "shell objdump -d --no-show-raw-insn /tmp/cases/case08/plugin.so | sed -n '/<plugin_init>:/,/^$/p;/<plugin_shutdown>:/,/^$/p'; objdump -d --no-show-raw-insn /tmp/cases/case08/fabd | sed -n '/<_Z13UnloadPluginsv>:/,/^$/p'"
+ ],
+ "turns": 23,
+ "cost_usd": 0.13451770000000002,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 19333,
+  "cache_read_input_tokens": 195277,
+  "output_tokens": 3761,
+  "output_tokens_details": {
+   "thinking_tokens": 633
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 19333,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 831,
+    "cache_read_input_tokens": 27025,
+    "cache_creation_input_tokens": 1476,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1476
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call through a dangling timer callback. `plugin.so` registered its `OnFlush` callback and never removed it. `fabd` then unloaded the library, and the timer thread jumped into the unmapped code.\n\n**Evidence**\n- The crashing thread (LWP 2948) took SIGSEGV with PC `0x7f33eaafc160`. That address has no symbol and isn't in any mapping in the core. `plugin.so` isn't mapped at all.\n- The backtrace is `RunTimers` (`app.cpp:296`), called from the lambda in `ServePlugins` running on its own `std::thread`. `RunTimers` copies a function pointer out of `g_timers` and calls it.\n- In `g_timers`, the `heartbeat` entry points at `HeartbeatTimer`, which is valid. Another entry holds the callback `0x7f33eaafc160` and an adjacent pointer `0x7f33eaafd000`. Both are in the region where `plugin.so` used to be.\n- `plugin_init` calls `RegisterTimer(..., OnFlush, g_state)`. That is a pointer into `plugin.so`, and it is registered.\n- `plugin_shutdown` only calls `free(g_state)` and clears `g_state`. It never calls `UnregisterTimer`.\n- `UnloadPlugins` in `fabd` calls `plugin_shutdown` and then `dlclose`. It doesn't unregister the timers either.\n- `RunTimers` takes the lock, copies the entry, releases the lock and only then calls the callback. So even a correct unregister can race with a call already in flight.\n- If the timer fired before the dlclose, the dangling arg would also be a use-after-free of `g_state`.\n\nRoot cause: `plugin.so` registers a timer callback (`OnFlush`) and its state through `RegisterTimer`. Neither `plugin_shutdown` nor `UnloadPlugins` removes it before `dlclose` unmaps the library. The `RunTimers` thread then calls the stale pointer and crashes.\n\nFix here: In `plugin_shutdown` in `plugin.so`, call `UnregisterTimer` for the `OnFlush` timer before freeing `g_state`. In `UnloadPlugins` and `RunTimers` in `fabd`, make unregistering wait for any in-flight callback. For example, hold `g_timerLock` across the callback, or use a refcount or generation count. Only call `dlclose` after that wait.",
+ "error": null
+}

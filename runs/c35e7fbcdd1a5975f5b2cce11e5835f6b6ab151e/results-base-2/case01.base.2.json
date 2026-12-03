@@ -1,0 +1,83 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 49.3,
+ "tool_calls": 20,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case01/core",
+  "set solib-search-path /tmp/cases/case01",
+  "frame 1",
+  "x/12i $pc-40",
+  "p/x (long)g_session",
+  "info symbol 0x559cc6c25128",
+  "x/gx 0x559cc6c25128",
+  "info registers rax rdi",
+  "info line app.cpp:455",
+  "thread apply all bt 6",
+  "disassemble /s ServeSessions",
+  "disassemble 0x559cc6c1ff80,0x559cc6c20040",
+  "disassemble OnDisconnect",
+  "disassemble CloseSession"
+ ],
+ "turns": 21,
+ "cost_usd": 0.17624270000000003,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 30056,
+  "cache_read_input_tokens": 275727,
+  "output_tokens": 2839,
+  "output_tokens_details": {
+   "thinking_tokens": 184
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 30056,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 743,
+    "cache_read_input_tokens": 36897,
+    "cache_creation_input_tokens": 576,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 576
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "**Crash:** Thread 1 died with SIGSEGV in `strlen`. It was called from `HandleRequest(\"stats\")` at `/src/fabd/app.cpp:455`. This is fabd code, not the vendor library.\n\n**Evidence from the core:**\n- The faulting instruction is the `strlen(g_session + 4)` call. `g_session` is a file-static pointer in fabd's `.bss`, and in the core it is `0x0`. That makes `rdi` equal to `0x4`, which is the bad address.\n- `HandleRequest` reads `g_session` and uses it with no null check. It also takes no lock or reference on the session.\n- `CloseSession()` is reached through `OnDisconnect`. It sets `g_session = NULL`, then calls `close(g_session->fd)` and `free(session)`. It takes no lock either.\n- The main thread, in `ServeSessions` at `app.cpp:466`, is blocked in `join()` on thread 1. The other threads are idle pool workers, `StatsPoller` sleepers, and `ControlReader`.\n\n**What I couldn't see:** the source files aren't in the core, so I worked from the disassembly. I didn't trace every writer of `g_session`. I also didn't confirm which thread called `OnDisconnect`. The pattern fits a race between a disconnect and a request, but I haven't shown the race happening.\n\n**Unrelated finding:** `libvendor.so` was loaded but is not on the crashing stack.\n\nRoot cause: In fabd, `CloseSession()` (reached via `OnDisconnect`) sets the global `g_session` to NULL and frees it with no synchronization. `HandleRequest` (`app.cpp:455`) runs on another thread and calls `strlen(g_session->name)` without checking for NULL or holding a lock. A request that arrives after a disconnect therefore dereferences a null session.\n\nFix here: `app.cpp`, in `HandleRequest` (line 455) and `CloseSession`. Guard `g_session` with a mutex, or hold it with a `shared_ptr`. Take a local copy of the pointer, and return an error from `HandleRequest` if it is NULL. `CloseSession` should only free the session once no request is using it.",
+ "error": null
+}

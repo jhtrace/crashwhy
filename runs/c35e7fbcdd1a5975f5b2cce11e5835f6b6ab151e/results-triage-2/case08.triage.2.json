@@ -1,0 +1,57 @@
+{
+ "case": "case08",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 19.9,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "info sharedlibrary; print g_timers; x/8gx &g_timers; info symbol 0x7f33eaafd000",
+  "frame 1",
+  "info proc mappings"
+ ],
+ "turns": 6,
+ "cost_usd": 0.058082499999999995,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 9586,
+  "cache_read_input_tokens": 69045,
+  "output_tokens": 1281,
+  "output_tokens_details": {
+   "thinking_tokens": 146
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 9586,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 728,
+    "cache_read_input_tokens": 16336,
+    "cache_creation_input_tokens": 2415,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2415
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call into a plugin that had already been unloaded. `plugin.so` is our code, and I inferred it was the registrant rather than reading its code. `libvendor.so` is still mapped, and `plugin.so` is missing from the core's memory map.\n\n- **Crash site:** thread 1 took a SIGSEGV in `RunTimers` (`app.cpp:296`). It called the function pointer in `g_timers[1].fn`, which is `0x7f33eaafc160`.\n- **Why that address is bad:** it falls in no mapped module. The nearby address `0x7f33eaafd000` is unmapped too. That pattern means the code was mapped and then removed.\n- **How it got there:** `UnloadPlugins` (`app.cpp:318`) calls `dlclose()` on the plugin. The plugin's timer entry was still in `g_timers`, so the timer thread (`app.cpp:328`) kept calling into memory that no longer existed.\n- **Not the cause:** the other 21 threads are idle or sleeping, with no deadlock and no memory corruption.\n\nRoot cause: `plugin.so` registered a timer callback with `RegisterTimer` (`app.cpp:272`) and never unregistered it. `UnloadPlugins` (`app.cpp:318`) then `dlclose()`d the library, and the timer thread's `RunTimers` (`app.cpp:296`) called the dangling function pointer in `g_timers[1].fn`.\n\nFix here: in `UnloadPlugins` (`app.cpp:318`), call `UnregisterTimer` (`app.cpp:283`) for every timer the plugin owns, or have the plugin's shutdown hook do it, before `dlclose()`. `UnregisterTimer` must also wait for any `RunTimers` pass in progress, for example by taking the same lock `RunTimers` holds. Otherwise the timer thread can still be mid-callback when the library unloads.",
+ "error": null
+}

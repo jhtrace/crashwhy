@@ -1,0 +1,96 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 49.3,
+ "tool_calls": 26,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case08/",
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "info proc mappings",
+  "frame 1",
+  "info functions Timer|Plugin|Unload|dlclose",
+  "x/12i $pc-30",
+  "info registers rbx rbp r14 r13 r12",
+  "info symbol 0x563a51c35000",
+  "x/60i RunTimers-0x0",
+  "x/24gx 0x563a51c351c0",
+  "info functions ^[A-Z_]",
+  "x/s 0x563a8c178d60",
+  "x/s 0x563a51c320d8",
+  "x/4gx 0x7f33eaafd000",
+  "info address RegisterTimer",
+  "x/s 0x563a51c320d8+0",
+  "info functions Timer|Plugins|Reload|Unregister",
+  "info line *0x563a51c312fd",
+  "info functions dlclose|dlopen|UnloadPlugin|Unload",
+  "disassemble /s LoadPlugins"
+ ],
+ "turns": 27,
+ "cost_usd": 0.15483220000000003,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 21573,
+  "cache_read_input_tokens": 257042,
+  "output_tokens": 4278,
+  "output_tokens_details": {
+   "thinking_tokens": 713
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 21573,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1009,
+    "cache_read_input_tokens": 29730,
+    "cache_creation_input_tokens": 1009,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1009
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a SIGSEGV in thread 1, the timer thread in `fabd --role 5`. It happens in `RunTimers` (`app.cpp`, around lines 290\u2013296) when it calls a timer callback whose code is no longer in memory.\n\n**Evidence**\n- Frame 0 is at `0x7f33eaafc160`. That address is in no mapping in the core. The mappings jump from `libgcc_s` to `libvendor.so` at `0x7f33eab00000`.\n- The backtrace goes `RunTimers` \u2192 the `ServePlugins` thread lambda \u2192 `std::thread`. `RunTimers` runs `call *%rbp` on a function pointer it read from the global table `g_timers`.\n- `g_timers` entries are 0x18 bytes each: `{fn, arg, name}`.\n  - Entry 0 is `heartbeat`, with `fn` in `fabd` itself, and is fine.\n  - Entry 1 has `fn=0x7f33eaafc160`, `arg=0x563a8c178d60` and `name=0x7f33eaafd000`. Both the function and the name string are at addresses that can't be read in the core. That points to an unloaded shared object, and `plugin.so` is the only one of ours that would be loaded and unloaded at runtime. `libvendor.so` is still mapped, so it isn't the culprit.\n- `arg` points to heap memory whose contents look like freed data, which fits the plugin having been torn down.\n- `RunTimers` takes `g_timerLock` only to copy `fn` and `arg`. It then unlocks and calls the callback outside the lock. So even a correct unregister can race with a call that is already in flight.\n\n**What I didn't confirm:** I didn't find the `dlclose` call site itself, because the binary has no matching symbols and I stopped before reading the `LoadPlugins` disassembly. The conclusion that the plugin was unloaded rests on the unmapped addresses, not on seeing that call.\n\n**Why it matters:** the plugin registered a timer through `RegisterTimer`. The plugin was later unloaded without removing that timer, so `g_timers` kept a pointer into code that no longer exists.\n\nRoot cause: A timer registered by `plugin.so` (`g_timers[1]`) was left in the table after the plugin was unloaded. `RunTimers` then called its dangling function pointer at `0x7f33eaafc160`, in unmapped memory, from a lock-free call site.\n\nFix here: In the plugin unload/shutdown path in `fabd` (`app.cpp`), remove all of a plugin's timers from `g_timers` under `g_timerLock` before `dlclose`. Also make `RunTimers` safe against an in-flight call, either by holding the lock or a reference count while the callback runs, or by waiting for the timer thread to go idle before unloading. Have `plugin.so` unregister its timers in its own teardown.",
+ "error": null
+}

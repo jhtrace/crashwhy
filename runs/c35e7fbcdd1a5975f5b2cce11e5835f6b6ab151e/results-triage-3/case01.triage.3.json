@@ -1,0 +1,57 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 14.6,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "list app.cpp:435,470",
+  "p g_session"
+ ],
+ "turns": 6,
+ "cost_usd": 0.052175799999999994,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 8946,
+  "cache_read_input_tokens": 50318,
+  "output_tokens": 1134,
+  "output_tokens_details": {
+   "thinking_tokens": 48
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8946,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 640,
+    "cache_read_input_tokens": 15756,
+    "cache_creation_input_tokens": 607,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 607
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash was a null pointer dereference in our own code. `HandleRequest` read `g_session` after another thread had set it to NULL.\n\n- **Where it crashed:** Thread 1 took SIGSEGV at address 0x4. The fault was inside libc's `strlen`, called from `HandleRequest` (`app.cpp:455`) while it handled the \"stats\" request. The vendor library `libvendor.so` is not in the crashing stack.\n- **What the pointer was:** `p g_session` in the core returns `(Session *) 0x0`. The address 0x4 is a small offset from NULL, so `HandleRequest` was reading a field of the null `Session`. It then passed that field to `strlen`.\n- **Who cleared it:** The triage traced the clear to `CloseSession` (`app.cpp:442`), which `OnDisconnect` (`app.cpp:449`) calls. `main` sets the pointer at `app.cpp:461`.\n- **Why it's a race:** The disconnect handler can free the session and null `g_session` while a request is still using it. Nothing stops the two from overlapping, and the code doesn't check for NULL.\n- **What I couldn't check:** The source file isn't on this machine, so I couldn't list the lines. The line numbers come from the debug info and the triage.\n\nRoot cause: `HandleRequest` (`app.cpp:455`) uses the global `g_session` without a lock or reference. `OnDisconnect` \u2192 `CloseSession` (`app.cpp:442`/`449`) can null it at the same time, so `strlen` ran on a field of a NULL `Session`.\n\nFix here: In `app.cpp`, make `HandleRequest` (line 455) take a local copy of `g_session` under a lock, or hold a `shared_ptr`, and return an error if it is NULL. Make `CloseSession` (line 442) clear the pointer under the same lock, or only after in-flight requests have finished.",
+ "error": null
+}
