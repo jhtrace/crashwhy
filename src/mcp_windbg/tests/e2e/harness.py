@@ -91,6 +91,11 @@ def server_command(server_args: list[str]) -> tuple[str, list[str]]:
     return sys.executable, module_args
 
 
+# The tool contract is the full list; the server hides the Windows-only tools on other hosts
+# unless this is set, so the scenarios see the same list everywhere.
+os.environ.setdefault("MCP_WINDBG_ALL_TOOLS", "1")
+
+
 def dump_file(name: str) -> Path:
     """Absolute path to a dump in the shared dumps directory (may not exist)."""
     return DUMPS_DIR / name
