@@ -1,0 +1,59 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 22.8,
+ "tool_calls": 9,
+ "tools": [
+  "ToolSearch",
+  "load_core_dump",
+  "get_panic_info",
+  "get_dmesg",
+  "identify_address",
+  "eval_expression",
+  "Bash",
+  "eval_expression",
+  "eval_expression"
+ ],
+ "commands": [
+  "cd /tmp/kcases/case03; objdump -dr --no-show-raw-insn fabnet.ko | awk '/<client_thread>:/,/ret/' | head -60; strings -a fabnet.ko | grep -i -E \"fabnet|client|refcount\" | head -30; objdump -dr contosoflt.ko | head -80"
+ ],
+ "turns": 10,
+ "cost_usd": 0.1007056,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 15878,
+  "cache_read_input_tokens": 145276,
+  "output_tokens": 2263,
+  "output_tokens_details": {
+   "thinking_tokens": 273
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15878,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1088,
+    "cache_read_input_tokens": 24392,
+    "cache_creation_input_tokens": 652,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 652
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`client_send` in fabnet drops the client's refcount on its error path, and `client_thread` then drops it a second time. That second drop underflows the refcount and trips a WARN, and `panic_on_warn` turns the WARN into a panic.\n\n**What the dump shows**\n- The panic message is \"panic_on_warn set\". The trigger is `refcount_t: underflow; use-after-free` at `lib/refcount.c:28`, called from `client_thread+0x65` [fabnet] in PID 86 (`fab_client`).\n- The log line just before it reads `fabnet: client 7 send failed`, so the failure path ran.\n- I disassembled `client_thread`, which allocates a client object with refcount = 1 and id = 7. It then calls `client_send(c, msg)`:\n  - If `client_send` returns a negative value, `client_thread` prints \"send failed\". It does not return or skip the cleanup.\n  - Either way, it then does `msleep(20)` and `client_finish(c)`, which is just `client_put`.\n- `client_send` has this logic:\n  - If `msg[0] != 0`, it returns 0.\n  - Otherwise it calls `client_put(c)` and returns -EINVAL (0xffffffea).\n  - So on error `client_send` consumes the caller's reference, and `client_thread` puts it again. The count goes from 1 to 0 to underflow.\n- The message here is a string copied from `.rodata` and passed to `client_send`. `client_send` rejected it, which is what sent it down the put-and-fail path.\n- `contosoflt.ko` is only a small checksum helper. It never appears in the faulting stack, and I found nothing in it involved in the crash. `fabplug.ko` isn't loaded.\n- I didn't check what string `client_thread` passes. I'm assuming it's the empty one that makes `client_send` fail.\n\n**What to fix**\nThe two functions disagree about who owns the reference on error. Make `client_send` not call `client_put` on its error path, so the caller's `client_finish` is the only release. Alternatively, if `client_send` is meant to consume the reference, `client_thread` must skip `client_finish` after a failed send. Also check why the message is empty. `panic_on_warn` only made this fatal, but the double put is a real use-after-free bug either way.\n\nRoot cause: fabnet's `client_send` calls `client_put` on its failure path (empty message, returns -EINVAL), and `client_thread` then calls `client_finish` (another `client_put`) on the same client. That double release underflows the refcount, and `panic_on_warn` turns the warning into a panic.\nFix here: fabnet `client_send` and `client_thread`. Keep a single owner of the reference by removing the `client_put` in `client_send`'s error path, or by skipping `client_finish` in `client_thread` when `client_send` fails.",
+ "error": null
+}

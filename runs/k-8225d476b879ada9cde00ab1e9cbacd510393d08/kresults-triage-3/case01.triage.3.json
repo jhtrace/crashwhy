@@ -1,0 +1,52 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 14.6,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 5,
+ "cost_usd": 0.06382090000000001,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 10854,
+  "cache_read_input_tokens": 69109,
+  "output_tokens": 1347,
+  "output_tokens_details": {
+   "thinking_tokens": 121
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 10854,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 731,
+    "cache_read_input_tokens": 17860,
+    "cache_creation_input_tokens": 411,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 411
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`fab_queue` (pid 86) deadlocked against itself on `g_q_lock`, and the soft-lockup watchdog then panicked the machine.\n\nThe stack shows how it happened:\n\n1. In `queue_thread`, `enqueue_burst` (fabnet.c:556) takes `g_q_lock` with a plain `spin_lock`. It then busy-waits in `delay_tsc` (fabnet.c:559) while still holding the lock. The unlock is at fabnet.c:561.\n2. A timer interrupt arrives on the same CPU during that delay. Its softirq runs `run_timer_softirq`, then `q_timer_fn`, which calls `spin_lock(&g_q_lock)` at fabnet.c:547.\n3. The lock is already held by the task the softirq interrupted, so the softirq spins forever. The lock value is locked=1 with no other waiter. The thread can't resume to release it, because the softirq is running on top of it.\n4. The watchdog reported \"soft lockup - CPU#1 stuck for 8s\" and panicked.\n\nI couldn't read the fabnet source, because `/src/fabnet/fabnet.c` isn't on this machine. The line numbers come from the debug info and the stack. I didn't look at fabplug or contosoflt, since the stack doesn't involve them.\n\nRoot cause: `enqueue_burst` in fabnet.ko holds `g_q_lock` with a plain `spin_lock` (softirqs and interrupts enabled) and busy-delays while holding it. The `q_timer_fn` timer callback takes the same lock in softirq context on the same CPU, so it spins against its own interrupted task.\nFix here: in fabnet.c, change the `g_q_lock` calls at `enqueue_burst` lines 556\u2013561 to `spin_lock_bh`/`spin_unlock_bh` (or `spin_lock_irqsave`/`spin_unlock_irqrestore`). Also move the `delay` at line 559 outside the critical section, so the lock isn't held while waiting.",
+ "error": null
+}

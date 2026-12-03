@@ -1,0 +1,54 @@
+{
+ "case": "case04",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 22.6,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 7,
+ "cost_usd": 0.14681109999999997,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 26999,
+  "cache_read_input_tokens": 154131,
+  "output_tokens": 2337,
+  "output_tokens_details": {
+   "thinking_tokens": 317
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 26999,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 835,
+    "cache_read_input_tokens": 35533,
+    "cache_creation_input_tokens": 633,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 633
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`fab_ports` (pid 87) panicked on a NULL-pointer write in `publish_summary` (fabnet.c:599). An off-by-one in `record_hit` overwrote `g_ctl.summary` with 0x19 before that.\n\n**What the dump shows**\n- The oops was a write to address 0x19 in `publish_summary`. The call path was `ports_thread` \u2192 `publish_summary`.\n- In the dump, `g_ctl.port_hits` holds `{0,4,7,10,13,16,19,22}` and `g_ctl.summary` is `0x19`. That is 25, the next value in the +3 sequence (4, 7, 10, \u2026), so it was written as `port_hits[8]`.\n- `ports_thread` allocates the summary at fabnet.c:607. It then loops port = 1..8 (fabnet.c:608) and calls `record_hit(port, 4 + 3*(port-1))` (fabnet.c:609).\n- `record_hit` (fabnet.c:589\u2013591) tests `idx > 8` (`cmp $8; ja`) before `port_hits[idx] = val`. Index 8 passes that test, but the array has only 8 entries (indexes 0\u20137).\n- The write at index 8 landed in the field right after the array, `summary`, and replaced the pointer with 25. The loop also never writes `port_hits[0]`, which stays 0.\n- `publish_summary` then loaded that pointer and stored the sum through it, which faulted at address 0x19.\n\ncontosoflt.ko and fabplug.ko are not involved. The crash is entirely inside fabnet.\n\nI read the logic from the disassembly and line tables. The source files weren't in the case directory.\n\nRoot cause: `record_hit()` in fabnet.c:589 uses `idx > 8` as its bounds check on the 8-entry `g_ctl.port_hits[]`. Index 8 from `ports_thread` (ports 1..8) overwrites the adjacent `g_ctl.summary` pointer with 25 (0x19), and `publish_summary` then dereferences it.\n\nFix here: fabnet.c:589 in `record_hit`, where the check should be `idx >= ARRAY_SIZE(g_ctl.port_hits)` (not `idx > 8`). Also fix the 1-based port numbering in the `ports_thread` loop at fabnet.c:608\u2013609, either by passing `port - 1` or by sizing the array to 9. Setting `g_ctl.summary` after the loop would also make it more robust.",
+ "error": null
+}
