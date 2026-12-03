@@ -1,0 +1,86 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 31.7,
+ "tool_calls": 20,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "thread apply all bt full",
+  "core-file /tmp/cases/case05/core",
+  "thread apply all bt full",
+  "bt 8",
+  "frame 1",
+  "info locals",
+  "list app.cpp:440,460",
+  "x/14i 0x00005584bf5518de-45",
+  "info registers rdi rax rbx rsp",
+  "info symbol 0x5584bf555128",
+  "x/gx 0x5584bf555128",
+  "thread apply all bt 6",
+  "disassemble /s ServeSessions",
+  "info functions ^[A-Z]",
+  "disassemble CloseSession",
+  "disassemble OnDisconnect",
+  "disassemble ReloadLoop"
+ ],
+ "turns": 21,
+ "cost_usd": 0.15919850000000002,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 27566,
+  "cache_read_input_tokens": 207665,
+  "output_tokens": 2812,
+  "output_tokens_details": {
+   "thinking_tokens": 241
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 27566,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 734,
+    "cache_read_input_tokens": 35033,
+    "cache_creation_input_tokens": 1701,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1701
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null-pointer read of `g_session` in `HandleRequest`. This comes from the disassembly: there is no source on disk, so I read the code from the machine instructions. I did not find the thread that ran the disconnect, so the race is inferred.\n\n- **Crash site:** thread 1 died with SIGSEGV in `strlen` called from `HandleRequest(\"stats\")` at `app.cpp:455`. The instructions load the global `g_session` and call `strlen(g_session + 4)`. Here `rdi` and `rax` are both 0x4, and `g_session` in `.bss` is 0 in the core.\n- **Where the pointer goes null:** `OnDisconnect()` just jumps to `CloseSession()`, which is also in `app.cpp`. `CloseSession()` copies `g_session`, sets it to NULL, then closes `*session` and frees it. It takes no lock.\n- **The race:** `HandleRequest` reads `g_session` and uses it with no lock and no NULL check. If the disconnect runs on another thread first, the request sees NULL. If the disconnect runs between the load and the use, the request reads freed memory instead.\n- **Other threads:** none of them is in third-party code. The other threads are idle pool workers, stats pollers, `ControlReader` and the main thread joining. `libvendor.so` is not involved in the crash.\n\nRoot cause: `g_session` is a global that `CloseSession()` frees and nulls with no synchronization, while a worker thread's `HandleRequest()` dereferences it without a lock or NULL check, so a request that arrives after or during a disconnect crashes in `strlen(g_session->name)`.\nFix here: in `fabd/app.cpp`, protect `g_session` with a mutex or a `shared_ptr` in `CloseSession()` and `HandleRequest()` (line ~455). Take a local reference or hold the lock for the whole request, and return an error if the session is NULL.",
+ "error": null
+}

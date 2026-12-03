@@ -1,0 +1,91 @@
+{
+ "case": "case10",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 44.5,
+ "tool_calls": 23,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case10/core",
+  "set solib-search-path /tmp/cases/case10",
+  "bt 15",
+  "frame 9",
+  "x/24gx 0x7fc904000bc0-16",
+  "info threads",
+  "x/s 0x7fc904000c10",
+  "thread apply 19-22 bt 8",
+  "x/8gx 0x7fc904000b50",
+  "info symbol 0x7fc904000b70",
+  "disassemble /s TrimCache",
+  "info sharedlibrary",
+  "info functions -n",
+  "x/8gx &g_cache",
+  "info functions -n vendor|Vendor|fab|Fab",
+  "x/60i 0x00007fc9203c0060",
+  "info functions -n app.cpp",
+  "info line app.cpp:60",
+  "disassemble /s 0x56208720cc00,0x56208720cf80"
+ ],
+ "turns": 24,
+ "cost_usd": 0.2333329,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 41454,
+  "cache_read_input_tokens": 264009,
+  "output_tokens": 4106,
+  "output_tokens_details": {
+   "thinking_tokens": 878
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 41454,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1134,
+    "cache_read_input_tokens": 31701,
+    "cache_creation_input_tokens": 18920,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 18920
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The process aborted in glibc with `free(): invalid size`. The cause is a heap overflow: `SendHello` copies a banner that is too long into a small buffer.\n\n- **Crash site:** `TrimCache()` (`app.cpp:120`) was freeing a `g_cache` entry on a worker thread. glibc found the chunk's size field overwritten and aborted.\n- **Corrupted data:** The size field of the chunk at `0x7fc904000bc0` holds ASCII text (`=on ok`) instead of a size. The previous 0x50-byte chunk at `0x7fc904000b70` holds the string `FABNET/2.1 route=EU-WEST-3 stats=on build=2026.11.30-rc4 node=fab-07 tls=on ok`. That string is 79 characters plus a NUL, which is 80 bytes. A 0x50 chunk holds only 72 usable bytes, so the last 8 bytes spilled into the next chunk's header. The same pattern shows in the header at `0x7fc904000c68`.\n- **The writer:** `SendHello(int)` calls `BuildFrame(char *dst, const char *src)`. `BuildFrame` is a byte-by-byte copy loop with no length limit, the same as `strcpy`. It copies `g_banner` into `g_frames[i]`.\n- **Where the buffer comes from:** I did not trace where `g_frames[i]` is allocated. It looks like a 64-byte `malloc`, but that is an inference.\n- **Not the cause:** `libvendor.so` only contains `vendor_checksum`, a read-only FNV hash. The crash is in our own `fabd` code. `plugin.so` was not mapped in the core.\n- **Why it showed up here:** The banner includes the build string (`build=2026.11.30-rc4`) and `node=fab-07`. A longer build tag or node name pushed it past the buffer, which is why it only fails with some builds or nodes.\n\nRoot cause: `BuildFrame()` in `fabd` (`app.cpp:99-102`) copies the 80-byte `g_banner` into a 64-byte `g_frames[i]` buffer with no bounds check, so it overran the heap chunk and wrote over the next chunk's size field. `free()` in `TrimCache()` (`app.cpp:120`) then aborted when it hit that damaged chunk.\nFix here: In `BuildFrame`/`SendHello` (`app.cpp:99-106`), pass the destination size and truncate with `snprintf` or `strlcpy`. Also allocate the `g_frames[i]` buffers (not in the code I inspected) at least as large as the longest possible banner, plus the NUL.",
+ "error": null
+}

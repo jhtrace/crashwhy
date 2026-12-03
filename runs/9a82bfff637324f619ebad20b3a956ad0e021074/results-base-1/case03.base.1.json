@@ -1,0 +1,83 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 39.4,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case03/core",
+  "set solib-search-path /tmp/cases/case03",
+  "info sharedlibrary",
+  "info proc mappings",
+  "frame 1",
+  "info source",
+  "info line app.cpp:296",
+  "disassemble RunTimers",
+  "info symbol 0x7f7ca65a7160",
+  "info variables -n",
+  "x/24gx &g_timers",
+  "info symbol 0x7f7ca65ac060",
+  "info registers rbp r14 rbx",
+  "info functions Plugin|Timer|dlclose",
+  "thread apply all bt 6"
+ ],
+ "turns": 20,
+ "cost_usd": 0.1747975,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 30489,
+  "cache_read_input_tokens": 191035,
+  "output_tokens": 3369,
+  "output_tokens_details": {
+   "thinking_tokens": 593
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 30489,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 990,
+    "cache_read_input_tokens": 25665,
+    "cache_creation_input_tokens": 13991,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 13991
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call into unmapped memory, made through a stale timer callback left behind by an unloaded plugin. I couldn't inspect plugin.so directly. It isn't in the core's mappings, and the source files for `/src/fabd/app.cpp` weren't available. So the \"unloaded plugin\" part is inferred from the addresses.\n\n**Evidence**\n- Thread 1 (LWP 2752) died with SIGSEGV at pc `0x7f7ca65a7160`. gdb has no symbol for it. The address is in a gap in the memory map, between libgcc_s (ends `0x7f7ca65a1000`) and libvendor.so (starts `0x7f7ca65ab000`). Nothing is mapped there.\n- The caller is `RunTimers()` at `app.cpp:296`, running on the `ServePlugins` worker thread. The disassembly shows it locking `g_timerLock`, copying out `fn = g_timers[i].fn` and `arg = g_timers[i].arg`, unlocking, and then calling `fn(arg)` with the lock released.\n- `g_timers` slot 1 holds `fn = 0x7f7ca65a7160`, `arg = 0x55c3ff2c3d60` and a third field `0x7f7ca65a8000`. That field looks like the plugin's load base. Slot 0 is a normal fabd function (`0x55c3ef71b840`) and is fine.\n- Only fabd, libvendor.so and system libraries are mapped. plugin.so is not mapped. The slot-1 callback therefore points into where plugin.so used to be loaded.\n- Thread 3 (main thread) is in `ServePlugins` at `app.cpp:334`/`main` at `app.cpp:534`, sleeping. The other threads are idle pool workers and stats pollers, so this is not a deadlock.\n\n**What happened:** plugin.so registered a timer callback in fabd's global `g_timers` table. The plugin was then unloaded, most likely with `dlclose`, and its timer entry was never removed. The next time `RunTimers` reached that slot, it called a function in memory that no longer exists.\n\nRoot cause: plugin.so registered a timer callback (`0x7f7ca65a7160`, with its load base `0x7f7ca65a8000` in the entry) in fabd's `g_timers` table. The plugin was then unloaded while the entry stayed registered. `RunTimers()` (`app.cpp:296`) later called the stale pointer into unmapped memory and got SIGSEGV.\n\nFix here: in fabd, `app.cpp`, make the plugin unload path remove all of that plugin's `g_timers` entries under `g_timerLock` before it unloads the library. Do not `dlclose` while a callback can still be pending. Also make `RunTimers` safe against a callback running during unload, either by running callbacks under the lock or by reference-counting each entry. Plugin.so should also unregister its timers in its shutdown hook.",
+ "error": null
+}

@@ -1,0 +1,70 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 25.9,
+ "tool_calls": 13,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case05/",
+  "core-file /tmp/cases/case05/core",
+  "set solib-search-path /tmp/cases/case05",
+  "frame 1",
+  "x/25i $pc-70",
+  "info registers rdi rsi rax rbx",
+  "thread apply all bt 8",
+  "x/12i 0x5584bf551870"
+ ],
+ "turns": 14,
+ "cost_usd": 0.14105669999999998,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 26501,
+  "cache_read_input_tokens": 138327,
+  "output_tokens": 2118,
+  "output_tokens_details": {
+   "thinking_tokens": 198
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 26501,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 877,
+    "cache_read_input_tokens": 20237,
+    "cache_creation_input_tokens": 15431,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 15431
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "HandleRequest in `fabd` crashed because it dereferenced `g_session` after `CloseSession` had set it to NULL. I couldn't see who called `OnDisconnect`, and the code isn't locked, so a race is the likely explanation.\n\n**What the core shows**\n- Thread 1 died with SIGSEGV in `strlen`, called from `HandleRequest(what=\"stats\")` at `app.cpp:455`.\n- The disassembly shows `HandleRequest` loading the global `g_session` and calling `strlen(g_session + 4)`. At the crash, `rdi` and `rax` are both 4, so `g_session` was NULL.\n- `CloseSession` (reached from `OnDisconnect`) copies `g_session`, writes NULL to it, then calls `close(fd)` and `free()` on the session. It takes no lock.\n- `HandleRequest` takes no lock either, and it never checks `g_session` for NULL. Nothing orders the two functions.\n- No other thread was inside `CloseSession` when the core was taken, so the disconnect had already completed on another thread.\n- The main thread is only waiting in `join()`, and the pool workers are idle. `libvendor.so` isn't on any stack. `vendor_render` was never reached, because the crash happens before that call.\n\n**Why**\n- A disconnect, or a request arriving after one, runs while a request handler is using the same global session pointer. `HandleRequest` reads it after `CloseSession` has already cleared it.\n- Even without the NULL, it could read a session that is about to be freed.\n\nRoot cause: `g_session` is a shared global that `CloseSession`/`OnDisconnect` free and set to NULL with no synchronization. `HandleRequest` (`app.cpp:455`) reads `g_session` unchecked and passes `g_session + 4` to `strlen`, so it segfaults when a disconnect has already cleared it.\nFix here: in `fabd` `app.cpp`, protect `g_session` with a mutex, or make the session reference-counted. `HandleRequest` (~line 455) should take a local copy under the lock and return an error if it is NULL. `CloseSession` should clear and free the session under the same lock, and only after in-flight requests are done with it.",
+ "error": null
+}

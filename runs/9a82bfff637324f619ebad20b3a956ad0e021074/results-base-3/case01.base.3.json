@@ -1,0 +1,87 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 40.6,
+ "tool_calls": 21,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case01/core",
+  "set solib-search-path /tmp/cases/case01",
+  "bt 25",
+  "frame 1",
+  "info registers rip rdi rsi rdx rax",
+  "x/6i $pc-12",
+  "x/8i PumpRing",
+  "info symbol 0x5651cb0a8000",
+  "x/12i $rip-0x?0",
+  "x/2gx g_ring",
+  "x/2gx *(long*)&g_ring",
+  "info proc mappings",
+  "x/12gx 0x5651ccd38e20",
+  "x/s 0x5651cb0a6960",
+  "info symbol 0x5651cb0a6960",
+  "x/8i vendor_checksum",
+  "thread apply all bt 6"
+ ],
+ "turns": 22,
+ "cost_usd": 0.17365170000000002,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 30228,
+  "cache_read_input_tokens": 179017,
+  "output_tokens": 3479,
+  "output_tokens_details": {
+   "thinking_tokens": 635
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 30228,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 878,
+    "cache_read_input_tokens": 23943,
+    "cache_creation_input_tokens": 13702,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 13702
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free in our own code. `PumpRing` reads `g_ring` after `ServeRing` has already freed it. The crash only shows up inside `vendor_checksum`, which belongs to a third-party library (`libvendor.so`).\n\n- **Crash site:** Thread 1 crashed with SIGSEGV in `vendor_checksum` (`libvendor.so`), called from `PumpRing()` at `app.cpp:167`. The faulting instruction is the byte-read loop `movzbl (%rdi),%edx`.\n- **Bad arguments:** `PumpRing` loads `g_ring` and passes `{ptr, len}` from it to `vendor_checksum`. The pointer was `0x5651cb0a8000`, which is the end of fabd's mapped image. The length was garbage, about `0x3d4a\u2026`. `vendor_checksum` just read until it ran off the mapping, so the library is behaving as designed.\n- **Freed memory:** The `g_ring` header is a 16-byte heap chunk. It now holds a vtable pointer for `std::thread::_State_impl<ServeRing()::{lambda()#3}>`, followed by junk. That memory was freed and then reused for a new thread's state object.\n- **Ordering:** Thread 3 is in `ServeRing` at `app.cpp:176`, blocked in `std::thread::join()`. It is waiting on thread 1, the `PumpRing` thread. So the ring was released before the pump thread was joined, or without stopping it first.\n\nRoot cause: `ServeRing` frees the ring object that `g_ring` points to while the `PumpRing` thread is still running. The freed chunk is reused, so `PumpRing` passes a stale, corrupt `{ptr, len}` to `vendor_checksum`, which reads past the end of the mapped memory and segfaults.\n\nFix here: in `ServeRing` (`/src/fabd/app.cpp`, around line 176), signal `PumpRing` to stop and join its thread before freeing or resetting the ring and `g_ring`. Alternatively, keep the ring alive with shared ownership such as `shared_ptr`, or guard it with a lock.",
+ "error": null
+}

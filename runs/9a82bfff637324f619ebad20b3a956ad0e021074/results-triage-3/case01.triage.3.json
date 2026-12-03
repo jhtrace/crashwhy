@@ -1,0 +1,53 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 12.8,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "list app.cpp:145,180"
+ ],
+ "turns": 4,
+ "cost_usd": 0.0497205,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 8791,
+  "cache_read_input_tokens": 50965,
+  "output_tokens": 944,
+  "output_tokens_details": {
+   "thinking_tokens": 30
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8791,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 647,
+    "cache_read_input_tokens": 16025,
+    "cache_creation_input_tokens": 183,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 183
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The process crashed with SIGSEGV in `vendor_checksum`, a function in the third-party `libvendor.so`. The vendor library is only where the crash showed up. The bad pointer came from our code in `fabd`.\n\n- **Crash:** thread 1 was running `PumpRing` (`app.cpp:167`). It passed `g_ring->data` (0x5651cb0a6960) to `vendor_checksum`. The function then read at 0x5651cb0a8000 and faulted.\n- **Dangling pointer:** the block `g_ring` points to had been freed and reused. Its first word is now the vtable of the `std::thread` state object for `ServeRing()`'s lambda #3.\n- **Where it was freed:** `ResetRing` (`app.cpp:160`) frees the ring and leaves `g_ring` set. `MapRing` (`app.cpp:151`) is where `g_ring` is assigned.\n- **Race:** `PumpRing` was still using the ring while it was being reset.\n- **What I couldn't check:** the source file isn't on this machine, so I couldn't read the code at those lines. This conclusion comes from the debugger's triage of the core dump.\n\nRoot cause: `ResetRing` (`app.cpp:160`) frees the ring buffer but leaves the global `g_ring` pointing at it. `PumpRing` (`app.cpp:167`) kept using the stale pointer and passed its `data` to `libvendor.so`'s `vendor_checksum`, which read freed memory that had been reused.\nFix here: in `fabd`'s `app.cpp`, change `ResetRing` (line 160) to stop or synchronize `PumpRing` and `ServeRing` before it frees the ring, then set `g_ring = nullptr`. `PumpRing` (line 167) should take the same lock or a shared reference and check for null before calling `vendor_checksum`. Nothing needs changing in `libvendor.so`.",
+ "error": null
+}

@@ -1,0 +1,84 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 38.0,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "thread apply all bt full",
+  "core-file /tmp/cases/case01/core",
+  "thread apply all bt full",
+  "set solib-search-path /tmp/cases/case01",
+  "core-file /tmp/cases/case01/core",
+  "bt 25",
+  "x/12i $pc-30",
+  "info registers rdi rsi rdx rcx rax rip",
+  "frame 1",
+  "info locals",
+  "list app.cpp:150,170",
+  "x/30i 0x00005651cb0a30fb-90",
+  "info proc mappings",
+  "x/2gx *(long*)0x5651cb0a70e8",
+  "x/gx 0x5651cb0a70e8",
+  "thread apply all bt 6"
+ ],
+ "turns": 20,
+ "cost_usd": 0.18393910000000002,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 33653,
+  "cache_read_input_tokens": 149171,
+  "output_tokens": 3437,
+  "output_tokens_details": {
+   "thinking_tokens": 717
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 33653,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1263,
+    "cache_read_input_tokens": 26963,
+    "cache_creation_input_tokens": 14107,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 14107
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free of `g_ring` in `fabd`. It is a race between `ResetRing` and `PumpRing`.\n\n**What the core shows**\n- Thread 1 died with SIGSEGV in `vendor_checksum` (the third-party `libvendor.so`, no symbols) at `+24`. That instruction is the byte-read loop `movzbl (%rdi),%edx`, a hash that starts from `0x811c9dc5`.\n- The caller is our `PumpRing` at `app.cpp:167`. It loads `g_ring`, then passes `g_ring->[0]` as the pointer and `g_ring->[8]` as the length to `vendor_checksum`.\n- The `g_ring` struct holds garbage. Its first field is `0x5651cb0a6960`, which points into the binary's own image, not a heap buffer. Its length field is `0x3d49fab66a15f5b5`.\n- `vendor_checksum` ran off the end of the mapping at `0x5651cb0a8000` because of that huge length. The vendor code did what it was told. It was handed a bad pointer and length.\n- `ResetRing` (`_Z9ResetRingv`) runs in a thread started from `ServeRing`. It calls `free(g_ring->data)`, then `free(g_ring)`. It never sets `g_ring` to null or replaces it, and it takes no lock.\n- `PumpRing` reads `g_ring` with no lock and no check. While the main thread sits in `join()` at `app.cpp:176`, the freed struct is reused and overwritten. `PumpRing` then reads the stale `g_ring`, and the checksum crashes.\n- I could not read the source (`/src/fabd/app.cpp` isn't on this machine). This reasoning comes from the disassembly and the memory contents. I did not see the freeing thread, because it had already exited.\n\nRoot cause: `g_ring` is freed in `ResetRing` (`free(g_ring->data); free(g_ring);`) while `PumpRing` (`app.cpp:167`) still reads it with no synchronization. `PumpRing` passes the stale, overwritten pointer and length to `vendor_checksum`, which reads far past the buffer and segfaults.\n\nFix here: `ResetRing` and `PumpRing` in `/src/fabd/app.cpp` (around line 167, and the `ServeRing` code that starts both threads). Protect `g_ring` with a mutex or `shared_ptr` so `PumpRing` can't use it during or after a reset. Null or replace the pointer under that lock after freeing, and check it for null before calling `vendor_checksum`. The `libvendor.so` code needs no change.",
+ "error": null
+}

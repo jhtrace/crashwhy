@@ -1,0 +1,77 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 31.0,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case01/core",
+  "set solib-search-path /tmp/cases/case01",
+  "bt 25",
+  "x/6i $pc-8",
+  "info registers rax rbx rcx rdx rsi rdi",
+  "frame 1",
+  "info locals",
+  "info proc mappings",
+  "x/30i 0x00005651cb0a30fb-110",
+  "x/2gx *(long*)0x5651cb0a70e8",
+  "x/28i 0x5651cb0a3050",
+  "x/12i vendor_checksum"
+ ],
+ "turns": 17,
+ "cost_usd": 0.11149009999999998,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 17789,
+  "cache_read_input_tokens": 136041,
+  "output_tokens": 2669,
+  "output_tokens_details": {
+   "thinking_tokens": 340
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 17789,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 911,
+    "cache_read_input_tokens": 22544,
+    "cache_creation_input_tokens": 2662,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2662
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free on `g_ring`. Our own code is the cause, and the vendor library only exposes it.\n\n- **Crash site:** Thread 1 (LWP 2675) took SIGSEGV in `vendor_checksum` (`libvendor.so`). That function is a byte-by-byte FNV hash loop, `movzbl (%rdi)`. It was called from `PumpRing()` at `app.cpp:167`. At the crash, `rdi` is `0x5651cb0a8000`, the first address past the end of the `fabd` mapping.\n- **Bad arguments:** `PumpRing` loads `g_ring->buf` and `g_ring->len` and passes them to the checksum. The `g_ring` struct at `0x5651ccd38e30` now holds `0x00005651cb0a6960` and `0x3d49fab66a15f5b5` in place of `buf` and `len`. The `len` is a huge value, so the loop ran off the end of the mapping.\n- **Why the values are garbage:** the struct is freed memory. `ResetRing()` (run by the `ServeRing` thread lambda) calls `free(g_ring->buf)` and then `free(g_ring)`. It never sets `g_ring` to null, and it takes no lock against `PumpRing`. `MapRing()` is where `g_ring` is allocated. The freed chunk got allocator metadata written into it. `PumpRing` was still reading it from another thread.\n- **Not the vendor's fault:** `vendor_checksum` only hashed the pointer and length it was given.\n\nRoot cause: `ResetRing()` in `fabd` frees `g_ring->buf` and `g_ring` while the `PumpRing` thread (`app.cpp:167`) still reads `g_ring`. There is no synchronization and `g_ring` is left dangling. `PumpRing` then passes the freed struct's garbage pointer and length to `vendor_checksum`, which reads past the mapping and segfaults.\n\nFix here: in `fabd`'s `ResetRing()` and `PumpRing()` (`app.cpp`, near line 167), guard `g_ring` with a mutex or `shared_ptr`. Have `ResetRing` null `g_ring` under the lock, and have `PumpRing` take the lock, check for null, and copy `buf` and `len` before calling `vendor_checksum`. Alternatively, stop or join the `PumpRing` thread before resetting.",
+ "error": null
+}

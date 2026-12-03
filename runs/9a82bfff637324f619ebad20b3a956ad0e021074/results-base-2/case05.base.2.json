@@ -1,0 +1,80 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 35.6,
+ "tool_calls": 18,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case05/core",
+  "set solib-search-path /tmp/cases/case05",
+  "frame 1",
+  "info source",
+  "info registers rdi rsi rip",
+  "disassemble HandleRequest",
+  "info symbol 0x4",
+  "print g_session",
+  "thread apply all bt 6",
+  "disassemble /s ServeSessions",
+  "info line *0x5584bf550024",
+  "info functions Session|Serve|Control|Stats",
+  "disassemble ControlReader"
+ ],
+ "turns": 19,
+ "cost_usd": 0.15543079999999998,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 25890,
+  "cache_read_input_tokens": 237088,
+  "output_tokens": 2811,
+  "output_tokens_details": {
+   "thinking_tokens": 298
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25890,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 851,
+    "cache_read_input_tokens": 34027,
+    "cache_creation_input_tokens": 1030,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1030
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null pointer read in `HandleRequest`, and the evidence points to a global session pointer that was never set. I didn't find the code that was supposed to set it.\n\n- **Crash site:** thread 1 died with SIGSEGV in `strlen`, called from `HandleRequest(what=\"stats\")` at `/src/fabd/app.cpp:455`. This is a worker thread started from `ServeSessions`, which is joining it at `app.cpp:466`.\n- **Faulting instruction:** `HandleRequest` loads the file-static `g_session`, computes `g_session + 4`, and calls `strlen` on that address. The disassembly shows `lea 0x4(%rax),%rdi` followed by `call strlen`. So `strlen` was handed address `0x4`, which is where the `rdi=0x4` in the registers comes from.\n- **Confirmed state:** `print g_session` returns `(Session *) 0x0`. The code reads a string field at offset 4 of a `Session` without checking the pointer.\n- **Other threads:** none of the 21 other threads is in a state that explains the null. The 18 pool workers wait on `g_poolWake`, three `StatsPoller` threads sleep, and `ControlReader` is blocked reading the pipe. The `libvendor.so` frame is not on the crash stack. `vendor_render` is only called after the `strlen` that faulted. The crash is in our code, not the vendor's.\n- **Unknown:** I couldn't find where `g_session` is meant to be assigned. `app.cpp` isn't available here, and the one function I disassembled, `ControlReader`, doesn't touch it. I can't tell whether it was never initialised or was cleared later. A \"stats\" request handled on a thread started before the session exists, or after it is torn down, would fit either case.\n\nRoot cause: `HandleRequest` (`app.cpp:455`) dereferences the global `g_session` (`g_session + 4` passed to `strlen`) while it is NULL. The request thread runs without any guarantee that the session has been created and is still alive, so a \"stats\" request crashes it.\n\nFix here: in `HandleRequest` at `app.cpp:455`, check `g_session` for null and return an error if it is. Also fix the lifecycle in `ServeSessions`/`main`. Create `g_session` before starting the request and worker threads, and don't clear it until those threads have been joined.",
+ "error": null
+}
