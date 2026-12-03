@@ -1,0 +1,79 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 29.1,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case02/core",
+  "set solib-search-path /tmp/cases/case02",
+  "bt 15",
+  "info sharedlibrary",
+  "frame 1",
+  "info proc mappings",
+  "list app.cpp:270,335",
+  "x/12i $pc",
+  "disassemble /s RunTimers",
+  "info symbol 0x7fc150112160",
+  "x/24gx 0x560c320001c0",
+  "info symbol 0x7fc150117060",
+  "thread apply all bt 8"
+ ],
+ "turns": 18,
+ "cost_usd": 0.16581590000000002,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 30942,
+  "cache_read_input_tokens": 144379,
+  "output_tokens": 2757,
+  "output_tokens_details": {
+   "thinking_tokens": 251
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 30942,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1008,
+    "cache_read_input_tokens": 24391,
+    "cache_creation_input_tokens": 15716,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 15716
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call into a plugin that was unloaded, and I'm confident of that. I couldn't read the source, so the exact `dlclose` and timer-registration call sites are inferred.\n\n**What the core shows**\n- Thread 1 (LWP 2909) died with SIGSEGV at `0x7fc150112160`. That address isn't mapped to any module, and gdb can't match it to a symbol.\n- The caller is `RunTimers()` at `app.cpp:296`, running on the thread that `ServePlugins` started (`app.cpp:328`). The call is `call *%rbp`, an indirect call through a callback pointer.\n- The timer table `g_timers` (at `0x560c320001c0`) has entries of 24 bytes: callback, argument, and a third field. Slot 1 holds the callback `0x7fc150112160` and an argument pointing into the heap.\n- The mappings list `libvendor.so` at `0x7fc150116000` and later. The `0x7fc150112000` page isn't mapped at all, and `plugin.so` isn't in the mappings or the library list. So `plugin.so` was loaded at that address, registered a timer callback, and was then unloaded. The timer entry was never removed.\n- `RunTimers` copies the callback and argument while holding `g_timerLock`. It then releases the lock and calls the callback. Because of this, unregistering under the lock can't make the call safe: a call already in flight can still land in code that has been unmapped.\n- `libvendor.so` (the third-party library) isn't involved. It is mapped normally and appears nowhere in the faulting stack.\n\n**What to fix**\n1. When `plugin.so` is unloaded, remove its timers from `g_timers` first.\n2. Make the unload wait until `RunTimers` has no callback in flight. For example, hold a lock or a refcount across the callback, or use a generation counter. Only then call `dlclose`.\n3. Alternatively, never `dlclose` plugins that have registered callbacks.\n\nRoot cause: `plugin.so` registered a timer callback in `fabd`'s `g_timers` table and was then `dlclose`d without removing it. `RunTimers` (`app.cpp:296`) later called the stale pointer (`0x7fc150112160`) into unmapped memory, causing the SIGSEGV. `RunTimers` also calls the callback after releasing `g_timerLock`, so even an unregister under the lock can race with a call in flight.\nFix here: `fabd`'s plugin unload path (the `dlclose` in `ServePlugins`, `app.cpp`) and `RunTimers` (`app.cpp:289-298`). Unregister the plugin's timers and wait for any in-flight callback to finish before `dlclose`, or don't unload plugins that registered timers.",
+ "error": null
+}

@@ -1,0 +1,66 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 21.9,
+ "tool_calls": 11,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case05/core",
+  "set solib-search-path /tmp/cases/case05",
+  "thread apply all bt 8",
+  "thread apply 10 20 bt -frame-info short-location",
+  "print g_statsLock",
+  "print g_routeLock"
+ ],
+ "turns": 12,
+ "cost_usd": 0.1469157,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 28545,
+  "cache_read_input_tokens": 134597,
+  "output_tokens": 1924,
+  "output_tokens_details": {
+   "thinking_tokens": 214
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 28545,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 700,
+    "cache_read_input_tokens": 35889,
+    "cache_creation_input_tokens": 1821,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1821
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The watchdog aborted fabd because two threads deadlocked on each other's locks. Lock order is inverted between `UpdateRoutes` and `PublishStats`.\n\n- **Abort:** Thread 1 is the watchdog. `Watchdog` calls `WatchdogExpired` (`app.cpp:70`), which calls `abort()` and raises SIGABRT.\n- **Deadlock:** The core shows two threads each holding the lock the other needs.\n  - `g_statsLock` is owned by LWP 3025, thread 10. That thread is in `PublishStats` (`app.cpp:201`), blocked on `g_routeLock`.\n  - `g_routeLock` is owned by LWP 3024, thread 20. That thread is in `UpdateRoutes` (`app.cpp:191`), blocked on `g_statsLock`.\n- **Pile-up:** Several `ReadStats` threads (`app.cpp:208`, threads 6, 14, 16 and 22) are also stuck waiting on `g_statsLock`. The `PoolWorker` threads are idle on their condition variable.\n- **Other code:** `libvendor.so` and `plugin.so` are not on any blocked stack, so neither is involved.\n\nI didn't read the `app.cpp` source, so which lock each function takes first comes from the lock owners in the core, not from the code.\n\nRoot cause: `UpdateRoutes` (`app.cpp:191`) and `PublishStats` (`app.cpp:201`) take `g_routeLock` and `g_statsLock` in opposite orders, an ABBA deadlock. It stalled the stats and route threads, and the watchdog then aborted the process.\nFix here: `app.cpp`, in `UpdateRoutes` and `PublishStats`. Use one global lock order in both, or take both locks together with `std::scoped_lock(g_routeLock, g_statsLock)`. Better still, don't hold one lock while acquiring the other.",
+ "error": null
+}

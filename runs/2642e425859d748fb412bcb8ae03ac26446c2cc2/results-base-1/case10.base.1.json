@@ -1,0 +1,80 @@
+{
+ "case": "case10",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 26.1,
+ "tool_calls": 18,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case10/core",
+  "set solib-search-path /tmp/cases/case10",
+  "sharedlibrary",
+  "frame 1",
+  "list app.cpp:435,458",
+  "x/12i $pc-30",
+  "p g_session",
+  "info symbol 0x560313fa3128",
+  "info registers rdi rax",
+  "thread apply all bt 6",
+  "info functions Session",
+  "disassemble CloseSession",
+  "disassemble ServeSessions"
+ ],
+ "turns": 19,
+ "cost_usd": 0.1424452,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 25311,
+  "cache_read_input_tokens": 171672,
+  "output_tokens": 2399,
+  "output_tokens_details": {
+   "thinking_tokens": 81
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25311,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 621,
+    "cache_read_input_tokens": 33627,
+    "cache_creation_input_tokens": 849,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 849
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null-pointer read in our code. `HandleRequest` (`app.cpp:455`, running on a worker thread of `ServeSessions`) calls `strlen(g_session + 4)` while the global `g_session` is NULL.\n\n- **Crash site:** Thread 1 died with SIGSEGV in `strlen`. `rdi` and `rax` are both `0x4`, which is `NULL + 4`, and `p g_session` prints `0x0`.\n- **Where it was set to NULL:** `CloseSession()` at `0x560313f9f870` reads `g_session` into a register and sets the global to NULL. It then closes the fd and frees the struct. It takes no lock, and the global has no refcount.\n- **Why it races:** `HandleRequest` reads `g_session` with no check and no lock. Another thread (for example a control/close path such as `ControlReader`) can run `CloseSession()` first, and `HandleRequest` then dereferences NULL.\n- **Not verified:** I couldn't confirm which thread called `CloseSession()`. `ControlReader` is only a candidate. All the other threads were idle or sleeping when the core was taken.\n- **Third-party code:** `libvendor.so` isn't involved in the crash.\n\nRoot cause: `g_session` is a global that `CloseSession()` sets to NULL and frees with no synchronization or lifetime control. `HandleRequest` (`app.cpp:455`) uses it without checking, so a request that races with a close hits `strlen(NULL+4)` and segfaults.\n\nFix here: `app.cpp`, in `HandleRequest` (line ~455) and `CloseSession`. Guard both with a mutex, or hold the session in a `shared_ptr`. Then have `HandleRequest` take a local copy and null-check it before use, so a session can't be freed or cleared while a request is using it.",
+ "error": null
+}

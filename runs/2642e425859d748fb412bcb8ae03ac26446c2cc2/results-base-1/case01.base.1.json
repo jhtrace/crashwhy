@@ -1,0 +1,72 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 29.8,
+ "tool_calls": 13,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case01/",
+  "core-file /tmp/cases/case01/core",
+  "set solib-search-path /tmp/cases/case01",
+  "thread apply all bt",
+  "print g_cfgLock",
+  "list /src/fabd/app.cpp:470,545",
+  "disassemble SpawnHelper",
+  "info functions app|Config|Fork|Atfork|Helper",
+  "disassemble ServeHelpers",
+  "disassemble ReadConfig"
+ ],
+ "turns": 14,
+ "cost_usd": 0.0969736,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 14332,
+  "cache_read_input_tokens": 133956,
+  "output_tokens": 2621,
+  "output_tokens_details": {
+   "thinking_tokens": 564
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 14332,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 866,
+    "cache_read_input_tokens": 20148,
+    "cache_creation_input_tokens": 1601,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1601
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The helper process deadlocked on its own config mutex after `fork()`, and the watchdog then aborted it. This is not a crash in vendor code.\n\n- **Aborting thread:** Thread 1 (LWP 2872) is `Watchdog` \u2192 `WatchdogExpired` (`app.cpp:70`) \u2192 `abort()`. It is a timeout, not a memory fault.\n- **Stuck thread:** Thread 2 (LWP 2871) is the main thread of the forked helper. It is blocked in `pthread_mutex_lock(&g_cfgLock)` inside `ReadConfig` (`app.cpp:486`). The call chain is `main` \u2192 `ServeHelpers` \u2192 `SpawnHelper` (`app.cpp:498`).\n- **Why it never unlocks:** `g_cfgLock` has `__lock=2` and `__owner=2870`. TID 2870 is not a thread in this process, which only has 2871 and 2872. The lock was copied locked from the parent process, where a thread held it at the moment of `fork()`. That thread doesn't exist in the child, so nothing can ever unlock it.\n- **The child's code path:** `SpawnHelper` calls `fork()`. In the child it calls `StartWatchdog()` and then `ReadConfig()`, which takes `g_cfgLock`. `StartWatchdog()` creates a thread, and the child then does non-async-signal-safe work (a mutex, `snprintf`) before `_exit`. After a fork from a multithreaded process, that is only legal if you call `exec` or async-signal-safe functions.\n\nI couldn't see which parent thread held the lock, because the core is from the child only. I also couldn't read the source, which isn't on disk. This conclusion comes from the disassembly and the mutex state.\n\nRoot cause: `SpawnHelper` forks while another thread of the parent holds `g_cfgLock`. The child inherits the mutex locked, with an owner thread that doesn't exist there. `ReadConfig` then blocks forever, and the watchdog aborts the process.\n\nFix here: `SpawnHelper` in `/src/fabd/app.cpp` (around line 498) and the `g_cfgLock` handling in `ReadConfig`. Either read the config before `fork()` and pass the result to the child, or take `g_cfgLock` in a `pthread_atfork` prepare handler and release it in the parent and child handlers. The child should also avoid locking mutexes before `exec`/`_exit`.",
+ "error": null
+}

@@ -1,0 +1,77 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 25.5,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "info sharedlibrary",
+  "bt 15",
+  "x/12i $pc-30",
+  "info registers rdi rsi rdx rcx rax",
+  "frame 1",
+  "info locals",
+  "x/12i $pc-40",
+  "x/4gx *(long*)&g_ring",
+  "x/12i _Z9ResetRingv",
+  "info symbol 0x556ae21170e8"
+ ],
+ "turns": 17,
+ "cost_usd": 0.087393,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 12371,
+  "cache_read_input_tokens": 137990,
+  "output_tokens": 2407,
+  "output_tokens_details": {
+   "thinking_tokens": 174
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 12371,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 816,
+    "cache_read_input_tokens": 20241,
+    "cache_creation_input_tokens": 1295,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1295
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free race on `g_ring`. One thread frees the ring while another is still reading it.\n\n**What the core shows**\n- Thread 1 died with SIGSEGV at `vendor_checksum+24` in `libvendor.so`, on `movzbl (%rdi),%edx`. The caller is `PumpRing()` at `app.cpp:167`.\n- `PumpRing` loads `g_ring`, then calls `vendor_checksum(g_ring->data, g_ring->len)`.\n- The `g_ring` struct is freed memory. Its first words are `0x0000556ae2116960` and `0x55d71cac3be950d5`. The second is the glibc tcache next-pointer and key, written over the length field. It sits next to a heap chunk header of `0x1011`.\n- So `len` was garbage: `rsi` = `0x55d772171dfaba35`. `vendor_checksum` ran from `rdi` = `0x556ae2118000` through the end of the mapped heap and faulted.\n- `ResetRing()` does `free(g_ring->data); free(g_ring);`. It never sets `g_ring` to null. It is run by the `ServeRing()` thread lambda, which is `_M_run` jumping to `ResetRing`.\n- `PumpRing` runs concurrently with no lock or lifetime protection. `libvendor.so` only did what it was told. It trusted the pointer and length it was given.\n\nRoot cause: `ResetRing()` in the `ServeRing` thread frees `g_ring` and its buffer while `PumpRing()` (`app.cpp:167`) is still using them. There is no synchronization, so `PumpRing` reads a freed struct with a garbage length and passes it to `vendor_checksum`, which runs off the end of the heap.\n\nFix here: in `fabd`'s `app.cpp`, guard `g_ring` with a mutex or a `shared_ptr`/refcount. `PumpRing` should take a snapshot (data and length) under the lock. `ResetRing` should null `g_ring` under the same lock before it frees. The vendor library needs no change.",
+ "error": null
+}

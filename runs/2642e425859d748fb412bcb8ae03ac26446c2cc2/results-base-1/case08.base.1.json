@@ -1,0 +1,98 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 38.5,
+ "tool_calls": 26,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "thread apply all bt full",
+  "core-file /tmp/cases/case08/core",
+  "thread apply all bt full",
+  "set solib-search-path /tmp/cases/case08",
+  "sharedlibrary",
+  "bt 15",
+  "x/6i $pc-8",
+  "info registers rip rdi rsi rdx rax rcx",
+  "frame 1",
+  "info locals",
+  "list app.cpp:150,170",
+  "info proc mappings",
+  "disassemble PumpRing",
+  "print/x *(unsigned long*)g_ring@4",
+  "info symbol 0x556ae2118000",
+  "print/x g_ring",
+  "info symbol 0x556ae2116960",
+  "x/12gx 0x556ae2116960-0x40",
+  "x/8gx g_ring",
+  "info functions Ring",
+  "disassemble ServeRing",
+  "disassemble MapRing",
+  "disassemble ResetRing"
+ ],
+ "turns": 27,
+ "cost_usd": 0.13835019999999998,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 18553,
+  "cache_read_input_tokens": 217262,
+  "output_tokens": 4236,
+  "output_tokens_details": {
+   "thinking_tokens": 804
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 18553,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1037,
+    "cache_read_input_tokens": 25974,
+    "cache_creation_input_tokens": 1744,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1744
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`PumpRing` crashed on a dangling `g_ring` pointer that `ResetRing` had already freed. This is a use-after-free in our code. It is not a bug in the vendor library.\n\n- **Crash site:** thread 1 took SIGSEGV in `vendor_checksum` (`libvendor.so`, from the vendor), called from `PumpRing()` at `app.cpp:167`. The faulting instruction was `movzbl (%rdi)` with `rdi=0x556ae2118000`. That address is the first byte past fabd's mapped data, and the length passed in `rsi` was a garbage value, `0x55d772171dfaba35`. The checksum loop ran past the buffer until it hit unmapped memory.\n- **Where the bad arguments came from:** `PumpRing` loads `g_ring` and passes `g_ring->data` and `g_ring->len` to `vendor_checksum`. The memory `g_ring` points to (`0x556afc736e30`) no longer holds a ring header. Its first word is `0x556ae2116960`, which is a vtable for a `std::thread` state object (the `ServeRing` lambda). The neighbouring words are glibc free-list pointers into `main_arena`. So that heap block was freed and then reused. The \"length\" read from it is leftover data, and the \"data\" pointer is a vtable address.\n- **Why `g_ring` was dangling:** `MapRing` mallocs a 24-byte header and a data buffer, and stores the header in the global `g_ring`. `ResetRing` calls `free(g_ring->data)` and then `free(g_ring)`. It never sets `g_ring = nullptr`, and it takes no lock against `PumpRing`, which runs on another thread. `PumpRing` also doesn't check `g_ring` or hold a lock. Once `ResetRing` ran, `PumpRing` read freed memory.\n\nI didn't have the source for `app.cpp`, so this comes from the disassembly of `MapRing`, `ResetRing` and `PumpRing`.\n\nRoot cause: `ResetRing()` frees `g_ring->data` and `g_ring` without clearing the global or synchronizing with the `PumpRing` thread. `PumpRing` then reads the freed header, which had been reused for a `std::thread` state object. It passes a garbage pointer and length to `vendor_checksum`, which reads off the end of the mapping and segfaults.\n\nFix here: `ResetRing()` and `PumpRing()` in `/src/fabd/app.cpp` (around lines 157 and 165). Guard `g_ring` with a mutex, or hold it in a `shared_ptr` or `atomic` that `PumpRing` snapshots. Set `g_ring = nullptr` under that lock when freeing. Have `PumpRing` return early if `g_ring` is null or the length is invalid.",
+ "error": null
+}

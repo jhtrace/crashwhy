@@ -1,0 +1,85 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 34.9,
+ "tool_calls": 21,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case02/core",
+  "set solib-search-path /tmp/cases/case02",
+  "info sharedlibrary",
+  "info proc mappings",
+  "frame 1",
+  "info source",
+  "disassemble /s RunTimers",
+  "info functions app",
+  "thread apply all bt 6",
+  "x/12gx &g_timers",
+  "info symbol 0x00007fc150117060",
+  "x/s *(char**)($rsp+0)",
+  "info functions Plugin|plugin|Timer|Load|Unload",
+  "disassemble ServePlugins",
+  "disassemble /s 0x560c31ffb474-0x200,0x560c31ffb474+0x20"
+ ],
+ "turns": 22,
+ "cost_usd": 0.30702660000000004,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 61596,
+  "cache_read_input_tokens": 271306,
+  "output_tokens": 3346,
+  "output_tokens_details": {
+   "thinking_tokens": 393
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 61596,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 990,
+    "cache_read_input_tokens": 44326,
+    "cache_creation_input_tokens": 26435,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 26435
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call through a stale function pointer. fabd calls into `plugin.so` after `UnloadPlugins()` has already unmapped it.\n\n**Evidence**\n- Thread 1 (LWP 2909) died with SIGSEGV at PC `0x7fc150112160`.\n  - Its stack is `RunTimers` (`app.cpp:296`, `call *%rbp`), called from the `ServePlugins` timer thread lambda (`app.cpp:328`).\n- `0x7fc150112160` is not in any mapping in the core.\n  - The mappings go from `libgcc_s` (ending `0x7fc15010c000`) straight to `libvendor.so` (starting `0x7fc150116000`).\n  - That gap is where `plugin.so` used to be loaded. It has been `dlclose`d and unmapped.\n- The global timer table `g_timers` still holds the dead pointer.\n  - Entry 0 is `HeartbeatTimer` in fabd.\n  - Entry 1 has callback `0x7fc150112160` and a context pointer into the heap. That entry is the plugin's timer, and it was never removed.\n  - A third field in the entry, `0x7fc150113000`, is also in the unmapped range. It is probably the plugin's data.\n- `RunTimers` takes `g_timerLock`, copies the callback and its argument, releases the lock, then calls the callback. That is the race window. It also means the lock can't protect a callback that is already running.\n- `main` runs `LoadPlugins` and `RegisterTimer`, starts the `ServePlugins` worker thread, then calls `usleep(120000)`, `UnloadPlugins()` and `sleep(5)` in a loop (the code around `app.cpp:331-334`). The timer thread keeps firing during all of this.\n- Nothing in that sequence unregisters the plugin's timers before the unload.\n\nI couldn't read the source, because `/src/fabd/app.cpp` isn't on this machine. This comes from the disassembly and the heap and global state. I didn't disassemble `UnloadPlugins` or `plugin.so`, so I didn't confirm the exact `dlclose` call or which function registered the timer.\n\nThe vendor library `libvendor.so` is fine. It is mapped and not involved.\n\nRoot cause: fabd's `UnloadPlugins()` `dlclose`s `plugin.so` while its timer callback is still registered in `g_timers`. `RunTimers` then calls that address after the library is unmapped, which gives a SIGSEGV at an address that isn't mapped.\n\nFix here: in fabd's `app.cpp`, make `UnloadPlugins()` remove all of the plugin's `g_timers` entries before `dlclose`. Better, also have `RunTimers` keep the lock (or a per-entry refcount) around the callback, and wait for any running callback to finish before unloading. Alternatively, have `plugin.so` unregister its timers in its own shutdown hook.",
+ "error": null
+}

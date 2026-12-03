@@ -1,0 +1,71 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 29.9,
+ "tool_calls": 13,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "thread apply all bt full",
+  "core-file /tmp/cases/case05/core",
+  "set solib-search-path /tmp/cases/case05",
+  "thread apply all bt 8",
+  "p g_statsLock.__data.__owner",
+  "p g_routeLock.__data.__owner",
+  "thread apply 20 10 bt -frame-info short-location 30",
+  "p *(pthread_mutex_t*)&g_statsLock",
+  "info source"
+ ],
+ "turns": 14,
+ "cost_usd": 0.1593958,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 30080,
+  "cache_read_input_tokens": 175058,
+  "output_tokens": 2153,
+  "output_tokens_details": {
+   "thinking_tokens": 173
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 30080,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 715,
+    "cache_read_input_tokens": 38450,
+    "cache_creation_input_tokens": 795,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 795
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Confirmed: a lock-order inversion. Thread 3025 (PublishStats) holds g_statsLock and waits for g_routeLock. Thread 3024 (UpdateRoutes) holds g_routeLock and waits for g_statsLock. The watchdog then aborted the process.\n\n**What happened**\n- The process is `fabd --role 3`. It died with SIGABRT, raised by `Watchdog` \u2192 `WatchdogExpired` (app.cpp:70-76) on thread 1. The abort is a symptom. The watchdog fired because the process had stopped making progress.\n- Thread 20 (LWP 3024) is in `UpdateRoutes` (app.cpp:191). It owns `g_routeLock` (owner=3024) and is blocked on `g_statsLock`.\n- Thread 10 (LWP 3025) is in `PublishStats` (app.cpp:201). It owns `g_statsLock` (owner=3025) and is blocked on `g_routeLock`.\n- Threads 6, 14, 16 and 22 (`ReadStats`, app.cpp:208) are also stuck on `g_statsLock`, which is held by the deadlocked thread.\n- The other threads are idle pool workers, `StatsPoller` sleeping, and `ControlReader` in `read`. They aren't involved.\n- I couldn't read the source, so I didn't view the code at those lines.\n- The deadlock is entirely in our `fabd` code (app.cpp). The libraries (`libvendor.so`, libc) are not involved.\n\nRoot cause: `UpdateRoutes` takes `g_routeLock` and then `g_statsLock`. `PublishStats` takes `g_statsLock` and then `g_routeLock`. The inverted order deadlocks, and the watchdog aborts the process.\nFix here: app.cpp:191 (`UpdateRoutes`) and app.cpp:201 (`PublishStats`). Make both take the two locks in one fixed order, or lock both at once with `std::scoped_lock(g_routeLock, g_statsLock)`. Alternatively, copy the data and release the first lock before taking the second.",
+ "error": null
+}

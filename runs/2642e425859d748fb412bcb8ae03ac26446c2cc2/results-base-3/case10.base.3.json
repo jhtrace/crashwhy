@@ -1,0 +1,73 @@
+{
+ "case": "case10",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 27.2,
+ "tool_calls": 15,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case10/core",
+  "set solib-search-path /tmp/cases/case10",
+  "frame 1",
+  "x/14i $pc-45",
+  "info registers rdi rsi rax rbx",
+  "info symbol 0x560313fa3128",
+  "x/gx 0x560313fa3128",
+  "info functions Session|session",
+  "thread apply all bt 6"
+ ],
+ "turns": 16,
+ "cost_usd": 0.13635429999999998,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 24502,
+  "cache_read_input_tokens": 158223,
+  "output_tokens": 2248,
+  "output_tokens_details": {
+   "thinking_tokens": 165
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 24502,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 732,
+    "cache_read_input_tokens": 20395,
+    "cache_creation_input_tokens": 13272,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 13272
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've found the crash site and am about to write up the result.\n\n**What happened:** Thread 1 crashed with SIGSEGV in `strlen`. It was called from `HandleRequest(\"stats\")` at `/src/fabd/app.cpp:455`. The disassembly shows the call is `strlen(g_session + 4)`. The static `g_session` pointer in fabd's `.bss` is NULL (`x/gx` returns 0), so `strlen` was handed address `0x4` (`rdi=0x4`).\n\n**Context:**\n- `ServeSessions` (app.cpp:466) in the main thread is blocked in `std::thread::join()`, waiting on the crashed thread.\n- A `ControlReader` thread is reading fd 3 at app.cpp:56.\n- The remaining threads are idle pool workers and `StatsPoller` threads.\n- The process ran as `fabd --role 9`.\n- `libvendor.so` is loaded, but nothing in the crash stack involves it or `plugin.so`. The fault is in fabd's own code.\n\n**Limits of this analysis:**\n- The source isn't available, so I couldn't see where `g_session` is meant to be assigned.\n- I also couldn't tell whether `--role 9` is a role that skips the setup.\n- The fix below follows from the disassembly and the NULL global, not from reading the source.\n\nRoot cause: `HandleRequest` in fabd (app.cpp:455) calls `strlen(g_session + 4)` while the global `g_session` is still NULL, so `strlen` reads address 0x4. A \"stats\" request reached the handler thread before `g_session` was set, or in a mode (`--role 9`) that never sets it.\n\nFix here: in `HandleRequest` (fabd `/src/fabd/app.cpp:455`), check `g_session` for NULL and reject or defer the request before dereferencing it. Also make sure `g_session` is initialized, with proper synchronization, before request-handling threads start. Check that the `--role 9` startup path sets it.",
+ "error": null
+}
