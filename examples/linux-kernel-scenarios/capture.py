@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 
-CMDLINE = ("console=ttyS0 panic=0 panic_on_oops=1 softlockup_panic=1 watchdog_thresh=3 "
+CMDLINE = ("console=ttyS0 panic=0 oops=panic softlockup_panic=1 watchdog_thresh=3 "
            "hung_task_panic=1 sysctl.kernel.hung_task_timeout_secs=5 rodata=off "
            "fab.role={role}")
 
