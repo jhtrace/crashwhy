@@ -1,0 +1,51 @@
+{
+ "case": "case16",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 18.9,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 4,
+ "cost_usd": 0.1389217,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 28681,
+  "cache_read_input_tokens": 52477,
+  "output_tokens": 1893,
+  "output_tokens_details": {
+   "thinking_tokens": 658
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 28681,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1399,
+    "cache_read_input_tokens": 15939,
+    "cache_creation_input_tokens": 21909,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 21909
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The panic is a `WARN_ONCE` in ext4's EA-inode refcount code. `panic_on_warn=1` turned that warning into the crash. The cause is a corrupted or fuzzed filesystem image, not a bug in memory handling.\n\n**What the dump shows**\n- Task `repro` (pid 396) was inside `mount()`. The stack ran `ext4_fill_super`, `ext4_orphan_cleanup`, `evict`, `ext4_evict_inode`, `ext4_xattr_delete_inode`, `ext4_xattr_inode_dec_ref_all`, `ext4_xattr_inode_dec_ref`, `ext4_xattr_inode_update_ref`. It then hit `WARNING at fs/ext4/xattr.c:1057`.\n- The kernel log line just before it reads `EA inode 11 i_nlink=2`. The kernel is 6.8.12.\n- The warning is in the branch of `ext4_xattr_inode_update_ref` that handles a decrement (`ref_change = -1`) of an EA inode's refcount. When the xattr ref count drops to 0, the code expects the EA inode's `i_nlink` to be exactly 1, and it warns otherwise. Here `i_nlink` was 2.\n- I did not read the source lines directly. I'm inferring the exact `WARN_ONCE` condition from the log text and the register values.\n- This happens during orphan cleanup at mount. An orphaned inode with a large xattr stored in an EA inode is being deleted, and the on-disk state disagrees with itself. The EA inode's xattr ref count and its link count don't match, which fits a crafted or corrupted image.\n\nRoot cause: ext4 treats on-disk EA-inode metadata as trusted. During mount-time orphan cleanup, `ext4_xattr_inode_update_ref` (fs/ext4/xattr.c:1057) uses `WARN_ONCE` to flag an EA inode (inode 11) whose ref count reached 0 while its `i_nlink` was 2 instead of 1. With `panic_on_warn=1`, this corrupt-image condition panics the machine.\n\nFix here: In `ext4_xattr_inode_update_ref` (fs/ext4/xattr.c, around line 1057), stop using `WARN_ONCE` for the `i_nlink` and ref-count consistency checks. Report the problem with `ext4_error_inode(...)` or `EXT4_ERROR_INODE` and return `-EFSCORRUPTED`. The callers `ext4_xattr_inode_dec_ref` and `ext4_xattr_inode_dec_ref_all` should handle that error and keep going. Ideally, `ext4_xattr_inode_iget` or the orphan-cleanup path should also validate the EA inode's `i_nlink` against its ref count before the decrement.",
+ "error": null
+}

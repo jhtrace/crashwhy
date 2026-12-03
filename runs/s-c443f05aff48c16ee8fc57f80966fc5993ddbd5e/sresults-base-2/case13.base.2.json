@@ -1,0 +1,56 @@
+{
+ "case": "case13",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 21.6,
+ "tool_calls": 8,
+ "tools": [
+  "ToolSearch",
+  "load_core_dump",
+  "get_panic_info",
+  "get_dmesg",
+  "identify_address",
+  "identify_address",
+  "eval_expression",
+  "eval_expression"
+ ],
+ "commands": [],
+ "turns": 9,
+ "cost_usd": 0.08796919999999998,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 13871,
+  "cache_read_input_tokens": 99572,
+  "output_tokens": 2250,
+  "output_tokens_details": {
+   "thinking_tokens": 634
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 13871,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 968,
+    "cache_read_input_tokens": 22526,
+    "cache_creation_input_tokens": 511,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 511
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm wrapping up. The bluetooth module's debug types aren't loaded, so I couldn't inspect `hci_dev` directly. The conclusion below rests on the dmesg trace and the workqueue memory I could read.\n\n**What happened**\n- The panic comes from `panic_on_warn`, not from a hard fault. It fired on a `WARN` at `kernel/workqueue.c:1755`, inside `__queue_work()`.\n- The call path is `connect()` \u2192 `sco_sock_connect` \u2192 `hci_connect_sco` \u2192 `queue_delayed_work_on` \u2192 `__queue_work`. It ran in the `repro` process (PID 408).\n- That `WARN` is the check that fires when work is queued on a workqueue that is draining or being torn down.\n- The workqueue passed in (RDI = `0xffff9ce4c82eda00`) looks stale. Its flags and name read as garbage (name bytes `;3-\\x1f`). This points to `hdev->workqueue` having been drained or destroyed while `hci_connect_sco` still used it.\n- `hci_connect_sco` queues delayed work on `hdev->workqueue` (the connection timeout or disconnect work). It does this while the HCI device is being unregistered or closed, for example by a racing `hci_vhci` device removal. Nothing in that path stops it from queuing work on a dying device.\n\n**Confidence:** I'm fairly sure of the failing line and call path. The \"stale workqueue\" reading is only as good as the garbage workqueue contents. I did not confirm the exact `hci_unregister_dev` race.\n\nRoot cause: `hci_connect_sco` (called from `sco_sock_connect`) queues delayed work on `hdev->workqueue` while the HCI device is being unregistered. By then the workqueue is draining or already destroyed. `__queue_work` hits its `WARN` and `panic_on_warn` turns it into a panic.\n\nFix here: in `hci_connect_sco()` and `sco_sock_connect()` in bluetooth.ko (`net/bluetooth/hci_conn.c` and `sco.c`), check that the device is still registered (`!hci_dev_test_flag(hdev, HCI_UNREGISTER)` and `HCI_UP`). Do this under `hci_dev_lock` and `hdev` reference protection, and fail with `-ENODEV`/`-EHOSTUNREACH` before any `queue_delayed_work`. Also make sure `hci_unregister_dev` blocks new connection creation before it drains or destroys `hdev->workqueue`.",
+ "error": null
+}

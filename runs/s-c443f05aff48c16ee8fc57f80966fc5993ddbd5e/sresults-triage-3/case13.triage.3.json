@@ -1,0 +1,51 @@
+{
+ "case": "case13",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 19.8,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 4,
+ "cost_usd": 0.13584390000000002,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 28708,
+  "cache_read_input_tokens": 52719,
+  "output_tokens": 1572,
+  "output_tokens_details": {
+   "thinking_tokens": 304
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 28708,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1179,
+    "cache_read_input_tokens": 16217,
+    "cache_creation_input_tokens": 21656,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 21656
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`repro` (pid 408) triggered a WARN on the `hci0` workqueue while that queue was draining, and `panic_on_warn=1` turned the warning into a panic.\n\n**What the dump shows**\n- The panic is `WARNING: kernel/workqueue.c:1755` in `__queue_work`. That check fires when work is queued onto a workqueue that has `__WQ_DRAINING` set by `drain_workqueue()`, unless the work was queued from one of the queue's own work items.\n- The crashing stack is `connect()` \u2192 `sco_sock_connect` \u2192 `sco_connect` (sco.c:279) \u2192 `hci_connect_sco` \u2192 `hci_conn_drop` \u2192 `queue_delayed_work(hdev->workqueue, &conn->disc_work, \u2026)` (hci_conn.c:1749).\n- A second `repro` task (pid 400) is closing the same device: `hci_dev_close` \u2192 `hci_dev_do_close` \u2192 `hci_dev_close_sync` (hci_sync.c:5385). At the moment of the dump it is waiting on a mutex.\n- The queue is being torn down while the SCO connect path is still allowed to run and still queues delayed work (`disc_work`) onto `hdev->workqueue`. The connect path doesn't check that the device is going down (`HCI_UP` or `HCI_UNREGISTER` cleared).\n\nI didn't have the source, so I read this from the stacks, the log and the triage output. I didn't read the code at hci_sync.c:5385 or hci_conn.c:1749.\n\nRoot cause: `hci_dev_close_sync` drains and tears down `hdev->workqueue` while `sco_connect` \u2192 `hci_connect_sco` \u2192 `hci_conn_drop` can still call `queue_delayed_work(hdev->workqueue, &conn->disc_work)` (hci_conn.c:1749). That queues onto a draining queue, which trips the `__queue_work` WARN, and `panic_on_warn` makes it a panic.\n\nFix here: serialize these two paths in the bluetooth module. In `hci_connect_sco` / `sco_connect` (sco.c:279), take `hci_dev_lock` and fail with `-ENETDOWN` if `!test_bit(HCI_UP, &hdev->flags)`, before creating the connection or dropping a reference. In `hci_dev_close_sync` (hci_sync.c:5385), clear `HCI_UP` and cancel or disable `conn->disc_work` and the other connection delayed works (`cancel_delayed_work_sync` / `disable_delayed_work_sync`) under the same lock, before `drain_workqueue` / `destroy_workqueue`. In `hci_conn_drop` (hci_conn.c:1749), don't queue `disc_work` once the device is closing.",
+ "error": null
+}

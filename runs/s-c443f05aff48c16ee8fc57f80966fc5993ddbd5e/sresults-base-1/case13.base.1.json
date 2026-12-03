@@ -1,0 +1,59 @@
+{
+ "case": "case13",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 25.5,
+ "tool_calls": 11,
+ "tools": [
+  "ToolSearch",
+  "load_core_dump",
+  "get_panic_info",
+  "get_dmesg",
+  "identify_address",
+  "identify_address",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression"
+ ],
+ "commands": [],
+ "turns": 12,
+ "cost_usd": 0.09794900000000002,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 14312,
+  "cache_read_input_tokens": 146550,
+  "output_tokens": 2601,
+  "output_tokens_details": {
+   "thinking_tokens": 744
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 14312,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1227,
+    "cache_read_input_tokens": 23373,
+    "cache_creation_input_tokens": 107,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 107
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a `WARN_ON_ONCE` in `__queue_work` (`kernel/workqueue.c:1755`). `panic_on_warn` was set, so the warning escalated to a panic. The workqueue-side cause is inferred from the registers and a freed-looking workqueue, not confirmed from the module source.\n\n- **Call path:** the `repro` process called `connect()` on a SCO socket. The path was `sco_sock_connect`, then `hci_connect_sco`, then `queue_delayed_work_on`, then `__queue_work`.\n- **Which warning fired:** the faulting code tests a flag bit in the workqueue's `flags`. That matches the check for a workqueue that is draining or being destroyed.\n- **State of the workqueue:** RDI, which I took to be the target `workqueue_struct`, shows `flags` = 0x5 and a garbage `name`. That suggests the queue was already drained or freed.\n- **Likely sequence:** `hci_connect_sco` queued delayed work on `hdev->workqueue` for a controller that was being unregistered. `hci_unregister_dev` drains and destroys that workqueue. The connect raced with the unregister.\n\nI could not resolve the `hci_dev` struct. `bluetooth.ko` symbols were not loaded, so I could not read `hdev` state such as `HCI_UNREGISTER`.\n\nRoot cause: `hci_connect_sco` in `bluetooth.ko` (called from `sco_sock_connect`) queues delayed work on `hdev->workqueue` without checking that the HCI device is still registered. A concurrent `hci_unregister_dev` was draining or destroying that workqueue, so `__queue_work` hit its draining warning and `panic_on_warn` turned it into a panic.\n\nFix here: `hci_connect_sco` and the connection setup it calls in `net/bluetooth/hci_conn.c`, plus `sco_sock_connect` in `net/bluetooth/sco.c`. Check `hci_dev_test_flag(hdev, HCI_UNREGISTER)` and that the device is up, under `hci_dev_lock`, before `hci_conn_add` and any `queue_delayed_work(hdev->workqueue, ...)`. Return `-ENODEV` if the device is going away. `hci_unregister_dev` should also set `HCI_UNREGISTER` and flush connections before it destroys the workqueue.",
+ "error": null
+}

@@ -1,0 +1,54 @@
+{
+ "case": "case15",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 34.3,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 7,
+ "cost_usd": 0.0847975,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 9567,
+  "cache_read_input_tokens": 105175,
+  "output_tokens": 3598,
+  "output_tokens_details": {
+   "thinking_tokens": 1549
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 9567,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1584,
+    "cache_read_input_tokens": 18541,
+    "cache_creation_input_tokens": 191,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 191
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is the `BUG_ON(pos + len > EXT4_I(inode)->i_inline_size)` check at fs/ext4/inline.c:235, in `ext4_write_inline_data`. The check fired because the write was larger than the inode's inline area. There was no source tree, only the kernel image. I did not disassemble the begin/prepare path, so the exact line that skips the check is not confirmed.\n\n**What the dump shows**\n- `repro` (pid 2307) did a buffered `write()` of 120 bytes at offset 0.\n- The call path was `ext4_buffered_write_iter`, then `generic_perform_write`, then `ext4_write_inline_data_end`, then `ext4_write_inline_data`.\n- The inode is inline-data (`i_inline_off`=164). Its `i_inline_size` is 60, which is only the 60-byte `i_block` area. `i_size` is 31 and the inode has `i_extra_isize`=32.\n- The write needs 0+120 bytes but only 60 fit, so the BUG fired.\n\n**Why the BUG was reachable**\n- The write-begin path for inline data should have run before this point. It should have either grown the inline area into the in-inode xattr space, or converted the inode to extents and a normal page.\n- Growing the area is done by `ext4_prepare_inline_data` and `ext4_update_inline_data`. Converting is done by `ext4_convert_inline_data_to_extent`. Either one would have stopped the write-end path from copying 120 bytes into a 60-byte inline area.\n- That did not happen. The write continued as inline with `i_inline_size` still 60, and `ext4_write_inline_data_end` copied the full 120 bytes. The begin step's size check, or its update of `i_inline_size`, is therefore wrong or skipped.\n\nRoot cause: The ext4 inline-data write path let a 120-byte write proceed on an inode whose `i_inline_size` was only 60 (the `i_block` area). The write-begin step neither expanded the inline area nor converted the inode to extents, so the `pos + len > i_inline_size` BUG_ON in `ext4_write_inline_data` fired.\nFix here: In `ext4_try_to_write_inline_data` and `ext4_prepare_inline_data` (fs/ext4/inline.c), compare `pos + len` against the real max inline size (`ext4_get_max_inline_size`). Then either call `ext4_update_inline_data` so `i_inline_size` is updated, or fall back to `ext4_convert_inline_data_to_extent`. Do this before returning success to `ext4_write_inline_data_end`. Also make `ext4_write_inline_data_end` fall back to a normal page write when the data does not fit, instead of hitting the BUG_ON.",
+ "error": null
+}

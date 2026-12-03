@@ -1,0 +1,51 @@
+{
+ "case": "case13",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 18.7,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 4,
+ "cost_usd": 0.1408625,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 29220,
+  "cache_read_input_tokens": 53425,
+  "output_tokens": 1862,
+  "output_tokens_details": {
+   "thinking_tokens": 560
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 29220,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1248,
+    "cache_read_input_tokens": 16566,
+    "cache_creation_input_tokens": 21821,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 21821
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a race between `connect()` on a SCO socket and closing the HCI device. The kernel's `panic_on_warn` setting turned a workqueue warning into a panic.\n\n**What happened**\n- CPU 3, task `repro` (pid 408), is in `sco_sock_connect` \u2192 `sco_connect` (sco.c:279) \u2192 `hci_connect_sco` \u2192 `hci_conn_drop` \u2192 `queue_delayed_work(hdev->workqueue, &conn->disc_work, ...)` (hci_conn.c:1749).\n- That call reached `__queue_work`, which hit `WARN_ON` at workqueue.c:1755. The warning fires when work is queued on a workqueue that is being drained or destroyed. `panic_on_warn=1` on the command line then caused the panic.\n- Task `repro` (pid 400) is on the other side of the race, in `hci_dev_close` \u2192 `hci_dev_do_close` \u2192 `hci_dev_close_sync` (hci_sync.c:5385). It is blocked on a mutex there. The close path is draining or tearing down `hdev->workqueue` (`hci0`) while pid 408 is still creating a SCO connection on the same device.\n\nI did not get the exact source lines or confirm which mutex pid 400 is waiting on. That part comes from the triage output and the panic log. The `__WQ_DRAINING` explanation is my reading of workqueue.c:1755, not something I checked in the dump.\n\n**Why it happens**\n`hci_connect_sco` (and the `hci_conn_drop` it calls) does not re-check that the device is still up, so it can queue `disc_work` onto a workqueue that is already draining. `sco_connect` only looks up `hdev` once, before the close can start. Nothing stops `hci_dev_close_sync` from starting to drain the queue while a connect is in flight.\n\nRoot cause: `sco_connect` \u2192 `hci_connect_sco` \u2192 `hci_conn_drop` queues `conn->disc_work` on `hdev->workqueue` with no check that the device is still up. `hci_dev_close_sync` is draining or tearing down that workqueue at the same moment, so the queueing triggers the workqueue warning and a `panic_on_warn` panic.\n\nFix here: In `hci_connect_sco` (hci_conn.c, around line 1749) and `sco_connect` (sco.c:279), take `hci_dev_lock` and check `HCI_UP` (and not `HCI_UNREGISTER`) before creating the connection or queueing `disc_work`. Fail with `-ENETDOWN` if the check fails. Also make `hci_dev_close_sync` (hci_sync.c:5385) clear `HCI_UP` and cancel pending connection work under that same lock, before it drains the workqueue.",
+ "error": null
+}

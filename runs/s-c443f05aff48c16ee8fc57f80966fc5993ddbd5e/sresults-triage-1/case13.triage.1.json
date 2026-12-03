@@ -1,0 +1,51 @@
+{
+ "case": "case13",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 16.1,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 4,
+ "cost_usd": 0.0559213,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 8930,
+  "cache_read_input_tokens": 52713,
+  "output_tokens": 1491,
+  "output_tokens_details": {
+   "thinking_tokens": 223
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8930,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1066,
+    "cache_read_input_tokens": 16211,
+    "cache_creation_input_tokens": 1884,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1884
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`repro` (pid 408) queued delayed work on the `hci0` workqueue while pid 400 was closing the same device. That tripped the `__queue_work` warning at `kernel/workqueue.c:1754`, and `panic_on_warn` turned the warning into the panic. I didn't read the workqueue's state or the source around these lines. The analysis rests on the stacks and the automated triage.\n\n- **Pid 408, the crashing task:** it ran `connect()` on a SCO socket. The path was `sco_sock_connect`, `sco_connect` (sco.c:279), `hci_connect_sco` (hci_conn.c:1749), `hci_conn_drop`, `queue_delayed_work`, then `__queue_work`. `hci_conn_drop` re-arms the connection's disconnect delayed work on `hdev->workqueue` once the refcount reaches 0.\n- **Pid 400, the teardown:** it ran the `HCIDEVDOWN` ioctl. The path was `hci_dev_close`, `hci_dev_do_close`, `hci_dev_close_sync` (hci_sync.c:5385). It was blocked on a mutex at that line while the close was in progress.\n- **The race:** the close path flushes, drains and destroys the work items on `hci0`, but `connect()` can still reach `hci_connect_sco` and `hci_conn_drop` during that window. `hci_connect_sco` doesn't check that the device is still up, so it queues work on a workqueue that is being drained.\n\nRoot cause: Pid 408 called `hci_conn_drop` from `hci_connect_sco` (`SCO connect()`). That queued the conn disc_work (`queue_delayed_work`, hci_conn.c:1749) on `hdev->workqueue` while pid 400 was closing the device in `hci_dev_close_sync` (hci_sync.c:5385). Queuing onto a draining workqueue triggered the `__queue_work` WARN, and `panic_on_warn` made it a panic.\n\nFix here: Close the race between `hci_dev_close_sync` (hci_sync.c:5385) and `hci_connect_sco`/`hci_conn_drop` (hci_conn.c:1749, hci_core.h:1695). In `hci_dev_close_sync`, set `HCI_UNREGISTER`/clear `HCI_UP` and cancel or flush all connection work, including conn disc_work, under `hci_dev_lock` before the workqueue is drained. In `hci_connect_sco` and `hci_conn_drop`, take `hci_dev_lock`, check `test_bit(HCI_UP, &hdev->flags)` and skip `queue_delayed_work` if the device is closing.",
+ "error": null
+}

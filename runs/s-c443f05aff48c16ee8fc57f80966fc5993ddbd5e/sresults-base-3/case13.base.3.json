@@ -1,0 +1,56 @@
+{
+ "case": "case13",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 20.4,
+ "tool_calls": 8,
+ "tools": [
+  "ToolSearch",
+  "load_core_dump",
+  "get_panic_info",
+  "get_dmesg",
+  "identify_address",
+  "identify_address",
+  "eval_expression",
+  "eval_expression"
+ ],
+ "commands": [],
+ "turns": 9,
+ "cost_usd": 0.08429729999999999,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 13563,
+  "cache_read_input_tokens": 99573,
+  "output_tokens": 2006,
+  "output_tokens_details": {
+   "thinking_tokens": 559
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 13563,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1006,
+    "cache_read_input_tokens": 22555,
+    "cache_creation_input_tokens": 176,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 176
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm checking the workqueue that the warning fired on. The data points to a workqueue that was already torn down.\n\n**What happened**\n- The panic comes from `panic_on_warn`. A `WARN` fired in `__queue_work` (`kernel/workqueue.c:1755`).\n- The call path is `connect()` \u2192 `sco_sock_connect` \u2192 `hci_connect_sco` (bluetooth.ko) \u2192 `queue_delayed_work_on` \u2192 `__queue_work`.\n- The process is a reproducer named `repro`, and the crash happened about 7 seconds after boot.\n- The workqueue passed in (RDI = `0xffff9ce4c82eda00`) is not a valid, live workqueue. Its `name` field is garbage (`;3-\\x1f`), which suggests the memory was freed or reused.\n- That fits the HCI device's `hdev->workqueue` having been destroyed or drained while the SCO connect was still running against that `hdev`.\n- `hci_connect_sco` queues the connection timeout work on `hdev->workqueue` with no check that the device is still registered.\n\nI did not decode the module's own frames at `0xffffffffc168f2f0` and `0xffffffffc16de896`. I read `hci_connect_sco` and `sco_sock_connect` from the kernel log's call trace, which names them. I also did not confirm which exact WARN condition at line 1755 fired. The destroyed-workqueue explanation comes from the garbage `name` field and the call path, so treat it as likely rather than proven.\n\nRoot cause: `sco_sock_connect` / `hci_connect_sco` in bluetooth.ko races with HCI device unregistration. It queues delayed work (the connection timeout) on `hdev->workqueue` after that workqueue has been drained or destroyed. The queue-work call triggers the `__queue_work` WARN, and `panic_on_warn` turns that into a panic.\n\nFix here: in `hci_connect_sco` and `sco_sock_connect` (net/bluetooth/hci_conn.c and sco.c), hold the `hdev` lock and check that the device is still registered (for example `HCI_UNREGISTER` / `hci_dev_test_flag`) before creating the connection and queuing its work. Also make `hci_unregister_dev` clean up connections before it destroys `hdev->workqueue`.",
+ "error": null
+}
