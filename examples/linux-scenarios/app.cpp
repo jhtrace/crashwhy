@@ -123,7 +123,7 @@ __attribute__((noinline)) void TrimCache()
     }
 }
 
-static void ScenarioHeapOverrun()
+static void ServeHello()
 {
     std::thread([] {
         for (int i = 0; i < 4; i++) {
@@ -167,7 +167,7 @@ __attribute__((noinline)) void PumpRing()
     g_ringSum = vendor_checksum(g_ring->data, g_ring->len);
 }
 
-static void ScenarioStaleRing()
+static void ServeRing()
 {
     MapRing(4096);
     std::thread([] { PumpRing(); }).join();
@@ -209,7 +209,7 @@ __attribute__((noinline)) void ReadStats()
     g_published++;
 }
 
-static void ScenarioDeadlock()
+static void ServeRoutes()
 {
     std::thread(UpdateRoutes).detach();
     std::thread(PublishStats).detach();
@@ -240,7 +240,7 @@ static void OnReload(int)
     LogWrite("reload requested", false);
 }
 
-static void ScenarioSignalLock()
+static void ServeLogs()
 {
     sem_init(&g_logBusy, 0, 0);
     g_mainThread = pthread_self();
@@ -319,7 +319,7 @@ __attribute__((noinline)) void UnloadPlugins()
     g_plugin = nullptr;
 }
 
-static void ScenarioUnloadedPlugin(const char *dir)
+static void ServePlugins(const char *dir)
 {
     RegisterTimer(HeartbeatTimer, nullptr, "heartbeat");
     LoadPlugins(dir);
@@ -363,7 +363,7 @@ __attribute__((noinline)) void WarmCaches()
     }
 }
 
-static void ScenarioBitFlip()
+static void ServeBilling()
 {
     WarmCaches();
     std::thread([] {
@@ -394,7 +394,7 @@ __attribute__((noinline)) void AcceptLoop()
     printf("listening on %d\n", g_configPort);
 }
 
-static void ScenarioBusyWait()
+static void ServeAccept()
 {
     std::thread(AcceptLoop).detach();
     std::thread([] { InitConfig("port=8080"); }).join();
@@ -421,7 +421,7 @@ __attribute__((noinline)) void FlushDb()
     pthread_mutex_unlock(&g_dbLock);
 }
 
-static void ScenarioOrphanedLock()
+static void ServeRecords()
 {
     std::thread([] { SaveRecord("alpha"); SaveRecord(""); }).join();
     usleep(50 * 1000);
@@ -456,7 +456,7 @@ __attribute__((noinline)) int HandleRequest(const char *what)
     return (int)strlen(line);
 }
 
-static void ScenarioNulledSession()
+static void ServeSessions()
 {
     g_session = (Session *)calloc(1, sizeof(Session));
     g_session->fd = dup(1);
@@ -503,7 +503,7 @@ __attribute__((noinline)) void SpawnHelper()
     _exit(WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 0);
 }
 
-static void ScenarioForkLock()
+static void ServeHelpers()
 {
     std::thread(ReloadLoop).detach();
     usleep(50 * 1000);
@@ -514,31 +514,31 @@ static void ScenarioForkLock()
 
 int main(int argc, char **argv)
 {
-    if (argc < 2) {
-        fprintf(stderr, "usage: fabd <scenario>\n");
+    if (argc < 3 || strcmp(argv[1], "--role") != 0) {
+        fprintf(stderr, "usage: fabd --role <n>\n");
         return 2;
     }
-    std::string s = argv[1];
+    int role = atoi(argv[2]);
     std::string dir = argv[0];
     dir = dir.substr(0, dir.rfind('/') == std::string::npos ? 0 : dir.rfind('/'));
     if (dir.empty()) dir = ".";
 
     StartService(16);
-    bool hang = s == "deadlock" || s == "signal-lock" || s == "busy-wait" || s == "orphaned-lock";
-    if (hang) StartWatchdog();
+    if (role == 3 || role == 4 || role == 7 || role == 8) StartWatchdog();
 
-    if (s == "heap-overrun") ScenarioHeapOverrun();
-    else if (s == "stale-ring") ScenarioStaleRing();
-    else if (s == "deadlock") ScenarioDeadlock();
-    else if (s == "signal-lock") ScenarioSignalLock();
-    else if (s == "unloaded-plugin") ScenarioUnloadedPlugin(dir.c_str());
-    else if (s == "bit-flip") ScenarioBitFlip();
-    else if (s == "busy-wait") ScenarioBusyWait();
-    else if (s == "orphaned-lock") ScenarioOrphanedLock();
-    else if (s == "nulled-session") ScenarioNulledSession();
-    else if (s == "fork-lock") ScenarioForkLock();
-    else {
-        fprintf(stderr, "unknown scenario %s\n", s.c_str());
+    switch (role) {
+    case 1: ServeHello(); break;
+    case 2: ServeRing(); break;
+    case 3: ServeRoutes(); break;
+    case 4: ServeLogs(); break;
+    case 5: ServePlugins(dir.c_str()); break;
+    case 6: ServeBilling(); break;
+    case 7: ServeAccept(); break;
+    case 8: ServeRecords(); break;
+    case 9: ServeSessions(); break;
+    case 10: ServeHelpers(); break;
+    default:
+        fprintf(stderr, "unknown role %d\n", role);
         return 2;
     }
     sleep(10);

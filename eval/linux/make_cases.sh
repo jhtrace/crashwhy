@@ -12,10 +12,12 @@ mkdir -p cases key
 scenarios="heap-overrun stale-ring deadlock signal-lock unloaded-plugin bit-flip busy-wait orphaned-lock nulled-session fork-lock"
 n=0
 echo "{" > key/key.json
+roles="heap-overrun:1 stale-ring:2 deadlock:3 signal-lock:4 unloaded-plugin:5 bit-flip:6 busy-wait:7 orphaned-lock:8 nulled-session:9 fork-lock:10"
 for sc in $(echo $scenarios | tr ' ' '\n' | shuf); do
-  run=/opt/fabd/run/$sc
+  role=$(echo $roles | tr ' ' '\n' | sed -n "s/^$sc://p")
+  run=/opt/fabd/run/r$role
   mkdir -p "$run"
-  (cd "$run" && ulimit -c unlimited && timeout 30 /opt/fabd/fabd "$sc" >out.txt 2>&1)
+  (cd "$run" && ulimit -c unlimited && timeout 30 /opt/fabd/fabd --role "$role" >out.txt 2>&1)
   echo "$sc: exit $? $(head -c 120 "$run/out.txt" | tr '\n' ' ')"
   if [ ! -f "$run/core" ]; then echo "  no core for $sc"; continue; fi
   n=$((n + 1))
