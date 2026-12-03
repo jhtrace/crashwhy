@@ -1,0 +1,58 @@
+{
+ "case": "case15",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 83.8,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 11,
+ "cost_usd": 0.42660290000000006,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 74252,
+  "cache_read_input_tokens": 473569,
+  "output_tokens": 8219,
+  "output_tokens_details": {
+   "thinking_tokens": 4727
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 74252,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1739,
+    "cache_read_input_tokens": 70585,
+    "cache_creation_input_tokens": 12835,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 12835
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The kernel hit a `WARN_ON_ONCE` in `__queue_work` and `panic_on_warn=1` turned it into a panic. I can name the failing call path, but I couldn't confirm why the workqueue check failed, so the fix below is my best inference.\n\n**What the dump shows**\n- Task `repro` (pid 408) called `connect()` on a SCO socket. The stack is `sco_sock_connect` \u2192 `sco_connect` \u2192 `hci_connect_sco` \u2192 `hci_conn_drop` \u2192 `queue_delayed_work` \u2192 `__queue_work`.\n- The warning is at `workqueue.c:1754` (the log says 1755), and the `ud2` is at `__queue_work+0x375`. I identified the check from memory of the 6.8 source, because the kernel source tree isn't on this machine. I believe it is the guard `wq->flags & (__WQ_DESTROYING|__WQ_DRAINING) && WARN_ON_ONCE(!is_chained_work(wq))`. If that's right, a work item was queued onto a workqueue that was being drained or destroyed.\n- The target workqueue is `hci0`'s `hdev->workqueue` at 0xffff9ce4c81e1e00. In the dump its flags are `0xa0012` (UNBOUND, HIGHPRI, ORDERED and ORDERED_EXPLICIT) with `nr_drainers=0`. Neither DRAINING (0x10000) nor DESTROYING (0x8000) is set, so the flags don't confirm the guard I assumed.\n- The `hci0` device is still registered (`state_in_sysfs=1`).\n- `hdev->conn_hash.acl_num` is 256, so `repro` created a large number of connections.\n- The `hci_conn` objects I inspected (e.g. 0xffff9ce4c70e3000) are slab-allocated and sit back to back. Some of what I read from them was inconsistent: `refcnt` was 0 and `hdev` was NULL on one read. I read the offsets by hand and may have misaligned them, so I'm not treating this as evidence of a use-after-free.\n- The user-visible effect of the warning is `hci_conn_drop()` queuing `disc_work` from inside `hci_connect_sco()` on a path where the connection or its workqueue is already being torn down.\n\nFix suggestions:\n- Check the `hci_conn_drop()` call in `hci_connect_sco` (`hci_conn.c:1749`). It must not run on a connection that has already been deleted or whose `hdev` is going down.\n- In `hci_conn_drop`, don't call `queue_delayed_work(hdev->workqueue, ...)` unless the hdev is still registered and running.\n- Hold `hdev` and `conn` references across the SCO connect, so teardown can't race with it.\n\nRoot cause: `hci_connect_sco()` calls `hci_conn_drop()`, which queues `conn->disc_work` onto `hdev->workqueue`, and `__queue_work` warned because that queue was draining or being destroyed. This is the likely cause rather than a confirmed one, because the workqueue flags in the dump don't show the draining or destroying state.\nFix here: `hci_connect_sco()` in `net/bluetooth/hci_conn.c` (the `hci_conn_drop` call at line 1749) and `hci_conn_drop()` itself. Guard the delayed-work queueing against a connection or hdev that is being deleted or unregistered, and take references so it can't race with teardown.",
+ "error": null
+}

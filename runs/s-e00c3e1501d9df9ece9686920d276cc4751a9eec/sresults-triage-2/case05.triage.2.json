@@ -1,0 +1,55 @@
+{
+ "case": "case05",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 39.8,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 8,
+ "cost_usd": 0.1973334,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 34109,
+  "cache_read_input_tokens": 215214,
+  "output_tokens": 3934,
+  "output_tokens_details": {
+   "thinking_tokens": 1382
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 34109,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1652,
+    "cache_read_input_tokens": 42185,
+    "cache_creation_input_tokens": 1090,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1090
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a `WARN_ONCE` in `__rate_control_send_low()` (rate.c:380). `panic_on_warn=1` on the command line turned that warning into the panic.\n\n**What the dump shows**\n- The panic is on the workqueue thread `kworker/u8:0`. The path is `ieee80211_scan_work` \u2192 `ieee80211_scan_state_send_probe` \u2192 `ieee80211_send_scan_probe_req` \u2192 `ieee80211_tx` \u2192 `rate_control_get_rate` \u2192 `rate_control_send_low`.\n- The kernel log says: `no supported rates for sta 08:02:11:00:00:00 (0xf, band 0) in rate_mask 0xffffffff with flags 0x10`.\n- The interface is wlan0, an IBSS (ad-hoc) interface on mac80211_hwsim. The peer `sta_info` has `supp_rates[2GHz] = 0xf`, which is the four CCK rates only (1, 2, 5.5 and 11 Mbps).\n- The probe request is sent with `IEEE80211_TX_CTL_NO_CCK_RATE` set. That adds a rate flag, so only OFDM rates qualify. These are indices 4\u201311 in the 2 GHz band table, and the bitrate table shows they carry flag 0x10 or 0x1a.\n- The loop checks each rate against `rate_supported(sta, band, i)`. The peer's mask is `0xf`, so no OFDM rate passes. The loop runs to the end with `i == n_bitrates`, and the `WARN_ONCE` fires.\n- The channel is 20 MHz non-HT and the rate mask is all ones, so neither the channel nor the mask is the problem. The sta's CCK-only rate set conflicts with the no-CCK flag on the frame.\n\n**Root cause:** `__rate_control_send_low()` (net/mac80211/rate.c:380) warns when no rate matches. The scan probe request is sent with `NO_CCK_RATE`, and the IBSS peer sta's `supp_rates` is CCK-only (0xf). The `rate_supported()` filter therefore removes every OFDM rate. This is a legitimate, reachable condition, not a kernel bug state, and `panic_on_warn=1` made it fatal.\n\n**Fix:**\n- Make `__rate_control_send_low()` fall back quietly when no rate matches. Keep `rates[0].idx = 0`, or pick the lowest rate that satisfies `rate_flags`, and drop the `WARN_ONCE` or downgrade it to a debug message.\n- Alternatively, in the scan probe path (`ieee80211_send_scan_probe_req` / `ieee80211_tx_h_rate_ctrl`), don't pass an sta that has only CCK rates when `NO_CCK_RATE` is set. A probe request is a management/broadcast frame and shouldn't depend on a peer's rate set.\n- Separately, drop `panic_on_warn=1` from the test kernel command line if this warning is not meant to be fatal.\n\nRoot cause: in net/mac80211/rate.c:380, `__rate_control_send_low()` hits a `WARN_ONCE` because the IBSS scan probe request has `NO_CCK_RATE` set while the peer sta's `supp_rates` is CCK-only (0xf). No rate qualifies, and `panic_on_warn=1` turned the warning into a panic.\nFix here: net/mac80211/rate.c, `__rate_control_send_low()` (around line 380). Fall back to a valid basic or lowest rate instead of warning when none matches, and avoid applying the sta's CCK-only rate set to scan probe requests sent with `NO_CCK_RATE`.",
+ "error": null
+}

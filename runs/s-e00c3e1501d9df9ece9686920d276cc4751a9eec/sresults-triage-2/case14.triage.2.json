@@ -1,0 +1,52 @@
+{
+ "case": "case14",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 35.6,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 5,
+ "cost_usd": 0.15981740000000003,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 30475,
+  "cache_read_input_tokens": 92034,
+  "output_tokens": 2869,
+  "output_tokens_details": {
+   "thinking_tokens": 1268
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 30475,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1663,
+    "cache_read_input_tokens": 38725,
+    "cache_creation_input_tokens": 916,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 916
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The kernel crashed on a NULL `sd_quota_bitmap` while unmounting a GFS2 filesystem, so the quota slot allocator was called after the quota bitmap had been freed. I didn't have the gfs2 source, so the ordering inside `gfs2_put_super` below comes from the stack and my memory of upstream.\n\n**What the dump shows**\n- `repro` (pid 397) panicked with a NULL dereference at address 0 in `_find_first_zero_bit`. The call chain is `slot_get` \u2192 `qdsb_get` (quota.c:357) \u2192 `gfs2_quota_hold` (quota.c:664).\n- That runs from `gfs2_dinode_dealloc` (inode.c:490), `evict_unlinked_inode` and `gfs2_evict_inode`, then `evict` called from `gfs2_put_super` (super.c:629). The task was inside `exit_group`, in `cleanup_mnt` \u2192 `deactivate_locked_super`, so this is the final unmount.\n- In the frame's `sdp`, `sd_quota_bitmap` is NULL, but `sd_quota_slots` is still 63488 (0xf800) and `ar_quota` is 1 (quota accounting on). The bitmap pointer is the 0 that `find_first_zero_bit` dereferenced. The slot count surviving while the bitmap is gone means the bitmap was allocated and then freed, not that it was never allocated. That matches `gfs2_quota_cleanup()`, which frees the bitmap and NULLs it.\n- `gfs2_put_super` has already run the quota teardown. It then drops the last reference to an unlinked system inode with `iput`, and that triggers eviction. Evicting an unlinked inode makes `gfs2_dinode_dealloc` call `gfs2_quota_hold`, which allocates a quota slot from the bitmap that no longer exists.\n\nRoot cause: in `gfs2_put_super`, `gfs2_quota_cleanup()` frees `sd_quota_bitmap` and sets it to NULL before the last `iput` evicts an unlinked inode. That eviction runs `gfs2_dinode_dealloc` \u2192 `gfs2_quota_hold` \u2192 `qdsb_get` \u2192 `slot_get`, and `find_first_zero_bit(sdp->sd_quota_bitmap, sdp->sd_quota_slots)` reads the NULL bitmap.\n\nFix here: in `gfs2_put_super` (super.c, around line 629), do the `iput`/eviction of the inodes before `gfs2_quota_cleanup()`, so the bitmap is freed last. As a second guard, make `slot_get`/`qdsb_get` (quota.c:357) and `gfs2_quota_hold` (quota.c:664) return early when `sdp->sd_quota_bitmap` is NULL.",
+ "error": null
+}

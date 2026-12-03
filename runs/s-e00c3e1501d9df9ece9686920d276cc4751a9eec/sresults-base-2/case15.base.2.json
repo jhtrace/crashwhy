@@ -1,0 +1,57 @@
+{
+ "case": "case15",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 24.1,
+ "tool_calls": 9,
+ "tools": [
+  "ToolSearch",
+  "load_core_dump",
+  "get_panic_info",
+  "get_dmesg",
+  "identify_address",
+  "identify_address",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression"
+ ],
+ "commands": [],
+ "turns": 10,
+ "cost_usd": 0.08977719999999999,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 13865,
+  "cache_read_input_tokens": 122552,
+  "output_tokens": 2203,
+  "output_tokens_details": {
+   "thinking_tokens": 449
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 13865,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 988,
+    "cache_read_input_tokens": 22828,
+    "cache_creation_input_tokens": 203,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 203
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The SCO connect path queued work on an hci_dev workqueue that was already being destroyed. This hit a `WARN`, and `panic_on_warn` turned it into a panic.\n\n- **Panic:** `Kernel panic - not syncing: panic_on_warn set`. It was triggered by a `WARNING` at `kernel/workqueue.c:1755` in `__queue_work`, which is the `__WQ_DRAINING` check.\n- **Call path:** the task `repro` (PID 408) called `connect()` on a SCO socket. That went through `sco_sock_connect`, then `hci_connect_sco` in bluetooth.ko, then `queue_delayed_work_on`, then `__queue_work`.\n- **Workqueue state:** the target workqueue (`0xffff9ce4c82eda00`) has `nr_drainers=1`, so it is draining. Its name field reads as garbage (`;3-\\x1f`), so its memory may already have been freed or reused.\n- **Why this indicates a race:** `hci_unregister_dev` destroys the hdev workqueue (`hdev->workqueue` or `req_workqueue`). `destroy_workqueue` drains it first. A concurrent `connect()` still finds the hdev and queues the connection timeout on that workqueue after the drain has started.\n- **What I couldn't check:** I couldn't read the `hci_dev` struct because bluetooth.ko's types didn't load. I didn't confirm that the draining workqueue is the hdev's, and the dump doesn't show whether the hdev was being unregistered.\n\nRoot cause: a race in bluetooth.ko between SCO `connect()` and HCI device teardown. `hci_connect_sco` (called from `sco_sock_connect`) calls `queue_delayed_work` on an hdev workqueue that is already draining or destroyed. This is a use-after-unregister on the hdev, and the warning became a panic because `panic_on_warn` is set.\n\nFix here: `hci_connect_sco` in net/bluetooth/hci_conn.c, and its caller `sco_sock_connect` in net/bluetooth/sco.c. Make the connect path hold `hci_dev_lock` and check that the device is still registered (not `HCI_UNREGISTER` or `HCI_UP` cleared) before creating the connection and queuing its timeout work. Also take a reference with `hci_dev_hold` so `hci_unregister_dev` can't destroy `hdev->workqueue` while the connect is in flight.",
+ "error": null
+}

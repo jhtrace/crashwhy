@@ -1,0 +1,53 @@
+{
+ "case": "case15",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 32.4,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 6,
+ "cost_usd": 0.16754779999999997,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 31445,
+  "cache_read_input_tokens": 130198,
+  "output_tokens": 2872,
+  "output_tokens_details": {
+   "thinking_tokens": 1247
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 31445,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1707,
+    "cache_read_input_tokens": 38967,
+    "cache_creation_input_tokens": 1645,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1645
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I haven't pinned down the exact line yet. So far, the warning comes from `__queue_work` on the `hci0` workqueue, and the `hci_dev` it belongs to looks freed. I'm reading the evidence below.\n\n- **Panic trigger:** `panic_on_warn=1` turned a `WARN` at `workqueue.c:1755` in `__queue_work` into a panic. I read that line as the check that rejects queueing onto a workqueue being drained or destroyed. I didn't confirm that against the source.\n- **Call path:** `sco_sock_connect` \u2192 `sco_connect` \u2192 `hci_connect_sco` \u2192 `hci_conn_drop`. `hci_conn_drop` calls `queue_delayed_work(hdev->workqueue, &conn->disc_work, \u2026)` (`hci_conn.c:1749`).\n- **Workqueue state:** The queue being targeted is `hci0` (flags `0xa0012`, ordered and unbound). The `DRAINING` bit isn't set in the dump, so it may have been cleared before the dump was taken. I couldn't confirm the drain.\n- **Device state:** The `hci_dev` at `0xffff9ce4c70e3000` holds garbage. Its `workqueue` pointer is bogus and its fields show a repeating poison pattern. That suggests `hci0` was unregistered and freed while the `connect()` was still running.\n- **Why it fits:** The `repro` task calls `connect()` on an SCO socket. In that path `hci_connect_sco` looks up `hdev` and creates the connection. It then drops the connection reference without holding a reference on `hdev` or checking that the device is still registered.\n\nRoot cause: An SCO `connect()` races with `hci_unregister_dev`. `hci_connect_sco` and `hci_conn_drop` queue `conn->disc_work` on `hdev->workqueue` after the HCI device has been torn down, so the workqueue is draining or destroyed and the `hci_dev` is freed. The workqueue core warns, and `panic_on_warn` turns that into a panic.\n\nFix here: `net/bluetooth/hci_conn.c`, in `hci_connect_sco` and `hci_conn_drop` (around line 1749), plus the caller `sco_connect` in `net/bluetooth/sco.c`. Hold a reference on `hdev` with `hci_dev_hold` while the connection is set up. Check `HCI_UNREGISTER` or `HCI_UP` under `hci_dev_lock` before queueing `disc_work`. Make sure `hci_conn_drop` can't queue work once `hci_unregister_dev` has begun.",
+ "error": null
+}

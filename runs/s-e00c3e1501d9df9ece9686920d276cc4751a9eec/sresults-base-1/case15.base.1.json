@@ -1,0 +1,82 @@
+{
+ "case": "case15",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 171.2,
+ "tool_calls": 34,
+ "tools": [
+  "ToolSearch",
+  "load_core_dump",
+  "get_panic_info",
+  "get_dmesg",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "get_source_location",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "identify_address",
+  "identify_address",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "get_source_location",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "get_running_tasks",
+  "eval_expression"
+ ],
+ "commands": [],
+ "turns": 35,
+ "cost_usd": 0.33409220000000006,
+ "usage": {
+  "input_tokens": 62,
+  "cache_creation_input_tokens": 28896,
+  "cache_read_input_tokens": 806542,
+  "output_tokens": 13773,
+  "output_tokens_details": {
+   "thinking_tokens": 8384
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 28896,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1354,
+    "cache_read_input_tokens": 36456,
+    "cache_creation_input_tokens": 1606,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1606
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The panic is a deliberate one. `panic_on_warn` was set, and a `WARN` in `__queue_work` (`kernel/workqueue.c:1754`) triggered it. One detail doesn't fit that story: the workqueue's flags in the dump don't show it being drained or destroyed. That makes the exact mechanism below less certain, and I didn't find the cause in the code.\n\n**Crash path**\n- The faulting task is `repro` (pid 408), calling `connect()` on a SCO socket. The path is `__sys_connect` \u2192 `sco_sock_connect` \u2192 `hci_connect_sco` \u2192 `queue_delayed_work_on` \u2192 `__queue_work`.\n- Code at `__queue_work+0x375` checks the workqueue's flags against `__WQ_DESTROYING | __WQ_DRAINING`. If either is set and the caller is not a worker of that same workqueue, it warns.\n- The `WARN` fired. `panic_on_warn` turned it into `panic()`. The final `iowrite8` in `pvpanic_send_event` is only the pvpanic device reporting the panic.\n\n**What the dump shows**\n- The workqueue passed in is `hci0` (flags `0xa0012`, `nr_drainers` 0). It is still on the global `workqueues` list. This reading contradicts the warning, and I couldn't explain it.\n- The work item sits inside a ~4 KB slab object. I never confirmed what that object is (`hci_conn` is my guess), so I don't know whether it sits inside the same `hci_dev` as the queue.\n- The other `repro` threads suggest a race:\n  - pid 401 is in `close()` \u2192 `__fput`.\n  - pid 400 is blocked on a mutex under an ioctl.\n  - pids 402\u2013407 are all blocked on a mutex at the same address in the module (`0xffffffffc16de83a`), inside `__sys_connect`.\n- That pattern fits one thread tearing down the HCI device (socket close, or the vhci device being closed) while other threads call `connect()` on SCO sockets.\n\n**Likely cause**\n`hci_connect_sco` queues delayed work on `hdev->workqueue` without first confirming the device is still registered and not being unregistered. `hci_unregister_dev` drains or destroys that workqueue concurrently, so the queue call lands on a workqueue that is going away. Without `panic_on_warn` this would be a lost or rejected work item and a warning. With it, the machine panics.\n\nThe module's symbols weren't resolvable in this session (`0xffffffffc168f2f0` and `0xffffffffc16de896` showed up as bare addresses). So I traced the module frames from the kernel log, not from the debugger.\n\nRoot cause: A SCO `connect()` calls `hci_connect_sco`, which queues delayed work on `hdev->workqueue` while another thread is unregistering the HCI device and draining or destroying that workqueue. `__queue_work` warns and `panic_on_warn` turns the warning into a panic.\nFix here: `hci_connect_sco` in `net/bluetooth/hci_conn.c`, along with `sco_sock_connect` in `net/bluetooth/sco.c`. Check `HCI_UNREGISTER` and `HCI_UP` under `hci_dev_lock` before creating the connection and queueing its work, and fail with `-ENODEV` if the device is going away. Also make `hci_unregister_dev` stop new connections, by setting `HCI_UNREGISTER` and flushing connection work, before it destroys the workqueue.",
+ "error": null
+}

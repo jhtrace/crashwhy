@@ -1,0 +1,56 @@
+{
+ "case": "case15",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 55.5,
+ "tool_calls": 8,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 9,
+ "cost_usd": 0.2358763,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 38099,
+  "cache_read_input_tokens": 258003,
+  "output_tokens": 5764,
+  "output_tokens_details": {
+   "thinking_tokens": 2909
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 38099,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1670,
+    "cache_read_input_tokens": 44229,
+    "cache_creation_input_tokens": 3036,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3036
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The panic is `panic_on_warn` firing on a WARN in `__queue_work`. The task that hit it queued delayed work on a Bluetooth workqueue while that workqueue was being drained during device close.\n\n**What the dump shows**\n- Task `repro` (pid 408) called `connect()` on a SCO socket. The path was `sco_sock_connect`, then `sco_connect`, then `hci_connect_sco`, then `hci_conn_drop`, then `queue_delayed_work`, then `__queue_work`.\n- That `WARN_ON_ONCE` is the one at `workqueue.c:1755`. It fires when work is queued on a workqueue that has `__WQ_DRAINING` set, from a task that isn't a workqueue worker itself. The disassembly shows the `PF_WQ_WORKER` test just before the `ud2`.\n- The work item is `disc_work` of an hci_conn. Its function is `hci_conn_timeout`, and the conn belongs to `hci0`. The conn's refcount had reached 0, so `hci_conn_drop` tried to schedule the disconnect timeout.\n- The target is `hdev->workqueue` for `hci0`. By the time of the dump its flags (`0xa0012`) no longer show `DRAINING`, so I'm inferring the drain had finished by then. That fits the race below.\n- Pid 400, another `repro` task, was inside `hci_dev_close` \u2192 `hci_dev_do_close` \u2192 `hci_dev_close_sync`. `hci_dev_close_sync` is where the HCI workqueue is drained.\n- The `hci0` flags are `4`. I read that as running but not `HCI_UP`, so the device was already on its way down.\n- Pids 402, 403, 404, 406 and 407 were also blocked in `sco_connect`, so several connects were racing the close.\n\n**Sequence**\n1. One thread closes `hci0`. `HCI_UP` is cleared and the workqueue is drained.\n2. Other threads are still in `sco_connect` \u2192 `hci_connect_sco`. They don't check that the device is going down.\n3. They drop the ACL conn reference with `hci_conn_drop`. That reaches 0 and queues `disc_work` on the draining workqueue.\n4. The workqueue code warns, and `panic_on_warn=1` turns the warning into a panic.\n\nI did not read the module source, so the fix location comes from the stack and the dump state.\n\nRoot cause: `hci_connect_sco` (reached from `sco_connect`) runs against an `hci0` that is closing (`HCI_UP` cleared, workqueue draining). Its `hci_conn_drop` then queues `disc_work` on `hdev->workqueue` while `hci_dev_close_sync` is draining it. That trips the `__queue_work` WARN, and `panic_on_warn=1` makes it fatal.\n\nFix here: in `net/bluetooth/hci_conn.c`, make `hci_conn_drop` / `hci_connect_sco` (around line 1749) and the `sco_connect` caller in `sco.c` (around line 279) refuse to proceed when `!test_bit(HCI_UP, &hdev->flags)`. They should return an error under `hci_dev_lock`. Alternatively, have the close path in `hci_dev_close_sync` delete all connections before it drains the workqueue, so nothing can queue `disc_work` afterwards.",
+ "error": null
+}

@@ -1,0 +1,59 @@
+{
+ "case": "case15",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 34.4,
+ "tool_calls": 11,
+ "tools": [
+  "ToolSearch",
+  "load_core_dump",
+  "get_panic_info",
+  "get_dmesg",
+  "identify_address",
+  "identify_address",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression"
+ ],
+ "commands": [],
+ "turns": 12,
+ "cost_usd": 0.10099169999999999,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 14493,
+  "cache_read_input_tokens": 146937,
+  "output_tokens": 2829,
+  "output_tokens_details": {
+   "thinking_tokens": 732
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 14493,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1330,
+    "cache_read_input_tokens": 23552,
+    "cache_creation_input_tokens": 107,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 107
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The kernel hit a WARN in `__queue_work` that was turned into a panic by `panic_on_warn`. The WARN fired because `hci_connect_sco` queued delayed work on a workqueue that was already draining or destroyed.\n\n**Evidence**\n- The panic message is `panic_on_warn set`. It was triggered by `WARNING: kernel/workqueue.c:1755 __queue_work+0x375`, which the `repro` task (PID 408) hit about 7 s after boot.\n- The call path is `connect()` \u2192 `sco_sock_connect` \u2192 `hci_connect_sco+0x2a0 [bluetooth]` \u2192 `queue_delayed_work_on` \u2192 `__queue_work`.\n- The faulting instruction sits right after the `current->flags & PF_WQ_WORKER` test. That is the `is_chained_work()` check on the `__WQ_DRAINING` path, which fires when work is queued on a draining or destroyed workqueue.\n- The workqueue pointer in RDI is `0xffff9ce4c82eda00`. Reading it gives a garbage name (`;3-\\x1f`) and `flags=0x5`, so the `workqueue_struct` has already been torn down and freed.\n- This matches `hdev->workqueue`, which `hci_unregister_dev` and `hci_release_dev` drain and destroy. I couldn't confirm that directly because the bluetooth types aren't available in the debugger session.\n- The bluetooth frames in the stack trace didn't resolve to symbols, so I took the function names from the dmesg call trace.\n\n**Race:** `sco_sock_connect` looks up an `hci_dev` and calls `hci_connect_sco` while the controller is being unregistered or closed. The repro presumably runs a SCO `connect()` against a controller being removed (the module list includes `hci_vhci`). `hci_connect_sco` then queues `conn->timeout_work` on `hdev->workqueue` after it was drained or destroyed.\n\nRoot cause: `hci_connect_sco` (called from `sco_sock_connect`) queues delayed work on `hdev->workqueue` after `hci_unregister_dev` and `hci_dev_do_close` have drained or destroyed it. Nothing checks that the device is still registered and up, so the connect races with controller teardown and queues onto a dead workqueue. `panic_on_warn` then turns the resulting WARN into a panic.\n\nFix here: In `net/bluetooth/hci_conn.c`, in `hci_connect_sco` and the connection-add path (`hci_conn_add` and its `queue_delayed_work` calls), and in `sco_connect` in `net/bluetooth/sco.c`: hold `hci_dev_lock` and fail with `-ENODEV` unless the device is still registered and up (`HCI_UNREGISTER` clear, `HCI_UP` set). Do this before creating the connection and queuing `timeout_work`. Also make the unregister and close path flush or cancel pending connections before the workqueue is destroyed.",
+ "error": null
+}

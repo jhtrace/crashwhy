@@ -1,0 +1,52 @@
+{
+ "case": "case14",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 25.6,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 5,
+ "cost_usd": 0.1476529,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 30090,
+  "cache_read_input_tokens": 71089,
+  "output_tokens": 2016,
+  "output_tokens_details": {
+   "thinking_tokens": 388
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 30090,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1180,
+    "cache_read_input_tokens": 17766,
+    "cache_creation_input_tokens": 21492,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 21492
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a NULL `sd_quota_bitmap` in `slot_get()`, reached from the inode eviction that `gfs2_put_super()` triggers. I couldn't read the quota.c or super.c source, so the ordering of the teardown steps is my inference from the stack and registers, not something I confirmed in the code.\n\n**What the dump shows**\n- `repro` (pid 397) panicked on a NULL pointer read at address 0 in `_find_first_zero_bit`. The call path is `gfs2_put_super` \u2192 `evict` \u2192 `gfs2_evict_inode` \u2192 `evict_unlinked_inode` \u2192 `gfs2_dinode_dealloc` \u2192 `gfs2_quota_hold` \u2192 `qdsb_get` \u2192 `slot_get` \u2192 `find_first_zero_bit`.\n- The bitmap pointer in the register is NULL (RDI = 0), and `sdp->sd_quota_bitmap` is NULL in the dump. The size argument is 0xf800 bits, so `sd_quota_slots` is still non-zero.\n- The log shows the filesystem (lock_nolock, `syz:syz`) mounted and the journal recovered normally. The oops comes straight out of the unmount that runs when the process exits.\n- So by the time `gfs2_put_super()` evicts the remaining unlinked inode, the quota slot bitmap is already gone. It was either freed or never allocated.\n- Deallocating that inode calls `gfs2_quota_hold()`, which calls `qdsb_get()` and `slot_get()`. `slot_get()` scans the NULL bitmap without checking it.\n\nRoot cause: `gfs2_put_super()` evicts an unlinked inode after the quota state is gone, so `gfs2_dinode_dealloc()` \u2192 `gfs2_quota_hold()` \u2192 `qdsb_get()` \u2192 `slot_get()` runs `find_first_zero_bit()` on a NULL `sdp->sd_quota_bitmap` (quota.c:357, called from quota.c:664).\n\nFix here: In fs/gfs2/quota.c, make `gfs2_quota_hold()`/`qdsb_get()`/`slot_get()` handle a missing bitmap. They should return early or skip quota when `sdp->sd_quota_bitmap` is NULL, or when quotas are off or the filesystem is shutting down. In fs/gfs2/super.c, fix the order in `gfs2_put_super()` so `gfs2_quota_cleanup()` (which frees the bitmap) runs only after all inodes are evicted, and leave `sd_quota_bitmap` intact until then.",
+ "error": null
+}

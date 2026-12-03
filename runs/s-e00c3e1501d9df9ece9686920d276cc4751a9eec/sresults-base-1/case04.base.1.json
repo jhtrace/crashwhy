@@ -1,0 +1,62 @@
+{
+ "case": "case04",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 38.5,
+ "tool_calls": 14,
+ "tools": [
+  "ToolSearch",
+  "load_core_dump",
+  "get_panic_info",
+  "get_running_tasks",
+  "identify_address",
+  "eval_expression",
+  "get_stack_trace",
+  "eval_expression",
+  "get_dmesg",
+  "eval_expression",
+  "list_tasks",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression"
+ ],
+ "commands": [],
+ "turns": 15,
+ "cost_usd": 0.149207,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 23832,
+  "cache_read_input_tokens": 221450,
+  "output_tokens": 3169,
+  "output_tokens_details": {
+   "thinking_tokens": 733
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 23832,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1188,
+    "cache_read_input_tokens": 32765,
+    "cache_creation_input_tokens": 233,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 233
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The soft lockup is in tipc (in-tree), not batman-adv. I found nothing in the dump that implicates batman-adv.\n\n**What the dump shows**\n- CPU 2 hit the soft-lockup watchdog (`softlockup: hung tasks`). It was running `repro` (pid 27583), stuck in `lock_sock_nested`. The call path is `sendmsg` \u2192 `tipc_sendstream+0x21` \u2192 `lock_sock_nested` \u2192 `queued_spin_lock_slowpath`.\n- The unresolved frame `0xffffffffc1cfdba1` falls in the tipc module's address range, and dmesg names it as `tipc_sendstream+0x21 [tipc]`. batman_adv is loaded (it sits at `0xffffffffc1d96000`) but appears in no stack.\n- The socket is `0xffffa4130964c000`. It is `AF_TIPC` (family 30), `SOCK_STREAM`, protocol \"TIPC\".\n- Its `sk_lock.slock` has value 1, so it is held. `sk_lock.owned` is 0, so no process owns the socket through the normal `lock_sock` path.\n- `get_running_tasks` shows only one running task, so no other CPU is running code that could hold the lock. I did not scan every task's stack for a holder.\n- The lock is therefore held by nobody and is still locked. The most likely cause is an earlier tipc path that took the socket spinlock and returned without releasing it. `lock_sock` then spins on it forever with softirqs disabled. A syzkaller-style `repro` that sends on a TIPC socket would trigger this.\n\nI did not find the exact function that leaked the lock. Reading it needs the tipc source, and I only looked at the dump.\n\nRoot cause: A TIPC stream socket's `sk_lock.slock` was left held (value 1, `owned`=0, no running holder), so `tipc_sendstream` \u2192 `lock_sock_nested` spins forever and the watchdog panics. The cause is an unbalanced lock/unlock in an earlier tipc path, not in batman-adv.\nFix here: Audit the `tipc` socket code (`net/tipc/socket.c`: `tipc_sendstream`/`__tipc_sendstream`, `tipc_sk_enqueue`/`tipc_sk_rcv` and their error and early-return paths) for a `spin_lock_bh(&sk->sk_lock.slock)` or `bh_lock_sock` without a matching unlock. If your batman-adv build carries its own tipc-related patches, check those first. Nothing in this vmcore points at `batman-adv.ko`.",
+ "error": null
+}

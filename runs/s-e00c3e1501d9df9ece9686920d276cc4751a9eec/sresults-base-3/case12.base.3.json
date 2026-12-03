@@ -1,0 +1,57 @@
+{
+ "case": "case12",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 30.7,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "load_core_dump",
+  "get_panic_info",
+  "get_dmesg",
+  "eval_expression",
+  "Bash",
+  "get_source_location"
+ ],
+ "commands": [
+  "cd /tmp/kcases/case12; ls; find / -name dir.c -path \"*ocfs2*\" 2>/dev/null | head"
+ ],
+ "turns": 8,
+ "cost_usd": 0.0941342,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 13609,
+  "cache_read_input_tokens": 100902,
+  "output_tokens": 2958,
+  "output_tokens_details": {
+   "thinking_tokens": 1318
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 13609,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2089,
+    "cache_read_input_tokens": 22644,
+    "cache_creation_input_tokens": 131,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 131
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a NULL pointer dereference in `ocfs2_prepare_dir_for_insert+0x6f5`, reached from the DIO write path. I could not open the ocfs2 source, so I did not confirm which statement faults. The conclusion below comes from the oops text and the instruction bytes.\n\n**What the dump shows**\n- Task `repro` (PID 396) called `sendfile64`, which goes through the splice write path into `ocfs2_file_write_iter`, then `ocfs2_direct_IO` and `__blockdev_direct_IO`.\n- From there it entered `ocfs2_dio_wr_get_block`, then `ocfs2_add_inode_to_orphan`, `ocfs2_prepare_orphan_dir` and `__ocfs2_prepare_orphan_dir`. The last call was `ocfs2_prepare_dir_for_insert`, which faulted at CR2 = 0x8.\n- The mount was a fresh local mount (node local, slot 0, writeback data mode), with a 32768-sector loop device.\n- The faulting instructions are `movzwl 0x8,%edx` followed by `movzbl 0xa,%r15d`. Offsets 0x8 and 0xa match `ocfs2_dir_entry`: `rec_len` is a u16 at offset 8 and `name_len` is a u8 at offset 0xa. So a dirent pointer (`de`) was NULL when the code read it.\n- A `ud2` (the `0f 0b` just before the faulting instruction) sits directly ahead of the faulting load. That fits a BUG/WARN-style check being skipped or compiled out.\n\n**Interpretation:** I think the orphan directory's insertion-space search returned without a dirent or block (`de` or `bh` still NULL), and the code carried on to read `de->rec_len` and `de->name_len`. This is most likely when the orphan dir is empty and has no usable block yet, as on a freshly mounted volume. It is only a hypothesis, because I could not read the function body.\n\nRoot cause: `ocfs2_prepare_dir_for_insert()` dereferences a NULL `ocfs2_dir_entry` (`de->rec_len` at offset 8, `de->name_len` at offset 0xa). It is called for the orphan dir from `ocfs2_add_inode_to_orphan()` during a direct-IO write that allocates blocks (`ocfs2_dio_wr_get_block`, via sendfile/splice). The dirent lookup or space search came back without setting `de`, and the code never checked for that.\n\nFix here: in `fs/ocfs2/dir.c`, `ocfs2_prepare_dir_for_insert()`, check that the dirent/block pointer is non-NULL after the `ocfs2_find_dir_space_*` / `ocfs2_find_dir_space_el` call. Return an error or handle the empty-orphan-dir case instead of dereferencing it. Also check that `ocfs2_prepare_orphan_dir()` / `__ocfs2_prepare_orphan_dir()` in `fs/ocfs2/namei.c` handle that error.",
+ "error": null
+}
