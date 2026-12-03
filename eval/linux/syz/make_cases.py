@@ -25,6 +25,18 @@ def main():
         case.mkdir(exist_ok=True)
         subprocess.run(["zstd", "-q", "-d", "-f", str(src / "vmcore.zst"), "-o", str(case / "vmcore")], check=True)
         os.link(tree / "vmlinux", case / "vmlinux") if not (case / "vmlinux").exists() else None
+        if module.startswith("auto:"):
+            # auto:<fixed source file>: the module that file is linked into (its .mod lists
+            # the objects), or built-in code when none is
+            src_file = Path(module.split(":", 1)[1])
+            obj = src_file.with_suffix(".o").name
+            found = None
+            for mod in sorted((tree / src_file.parent).glob("*.mod")):
+                if obj in mod.read_text().split() or any(o.endswith("/" + obj) or o == obj
+                                                         for o in mod.read_text().split()):
+                    found = mod.with_suffix(".ko")
+                    break
+            module = str(found.relative_to(tree)) if found and found.exists() else "vmlinux:" + str(src_file.parent)
         if module.startswith("vmlinux:"):
             # Built-in code: no module file; say which part of the kernel is ours.
             sub = module.split(":", 1)[1]
