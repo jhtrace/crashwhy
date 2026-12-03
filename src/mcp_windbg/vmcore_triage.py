@@ -582,7 +582,7 @@ class Triage:
         lines = self.dmesg.splitlines()
         start = None
         for k, line in enumerate(lines):
-            if re.search(r"BUG: |kernel BUG at |WARNING: CPU: |general protection fault|Oops|"
+            if re.search(r"BUG: |kernel BUG at |WARNING: CPU: |WARNING: \S+:\d+ at |general protection fault|Oops|"
                          r"INFO: task .* blocked for more than|"
                          r"soft lockup|hard LOCKUP|Kernel panic - not syncing", line):
                 if start is None or "Kernel panic" not in line:
@@ -606,6 +606,8 @@ class Triage:
     def run(self):
         self.collect()
         text = self.oops
+        if "BUG: KASAN: " in self.dmesg and self.kasan():
+            return self.render()
         if re.search(r"stack guard page was hit|kernel stack overflow", self.dmesg):
             self.stack_overflow()
             return self.render()
@@ -619,7 +621,7 @@ class Triage:
         elif re.search(r"blocked for more than", text) or "hung_task" in (self.panic_line() or ""):
             self.mutex_hang()
         else:
-            if re.search(r"kernel BUG at |WARNING: CPU: \d+ PID: \d+ at ", self.oops):
+            if re.search(r"kernel BUG at |WARNING: CPU: \d+ PID: \d+ at |WARNING: \S+:\d+ at ", self.oops):
                 self.assertion()
             if not self.report.causes:
                 self.fault()
@@ -659,6 +661,9 @@ class Triage:
                 if g:
                     addr = int(g, 16)
                     break
+        shadow = re.search(r"KASAN: (null-ptr-deref|wild-memory-access|user-memory-access) in range \[(0x\w+)-", self.dmesg)
+        if shadow:  # KASAN's check faulted on the shadow; this is the address the code used
+            addr = int(shadow.group(2), 16)
         f0 = frames[0]
         try:
             regs = f0.registers()
@@ -678,11 +683,135 @@ class Triage:
         if addr is not None:
             self.bad_pointer(frames, addr)
 
+    # ----- KASAN reports (use-after-free, out-of-bounds, double free)
+
+    KASAN_SKIP = re.compile(
+        r"^(dump_stack|dump_stack_lvl|print_report|print_address_description|kasan_|__kasan_|____kasan_|"
+        r"__asan_|kasan_report|check_region_inline|kasan_check_range|__kasan_check|kmem_cache_|kmalloc|"
+        r"__kmalloc|__do_kmalloc|kmalloc_trace|kfree|slab_free|__slab_free|do_slab_free|kvfree|kvmalloc|"
+        r"kzalloc|kmemdup|kstrdup|krealloc|__kmem_cache|kfree_sensitive|slab_post_alloc|"
+        r"__memcpy|memcpy|memmove|memset|__memset|__memmove|kasan_save|stack_trace_save|"
+        r"rcu_core|rcu_do_batch|__rcu_|kfree_rcu|rcu_cblist|__do_softirq|handle_softirqs|"
+        r"__irq_exit|irq_exit|sysvec_|asm_sysvec|run_ksoftirqd|smpboot_thread_fn|kthread|ret_from_fork|"
+        r"entry_SYSCALL|do_syscall_64|x64_sys_call|__x64_sys_|__do_sys_|__se_sys_|__ia32_sys)")
+
+    def kasan_block(self):
+        lines = self.dmesg.splitlines()
+        start = next((k for k, l in enumerate(lines) if "BUG: KASAN: " in l), None)
+        if start is None:
+            return None
+        end = next((k for k in range(start + 1, min(len(lines), start + 400))
+                    if lines[k].rstrip().endswith("==========") or "Kernel panic" in lines[k]), len(lines))
+        return [l.split("] ", 1)[-1] if l.startswith("[") else l for l in lines[start:end]]
+
+    def kasan_frames(self, block, header):
+        """Function names (with file:line) of one stack in the report: the call trace when
+        header is None, else the stack under 'Allocated by task', 'Freed by task' and so on."""
+        out, inside, k = [], header is None, 0
+        for l in block:
+            t = l.strip()
+            if header is not None and t.startswith(header):
+                inside = True
+                continue
+            if not inside:
+                continue
+            if header is None and t.startswith(("Allocated by", "Freed by", "The buggy address", "Last potentially")):
+                break
+            if header is not None and (not t or t.startswith(("Allocated by", "Freed by", "The buggy",
+                                                              "Last potentially", "Second to last"))):
+                if out:
+                    break
+                continue
+            m = re.match(r"^(\?\s+)?([\w.]+)\+0x([0-9a-f]+)/0x[0-9a-f]+(?:\s+\[(\w+)\])?", t)
+            if not m or m.group(1):
+                continue
+            name, off, mod = m.group(2), int(m.group(3), 16), m.group(4)
+            if self.KASAN_SKIP.match(name):
+                continue
+            addr = self.func_addr(name)
+            line = self.line(addr + off - 1) if addr is not None and off else None
+            out.append((name, mod, line))
+        return out
+
+    def kasan(self):
+        block = self.kasan_block()
+        if not block:
+            return False
+        head = re.search(r"BUG: KASAN: ([\w-]+) in ([\w.]+)", block[0])
+        kind, func = (head.group(1), head.group(2)) if head else ("?", "?")
+        acc = next((re.search(r"(Read|Write) of size (\d+) at addr (\w+) by task (\S+)", l)
+                    for l in block if re.search(r"(Read|Write) of size", l)), None)
+        if kind in ("null-ptr-deref", "wild-memory-access", "user-memory-access"):
+            return False  # a plain bad pointer: the fault analysis handles it
+        fmt = lambda fr: ", ".join("`%s`%s%s" % (n, " [%s]" % m if m else "", " (%s)" % ln if ln else "")
+                                   for n, m, ln in fr[:4])
+        access = self.kasan_frames(block, None)
+        alloc = self.kasan_frames(block, "Allocated by task")
+        freed = self.kasan_frames(block, "Freed by task")
+        aux = self.kasan_frames(block, "Last potentially related work creation") or \
+            self.kasan_frames(block, "Second to last potentially related work creation")
+        joined = " ".join(l.strip() for l in block)
+        om = re.search(r"belongs to the object at (\w+) which belongs to the cache (\S+) of size (\d+)", joined)
+        lm = re.search(r"is located (\d+) bytes (inside of|to the right of|to the left of) (freed |allocated )?(\d+)-byte region", joined)
+        obj = ("The address is in a %s-byte object of slab cache `%s` at %s" % (om.group(3), om.group(2), om.group(1))
+               if om else "")
+        where = ("%s bytes %s the %s%s-byte region" % (lm.group(1), lm.group(2), lm.group(3) or "", lm.group(4))
+                 if lm else "")
+        who = re.search(r"by task (\S+)", acc.group(0)).group(1) if acc else "?"
+        alloc_task = next((re.search(r"Allocated by task (\d+)", l) for l in block if "Allocated by task" in l), None)
+        free_task = next((re.search(r"Freed by task (\d+)", l) for l in block if "Freed by task" in l), None)
+        verb = {"slab-use-after-free": "used after it was freed", "use-after-free": "used after it was freed",
+                "vmalloc-use-after-free": "used after it was freed",
+                "double-free": "freed twice", "invalid-free": "freed with a pointer that is not "
+                "the start of a live object"}.get(kind, None)
+        text = "**Memory error caught by KASAN (%s):** " % kind
+        if acc:
+            text += "%s of %s bytes at %s in `%s`" % (acc.group(1), acc.group(2), acc.group(3), func)
+        else:
+            text += "in `%s`" % func
+        if access:
+            text += ", on the path %s" % fmt(access)
+        text += "."
+        if obj or where:
+            text += " %s%s." % (obj, (", " if obj else " ") + where if where else "")
+        if verb:
+            text += " The object was %s." % verb
+        if freed:
+            text += " Freed by%s: %s." % (" task %s" % free_task.group(1) if free_task else "", fmt(freed))
+        if alloc:
+            text += " Allocated by%s: %s." % (" task %s" % alloc_task.group(1) if alloc_task else "", fmt(alloc))
+        if aux:
+            text += " Last related work/RCU queued at: %s." % fmt(aux)
+        if verb and freed:
+            same = free_task and re.search(r"/(\d+)", acc.group(0) if acc else "") and \
+                free_task.group(1) == re.search(r"/(\d+)", acc.group(0)).group(1)
+            text += (" The free happened in the same task as the later use, so one code path frees "
+                     "the object and then keeps using it (or a callee frees what its caller still "
+                     "holds)." if same else
+                     " The free and the use ran in different tasks: a lifetime race. Something still "
+                     "referenced the object when it was freed (a timer, work item, RCU reader, socket "
+                     "or file still in use).")
+            text += (" Fix the lifetime at the free site or at the owner that should hold a "
+                     "reference (stop, cancel or flush the users before freeing; take a reference; "
+                     "clear the pointer under the lock), not by adding a check at the use.")
+        elif "out-of-bounds" in kind:
+            if lm and lm.group(2) != "inside of":
+                text += " The access is %s bytes %s a %s-byte object, so a length or index was not " \
+                    "checked against the object's size." % (lm.group(1), lm.group(2), lm.group(4))
+            text += (" Find where that length or index comes from (often a size field read from user "
+                     "space, a packet or a disk image) and check it before the access; also check the "
+                     "allocation size%s." % (" at %s" % fmt(alloc[:1]) if alloc else ""))
+        self.report.cause(text)
+        self.focus_task(self.crashed.object if self.crashed else None, "crashed here")
+        return True
+
     # ----- assertions (BUG_ON / WARN_ON)
 
     def assertion(self):
         bug = re.search(r"kernel BUG at ([^\s:]+):(\d+)!", self.oops)
-        warn = re.search(r"WARNING: CPU: \d+ PID: \d+ at ([^\s:]+):(\d+) (\S+)", self.oops)
+        # 6.x: "WARNING: CPU: 3 PID: 1 at fs/x.c:10 func+0x1/0x2"; 7.x: "WARNING: fs/x.c:10 at func+0x1/0x2, CPU#3: ..."
+        warn = re.search(r"WARNING: CPU: \d+ PID: \d+ at ([^\s:]+):(\d+) (\S+)", self.oops) or \
+            re.search(r"WARNING: ([^\s:]+):(\d+) at ([^\s,]+)", self.oops)
         m = bug or warn
         kind = "BUG_ON/BUG()" if bug else "WARN_ON/WARN()"
         frames = self.fault_frames()
@@ -2178,7 +2307,7 @@ class Triage:
         out.append("### Next")
         out.append("- `run_drgn_command` runs drgn Python against this dump (`prog`, helpers "
                    "imported), for example `print(prog['g_name'])` or "
-                   "`for t in for_each_task(prog): ...`; `dmesg()` prints the kernel log.")
+                   "`for t in for_each_task(prog): ...`; `dmesg()` is the kernel log's last 80 lines (`dmesg(0)` all of it).")
         return "\n".join(out)
 
 
@@ -2313,7 +2442,12 @@ class VmcoreSession:
     def triage(self) -> str:
         return triage(self.prog, self.kos, self.folder)
 
-    def run(self, code: str, limit: int = 60000) -> str:
+    def dmesg(self, lines: int = 80) -> str:
+        """The kernel log's last `lines` lines (all of it for 0), as text."""
+        text = get_dmesg(self.prog).decode("utf-8", "replace")
+        return "\n".join(text.splitlines()[-lines:]) if lines else text
+
+    def run(self, code: str, limit: int = 20000) -> str:
         """Run drgn Python (statements, or an expression whose value is printed)."""
         import contextlib
         import io
@@ -2321,7 +2455,7 @@ class VmcoreSession:
             ns = {"prog": self.prog, "drgn": drgn}
             exec("from drgn import *\nfrom drgn.helpers.common import *\n"
                  "from drgn.helpers.linux import *", ns)
-            ns["dmesg"] = lambda: print(get_dmesg(self.prog).decode("utf-8", "replace"))
+            ns["dmesg"] = self.dmesg
             self.namespace = ns
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -2336,7 +2470,9 @@ class VmcoreSession:
                 print("%s: %s" % (type(e).__name__, e))
         text = out.getvalue()
         if len(text) > limit:
-            text = text[:limit] + "\n... (%d more characters cut)" % (len(text) - limit)
+            head = limit // 3
+            text = (text[:head] + "\n... (%d characters cut; print less, or slice) ...\n"
+                    % (len(text) - limit) + text[-(limit - head):])
         return text
 
     def shutdown(self):

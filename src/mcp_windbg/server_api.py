@@ -111,7 +111,7 @@ class OpenVmcore(BaseModel):
 class RunDrgnCommand(BaseModel):
     """Parameters for running drgn Python against a kernel dump session."""
     session_id: str = Field(description="A session_id returned by open_vmcore.")
-    code: str = Field(description="drgn Python run against the dump, with `prog` and the drgn helpers imported (for_each_task, stack_trace, slab_object_info, mutex_owner, ...). An expression's value is printed; `dmesg()` prints the kernel log. Example: `prog.stack_trace(find_task(prog, 86))`.")
+    code: str = Field(description="drgn Python run against the dump, with `prog` and the drgn helpers imported (for_each_task, stack_trace, slab_object_info, mutex_owner, ...). An expression's value is printed; `dmesg()` returns the kernel log's last 80 lines (`dmesg(0)`: all). Output over 20,000 characters is cut in the middle. Example: `prog.stack_trace(find_task(prog, 86))`.")
 
 
 class CloseVmcoreSession(BaseModel):
