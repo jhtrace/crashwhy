@@ -582,7 +582,7 @@ class Triage:
         lines = self.dmesg.splitlines()
         start = None
         for k, line in enumerate(lines):
-            if re.search(r"BUG: |kernel BUG at |WARNING: CPU: |general protection fault|Oops|"
+            if re.search(r"BUG: |kernel BUG at |WARNING: CPU: |WARNING: \S+:\d+ at |general protection fault|Oops|"
                          r"INFO: task .* blocked for more than|"
                          r"soft lockup|hard LOCKUP|Kernel panic - not syncing", line):
                 if start is None or "Kernel panic" not in line:
@@ -621,7 +621,7 @@ class Triage:
         elif re.search(r"blocked for more than", text) or "hung_task" in (self.panic_line() or ""):
             self.mutex_hang()
         else:
-            if re.search(r"kernel BUG at |WARNING: CPU: \d+ PID: \d+ at ", self.oops):
+            if re.search(r"kernel BUG at |WARNING: CPU: \d+ PID: \d+ at |WARNING: \S+:\d+ at ", self.oops):
                 self.assertion()
             if not self.report.causes:
                 self.fault()
@@ -809,7 +809,9 @@ class Triage:
 
     def assertion(self):
         bug = re.search(r"kernel BUG at ([^\s:]+):(\d+)!", self.oops)
-        warn = re.search(r"WARNING: CPU: \d+ PID: \d+ at ([^\s:]+):(\d+) (\S+)", self.oops)
+        # 6.x: "WARNING: CPU: 3 PID: 1 at fs/x.c:10 func+0x1/0x2"; 7.x: "WARNING: fs/x.c:10 at func+0x1/0x2, CPU#3: ..."
+        warn = re.search(r"WARNING: CPU: \d+ PID: \d+ at ([^\s:]+):(\d+) (\S+)", self.oops) or \
+            re.search(r"WARNING: ([^\s:]+):(\d+) at ([^\s,]+)", self.oops)
         m = bug or warn
         kind = "BUG_ON/BUG()" if bug else "WARN_ON/WARN()"
         frames = self.fault_frames()
