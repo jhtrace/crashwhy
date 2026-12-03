@@ -49,11 +49,19 @@ jobs:
       id: kcache
       with:
         path: /tmp/linux
-        key: syz-kernel-6.8.0-k${{ env.SYZ_KASAN }}-${{ hashFiles('eval/linux/kernel.config.sh', 'eval/linux/syz/config.sh') }}
+        key: syz-kernel-6.8.0-k${{ env.SYZ_KASAN }}-${{ hashFiles('eval/linux/kernel.config.sh', 'eval/linux/syz/config.sh', 'eval/linux/syz/cutoff.txt') }}
     - name: Build the benchmark kernel
       if: steps.kcache.outputs.cache-hit != 'true'
       run: |
-        mkdir -p /tmp/linux && tar -xjf /usr/src/linux-source-6.8.0/linux-source-6.8.0.tar.bz2 -C /tmp/linux --strip-components=1
+        mkdir -p /tmp/linux
+        if [ -f eval/linux/syz/cutoff.txt ]; then
+          set -- $(python3 eval/linux/syz/pick_kernel.py)
+          echo "kernel $1 released $2"
+          curl -sSfL https://cdn.kernel.org/pub/linux/kernel/$3/linux-$1.tar.xz | tar -xJ -C /tmp/linux --strip-components=1
+          echo "$1 $2" > /tmp/linux/kver.txt
+        else
+          tar -xjf /usr/src/linux-source-6.8.0/linux-source-6.8.0.tar.bz2 -C /tmp/linux --strip-components=1
+        fi
         sh eval/linux/syz/config.sh /tmp/linux
         make -C /tmp/linux -j$(nproc) bzImage modules >/tmp/kbuild.log 2>&1 || (tail -80 /tmp/kbuild.log; exit 1)
         find /tmp/linux -name '*.o' -delete
@@ -62,9 +70,11 @@ jobs:
       run: |
         sh eval/linux/syz/build_initramfs.sh /tmp/linux base.gz
         cp /tmp/linux/arch/x86/boot/bzImage .
+        cp /tmp/linux/kver.txt . 2>/dev/null || echo "6.8.0 2024-03-10" > kver.txt
+        cat kver.txt
         grep -c =m /tmp/linux/.config
     - uses: actions/upload-artifact@v4
-      with: { name: syzboot, path: "bzImage\nbase.gz", compression-level: 0 }
+      with: { name: syzboot, path: "bzImage\nbase.gz\nkver.txt", compression-level: 0 }
 
   sshard:
     needs: sbuild
@@ -89,7 +99,9 @@ jobs:
         CANDIDATES: candidates.txt candidates2.txt candidates3.txt candidates4.txt
         QEMU_MEM: "1536"
         SYZ_TIMEOUT: "150"
-      run: python3 eval/linux/syz/run_shard.py bzImage base.gz ${{ matrix.shard }} 20 syzout
+      run: |
+        export FIXED_AFTER=$(awk '{print $2}' kver.txt)
+        python3 eval/linux/syz/run_shard.py bzImage base.gz ${{ matrix.shard }} 20 syzout
     - uses: actions/upload-artifact@v4
       with: { name: "syzdumps-${{ matrix.shard }}", path: syzout, compression-level: 0 }
 
@@ -126,7 +138,7 @@ jobs:
     - uses: actions/cache/restore@v4
       with:
         path: /tmp/linux
-        key: syz-kernel-6.8.0-k${{ env.SYZ_KASAN }}-${{ hashFiles('eval/linux/kernel.config.sh', 'eval/linux/syz/config.sh') }}
+        key: syz-kernel-6.8.0-k${{ env.SYZ_KASAN }}-${{ hashFiles('eval/linux/kernel.config.sh', 'eval/linux/syz/config.sh', 'eval/linux/syz/cutoff.txt') }}
         fail-on-cache-miss: true
     - name: Download the dumps
       env: { GH_TOKEN: "${{ github.token }}" }

@@ -66,6 +66,11 @@ def main():
             bug = json.loads(get(SYZ + "/bug?extid=%s&json=1" % extid))
             (d / "bug.json").write_text(json.dumps(bug, indent=1))
             row["title"] = bug.get("title")
+            since = os.environ.get("FIXED_AFTER")  # the kernel's release date: older fixes are in it
+            if since and (bug.get("fix-time") or "9999") < since:
+                row["status"] = "fixed before the kernel"
+                status.append(row)
+                continue
             crash = next((c for c in bug.get("crashes", []) if c.get("c-reproducer")), None)
             if not crash:
                 row["status"] = "no C reproducer"
