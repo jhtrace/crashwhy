@@ -1,0 +1,76 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 46.6,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case07/core",
+  "set solib-search-path /tmp/cases/case07",
+  "thread apply all bt 8",
+  "print g_dbLock",
+  "info threads",
+  "shell ls /tmp/cases/case07; ls /src/fabd",
+  "info symbol 0x55b373f8c884",
+  "shell cd /tmp/cases/case07; nm -D libvendor.so plugin.so | grep -v ' w '; objdump -d fabd --no-show-raw-insn | grep -B30 'g_dbLock' | grep -E '>:|call|g_dbLock' | head -60",
+  "shell nm -D /tmp/cases/case07/libvendor.so /tmp/cases/case07/plugin.so | grep -v ' w '",
+  "info functions ^[A-Z]",
+  "disassemble /s SaveRecord"
+ ],
+ "turns": 17,
+ "cost_usd": 0.18529270000000003,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 31732,
+  "cache_read_input_tokens": 285227,
+  "output_tokens": 2979,
+  "output_tokens_details": {
+   "thinking_tokens": 410
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 31732,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 999,
+    "cache_read_input_tokens": 39293,
+    "cache_creation_input_tokens": 1605,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1605
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Status: I've found the lock leak in `SaveRecord`. The mutex `g_dbLock` is owned by LWP 2948, which isn't in the core, and `SaveRecord` returns on a path that never unlocks it. I have enough to write this up.\n\n**What happened**\n- The crash is a deliberate abort. Thread 1 is the `Watchdog` thread, and its `WatchdogExpired()` call at `app.cpp:70` called `abort()` and raised SIGABRT. The process was hung, not faulting.\n- Three `FlushDb` threads (LWP 2949, 2950, 2951) are blocked in `pthread_mutex_lock(&g_dbLock)` at `app.cpp:419`. This is the stall the watchdog detected.\n- `g_dbLock` shows `__owner = 2948` and `__nusers = 1`, so it is still locked. No thread with LWP 2948 exists in the core, so the owner is gone and the lock will never be released.\n- `SaveRecord(const char*)` at `app.cpp:409-415` locks `g_dbLock` at line 410. If the argument is NULL or an empty string, it jumps to the error path at line 411 and returns -1. That path never calls `pthread_mutex_unlock`. The unlock at line 413 is only on the success path.\n- Every other thread is idle in the pool or the stats poller, and `main` is in `sleep`. Nothing in `plugin.so` or `libvendor.so` is on any stack. Both libraries are only waiting or idle, so they are not the cause.\n\nI didn't read the source, since `/src/fabd` isn't on this machine. I read it from the `SaveRecord` disassembly.\n\n**Caveat:** `SaveRecord` leaks the lock whenever it's called with NULL or an empty string. I haven't proven that this is how 2948 lost it. The core doesn't show the call that did it, and a leaked lock would normally leave its owner thread alive. So the owner may have died holding the lock in some other way. The leak is the only lock-handling bug I found, so it is the likely cause.\n\nRoot cause: `SaveRecord` in fabd (`app.cpp:410-411`) takes `g_dbLock` and then returns -1 on a NULL or empty record without unlocking. The mutex stays held, the `FlushDb` threads block on it forever, and the watchdog aborts the process.\n\nFix here: `SaveRecord` in `fabd/app.cpp`. Do the NULL/empty check before taking the lock, or use `std::lock_guard` so every return path unlocks. Also look at `FlushDb` (`app.cpp:419`) and consider a `trylock` or timeout so a stuck lock can't hang it.",
+ "error": null
+}

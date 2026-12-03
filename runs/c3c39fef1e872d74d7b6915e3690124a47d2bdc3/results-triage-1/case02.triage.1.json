@@ -1,0 +1,50 @@
+{
+ "case": "case02",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 10.3,
+ "tool_calls": 2,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump"
+ ],
+ "commands": [],
+ "turns": 3,
+ "cost_usd": 0.04049,
+ "usage": {
+  "input_tokens": 8,
+  "cache_creation_input_tokens": 6978,
+  "cache_read_input_tokens": 36920,
+  "output_tokens": 887,
+  "output_tokens_details": {
+   "thinking_tokens": 68
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 6978,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 721,
+    "cache_read_input_tokens": 14974,
+    "cache_creation_input_tokens": 1169,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1169
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free of the ring buffer. It faults inside the vendor library, but the bad pointer comes from our code. I read this from the core's triage output and did not open the source or run further gdb commands.\n\n- **Crash site:** thread 1 took SIGSEGV in `vendor_checksum` (`libvendor.so`, no debug info). It was reading 0x55f6e4353000, and it was called from our `PumpRing` (app.cpp:167).\n- **Dangling pointer:** `PumpRing` passed `g_ring->data` (0x55f6e4351960) to the vendor function. That block no longer holds the ring. Its first word is now the vtable of a `std::thread` state object from a `ServeRing` lambda, so the memory was freed and reused.\n- **Where it was freed:** `ResetRing` (app.cpp:160) frees the ring but leaves `g_ring` pointing at it. `MapRing` (app.cpp:151) is what sets `g_ring`.\n- **Why the vendor library isn't at fault:** it was handed a stale pointer and a length that ran past the live data.\n- **Other threads:** they are idle (pool workers, stats pollers, a control reader), apart from `ServeRing`, which is waiting on a thread join (app.cpp:176).\n\nRoot cause: `ResetRing` (app.cpp:160) frees the ring while `g_ring` still points at it and `PumpRing` is still using it. `PumpRing` then passes the freed `g_ring->data` to `libvendor.so`'s `vendor_checksum`, which reads reused memory and crashes.\n\nFix here: in `ResetRing` (app.cpp:160), stop or synchronize with `PumpRing` and `ServeRing` before freeing, for example with a mutex or by joining the thread. Then set `g_ring = NULL` after the free, and have `PumpRing` (app.cpp:167) check for NULL under the same lock before calling the vendor function.",
+ "error": null
+}

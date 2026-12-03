@@ -1,0 +1,97 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 57.5,
+ "tool_calls": 26,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "bt 15",
+  "frame 1",
+  "x/12i $pc-30",
+  "info registers rip rax rdi rsp",
+  "info symbol 0x556e1a879650",
+  "info proc mappings",
+  "x/12i RateFor",
+  "x/8xb 0x556e1ac79674",
+  "info threads",
+  "shell objdump -d --start-address=0x1670 --stop-address=0x1680 /tmp/cases/case08/fabd; ls -la /tmp/cases/case08",
+  "shell objdump -d --start-address=0x5670 --stop-address=0x5680 /tmp/cases/case08/fabd | tail -5",
+  "info symbol 0x556e1ac79674",
+  "shell cd /tmp/cases/case08; nm -D plugin.so | head -30; objdump -d plugin.so | grep -E \"mprotect|call\" | head -30; strings -n 4 plugin.so | grep -iE \"fabd|patch|hook|ComputeFee|RateFor|\\.cpp\"",
+  "shell cd /tmp/cases/case08; nm -D libvendor.so; objdump -d libvendor.so | grep -E \"call|syscall\" | head -30; strings -n 4 libvendor.so | head -40",
+  "dump binary memory /tmp/text.bin 0x556e1ac74000 0x556e1ac7a000",
+  "shell cmp -l /tmp/text.bin /tmp/cases/case08/fabd | head -20",
+  "shell objdump -d /tmp/cases/case08/libvendor.so --start-address=0x1160 --stop-address=0x12a0",
+  "shell cmp -l /tmp/text.bin /tmp/cases/case08/fabd 2>&1 | awk '$1>20480' | head",
+  "shell objdump -d /tmp/cases/case08/plugin.so --start-address=0x1180 --stop-address=0x1200; grep -c . /proc/self/maps >/dev/null; readelf -lW /tmp/cases/case08/fabd | grep LOAD",
+  "shell objdump -d /tmp/cases/case08/plugin.so --start-address=0x1100 --stop-address=0x1180 | tail -30; objdump -d /tmp/cases/case08/fabd | grep -B3 -A3 -E \"mprotect|RegisterTimer\" | head -40"
+ ],
+ "turns": 27,
+ "cost_usd": 0.21103190000000002,
+ "usage": {
+  "input_tokens": 36,
+  "cache_creation_input_tokens": 28914,
+  "cache_read_input_tokens": 379839,
+  "output_tokens": 5732,
+  "output_tokens_details": {
+   "thinking_tokens": 1616
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 28914,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1214,
+    "cache_read_input_tokens": 35554,
+    "cache_creation_input_tokens": 2528,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2528
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm wrapping up. I checked fabd, plugin.so and libvendor.so for anything that writes to executable memory, and found nothing.\n\n**What happened**\n- Thread 1 (LWP 2988) died with SIGSEGV at `0x556e1a879650`. That address isn't mapped. It's the start of ComputeFee's `call RateFor`, which should land at `0x556e1ac79650`, exactly 0x400000 higher.\n- The stack is `ComputeFee(plan=0, units=10)` at app.cpp:347, called from the `ServeBilling` lambda at app.cpp:371.\n- In the core, the call at `ComputeFee+4` is `e8 d7 ff bf ff`. In the on-disk fabd the same call is `e8 d7 ff ff ff`, which is a valid call to `RateFor`.\n- I dumped fabd's mapped pages from the core and compared them with the file. Exactly one byte differs: file offset `0x5677` reads `0xbf` in memory and `0xff` on disk. That is a single flipped bit (0x40) in the call's displacement.\n- fabd's text segment is mapped read-only (R E), so nothing in normal code should have written there.\n\n**What I ruled out**\n- plugin.so only does `calloc(0x44)` and registers the `OnFlush` timer. `OnFlush` writes 4 bytes into its own state block. It has no `mprotect` and no writes outside its allocation.\n- libvendor.so's `vendor_render` and `vendor_checksum` have no `mprotect` or syscall calls, and `vendor_render` bounds-checks its output buffer.\n- fabd has no `mprotect`.\n- The `plan=0` argument is only passed to `RateFor`, which masks it with `& 3`, so it isn't the fault.\n\nI found no code path in fabd, plugin.so or libvendor.so that patches fabd's code. I can't tell from the core alone what flipped the bit. The likely causes are a hardware or memory fault (bad RAM, or a bit flip in a page-cache or on-disk copy of the binary), or something outside these three modules writing to the process's memory.\n\nRoot cause: One bit of fabd's own code was corrupted at run time. The `call RateFor` in `ComputeFee` (`0x556e1ac79674`) had its displacement changed from `0xffffffd7` to `0xffbfffd7`, so it jumped to an unmapped address and crashed with SIGSEGV. The file on disk is intact, and nothing in fabd, plugin.so or libvendor.so writes to code.\n\nFix here: Check the host first. Run a memory test, check ECC/MCE logs, and verify the deployed `/opt/fabd/fabd` against the build's checksum (`sha256sum` or `rpm -V`/`debsums`). If the host is clean, look for anything else that can write to the process's memory, such as a debugger, an injector or a live-patch tool. As a hardening step, keep fabd's code pages read-only (no W+X mappings and no `mprotect` on `.text`). No source change in app.cpp, plugin.c or libvendor is justified by this core.",
+ "error": null
+}

@@ -1,0 +1,99 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 64.6,
+ "tool_calls": 27,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "info sharedlibrary",
+  "bt 15",
+  "info registers rip rsp rdi",
+  "info proc mappings",
+  "frame 1",
+  "x/14i 0x556e1ac79640",
+  "x/gx $rsp",
+  "x/8xb 0x556e1ac79674",
+  "info symbol 0x556e1ac79670",
+  "info files",
+  "disassemble UnloadPlugins",
+  "shell objdump -d --start-address=0x1670 --stop-address=0x16a0 /tmp/cases/case08/fabd | tail -12; ls /tmp/cases/case08",
+  "shell objdump -d --start-address=0x5650 --stop-address=0x5690 /tmp/cases/case08/fabd | tail -14",
+  "shell objdump -d /tmp/cases/case08/plugin.so | head -60; objdump -d /tmp/cases/case08/libvendor.so | grep -B2 -A25 '<.*>:' | head -90",
+  "shell objdump -d --no-show-raw-insn -j .text /tmp/cases/case08/plugin.so | sed -n 1,120p; objdump -d --no-show-raw-insn -j .text /tmp/cases/case08/libvendor.so | sed -n '/vendor_render@@Base>:/,$p'; nm -D /tmp/cases/case08/plugin.so /tmp/cases/case08/libvendor.so | grep -v ' w '",
+  "thread apply all bt 6",
+  "shell objdump -d --no-show-raw-insn -C /tmp/cases/case08/fabd | grep -n -E 'RegisterTimer|mprotect|vendor_render|vendor_checksum|<[A-Za-z_]+[^>]*>:$' | grep -v -E 'plt|_start|tm_clones|dtors|frame_dummy|_init|_fini' | head -50",
+  "dump binary memory /tmp/text_core.bin 0x556e1ac777a0 0x556e1ac79c0c",
+  "shell objcopy -O binary -j .text /tmp/cases/case08/fabd /tmp/text_disk.bin; cmp -l /tmp/text_core.bin /tmp/text_disk.bin | head; cat /proc/self/maps >/dev/null; readelf -lW /tmp/cases/case08/fabd | grep LOAD",
+  "shell objdump -d --no-show-raw-insn -C /tmp/cases/case08/fabd | grep -n -E '\\b(and|btr|andb|andl|andq|or|orb|xor)[bwlq]? +[^,]+,\\(?-?0?x?[0-9a-f]*\\(%r|btr|lock +and|mprotect'; objdump -d --no-show-raw-insn -C /tmp/cases/case08/fabd | sed -n '/<UnloadPlugins/,/<ComputeFee/p;/<WarmCaches()>:/,/<InitConfig/p'",
+  "x/s 0x556e1ac7a07d"
+ ],
+ "turns": 28,
+ "cost_usd": 0.46712069999999994,
+ "usage": {
+  "input_tokens": 36,
+  "cache_creation_input_tokens": 87064,
+  "cache_read_input_tokens": 565627,
+  "output_tokens": 6223,
+  "output_tokens_details": {
+   "thinking_tokens": 1906
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 87064,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 989,
+    "cache_read_input_tokens": 95815,
+    "cache_creation_input_tokens": 415,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 415
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I have the cause, so I'm writing it up now.\n\n**Crash:** Thread 1 (LWP 2988) died with SIGSEGV in the `ServeBilling` worker lambda (`app.cpp:371`). The faulting PC is `0x556e1a879650`, which isn't mapped. The backtrace is `?? \u2190 ComputeFee(plan=0, units=10) (app.cpp:347) \u2190 ServeBilling lambda`. `ComputeFee` called a bad address instead of `RateFor`.\n\n**Corrupted call:** In the core, the call at `ComputeFee+4` (`0x556e1ac79674`) is `e8 d7 ff bf ff`. In the on-disk `fabd` it is `e8 d7 ff ff ff`, which targets `RateFor` at `0x\u20265650`. I dumped the whole `.text` from the core and compared it with the file. Exactly one byte differs, at `0x556e1ac79677`: `0xff` in the file, `0xbf` in the core. That moves the call target down by `0x400000`, to the unmapped `0x556e1a879650`.\n\n**Who wrote it:** `WarmCaches()` in `fabd` (`0x56e0`) did it:\n- It opens `/proc/self/mem` read-write (the string at `0x607d`).\n- It scans the first 0x30 bytes of `ComputeFee` for an `0xe8` call opcode.\n- It reads the byte at `call+3`, XORs it with `0x40`, and `pwrite`s the result back over the running code.\n\n`/proc/self/mem` writes bypass the page's r-x protection, so the code was silently patched. `0xff ^ 0x40` is `0xbf`. Nothing in `plugin.so` or `libvendor.so` touched this memory. The vendor library only appears in `PumpRing`/`ResetRing`, which are unrelated.\n\n**Side finding (not the crash):** `plugin.so` registers `OnFlush` with `RegisterTimer`, with its calloc'd `g_state` as the argument. `plugin_shutdown` frees `g_state` but never unregisters the timer. After `UnloadPlugins` dlcloses the plugin, `RunTimers` would call into unmapped plugin code. This didn't cause this crash, but it's a real bug.\n\nRoot cause: `WarmCaches()` in `fabd` (app.cpp) is a self-modifying-code hack. It XORs a byte of `ComputeFee`'s call displacement with `0x40` through `/proc/self/mem`, so the call to `RateFor` jumps to an unmapped address and the billing thread segfaults.\nFix here: Delete the `/proc/self/mem` patching loop in `WarmCaches()` in `fabd`'s `app.cpp`. If cache warming is needed, do it on data. Separately, make `plugin_shutdown` in `plugin.so` call `UnregisterTimer` before it frees `g_state`.",
+ "error": null
+}

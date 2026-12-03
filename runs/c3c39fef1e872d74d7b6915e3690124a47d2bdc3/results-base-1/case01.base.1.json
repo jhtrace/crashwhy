@@ -1,0 +1,102 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 51.9,
+ "tool_calls": 29,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case01/core",
+  "set solib-search-path /tmp/cases/case01",
+  "thread apply all bt 8",
+  "list app.cpp:40,95",
+  "info symbol 0x56152ba5b8ee",
+  "disassemble Watchdog",
+  "info variables g_",
+  "print g_configReady",
+  "disassemble AcceptLoop",
+  "info functions Config",
+  "disassemble InitConfig",
+  "disassemble /s main",
+  "disassemble /s 0x56152ba5ae00,0x56152ba5aea0",
+  "disassemble ReadConfig",
+  "info symbol 0x56152ba5c790",
+  "info scope InitConfig",
+  "disassemble /s 0x56152ba5ad00,0x56152ba5ae00",
+  "x/30i 0x56152ba5aeb9",
+  "x/10dw 0x56152ba5d140",
+  "x/25i 0x56152ba5b34c",
+  "info functions ServeAccept",
+  "x/s g_cfgText",
+  "disassemble 'std::thread::_State_impl<std::thread::_Invoker<std::tuple<ServeAccept()::<lambda()> > > >::_M_run'",
+  "x/s 0x56152ba5d08c"
+ ],
+ "turns": 30,
+ "cost_usd": 0.3402764,
+ "usage": {
+  "input_tokens": 40,
+  "cache_creation_input_tokens": 55542,
+  "cache_read_input_tokens": 711284,
+  "output_tokens": 4690,
+  "output_tokens_details": {
+   "thinking_tokens": 984
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 55542,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 929,
+    "cache_read_input_tokens": 62784,
+    "cache_creation_input_tokens": 175,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 175
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The process was killed by its own watchdog, because `InitConfig` rejected the config string `\"port=8080\"` and never set `g_configReady`.\n\n**What the core shows**\n- Thread 1 is `Watchdog` (`app.cpp:76`). It sleeps 2 seconds and then calls `WatchdogExpired`, which calls `abort()` (SIGABRT). It does this unconditionally and has no health check.\n- Thread 21 is `AcceptLoop` (`app.cpp:392`). It busy-waits on `while(!g_configReady)`. `g_configReady` is 0 in the core.\n- Role 7 (`--role 7`) starts the watchdog, then `AcceptLoop`, then a `ServeAccept` lambda thread. The lambda's only action is `InitConfig(\"port=8080\")`. That thread was already joined and gone by the time of the crash.\n- `InitConfig` (`app.cpp:381`) calls `strtol(text, NULL, 10)` and accepts only values from 1 to 65535. It sets `g_configReady=1` and `g_configPort` only on success.\n- `strtol` cannot parse the leading `\"port=\"`, so it returns 0. That fails the range check and `InitConfig` returns -1. It does so silently, and the return value is ignored.\n- Because `g_configReady` stays 0, `AcceptLoop` spins forever. Two seconds later the watchdog aborts the process.\n- Neither `plugin.so` nor `libvendor.so` appears in any thread's stack. The other threads (pool workers, stats pollers, the control reader and main) are idle in normal waits.\n\nRoot cause: `InitConfig(\"port=8080\")` in `fabd` (`app.cpp:381`) passes the whole `key=value` string to `strtol`, which returns 0. The range check then fails, so `g_configReady` is never set. `AcceptLoop` (`app.cpp:392`) spins on that flag forever, and the 2-second `Watchdog` calls `abort()`.\n\nFix here: In `InitConfig` (`app.cpp:381`), skip the `\"port=\"` prefix before calling `strtol`, or pass `\"8080\"` from `ServeAccept`. Also check `InitConfig`'s return value in `ServeAccept`, and log or exit on failure. In `AcceptLoop` (`app.cpp:392`), wait on a condition variable with a timeout instead of busy-waiting on `g_configReady`.",
+ "error": null
+}

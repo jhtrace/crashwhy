@@ -1,0 +1,88 @@
+{
+ "case": "case10",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 38.5,
+ "tool_calls": 22,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case10/core",
+  "set solib-search-path /tmp/cases/case10",
+  "frame 1",
+  "list app.cpp:440,460",
+  "x/14i $pc-45",
+  "info registers rdi rsi rax rbx",
+  "x/gx 0x55cfd5ea6128",
+  "info functions Session|session|Init|init",
+  "info functions fabd|Open|Start|Handle|Setup",
+  "info symbol 0x55cfd5ea6128",
+  "thread apply all bt 6",
+  "info variables g_",
+  "disassemble /s ServeSessions",
+  "disassemble '_Z13ServeSessionsv'",
+  "x/40i 0x000055cfd5ea1024-120",
+  "x/20i 0x55cfd5ea28a0",
+  "x/12i 0x55cfd5ea2870"
+ ],
+ "turns": 23,
+ "cost_usd": 0.2078752,
+ "usage": {
+  "input_tokens": 34,
+  "cache_creation_input_tokens": 34677,
+  "cache_read_input_tokens": 378992,
+  "output_tokens": 3120,
+  "output_tokens_details": {
+   "thinking_tokens": 219
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 34677,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 688,
+    "cache_read_input_tokens": 43041,
+    "cache_creation_input_tokens": 803,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 803
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in our own code. `HandleRequest` dereferenced a session that had already been closed.\n\n- **Crash site:** thread 1 died with SIGSEGV in `strlen` called from `HandleRequest` (`app.cpp:455`, request `\"stats\"`). It was computing `strlen(g_session->name)`, where the name sits at offset +4. The registers show `rdi = 0x4`, so `g_session` was NULL.\n- **Cause:** `ServeSessions` (`app.cpp:~466`) first starts a thread running `OnDisconnect` and joins it. `OnDisconnect` calls `CloseSession`, which sets `g_session = nullptr`, closes the fd and frees the session. `ServeSessions` then starts the request-handling thread, which calls `HandleRequest`. `HandleRequest` reads the global `g_session` without a NULL check or lock, and the session is already gone. Even without the NULL, the session could be freed while a handler was still using it.\n- **Not involved:** the other 21 threads are idle (pool workers on the condition variable, stats pollers sleeping, `ControlReader` in `read`). `libvendor.so` is only called after the crash line, so the vendor library isn't at fault.\n- **Limits:** I had no source, so I read this from the disassembly. I didn't confirm which call sets `g_session` in the first place.\n\nRoot cause: `HandleRequest` dereferences the global `g_session` (`strlen(g_session->name)`, `app.cpp:455`) after `CloseSession`, run by `OnDisconnect`, has already set it to NULL and freed it. The ordering in `ServeSessions` allows this, and nothing checks or locks the session.\n\nFix here: in `app.cpp`, make `HandleRequest` (line ~455) take a session pointer or reference, or take a lock and check for NULL first, instead of reading the bare global `g_session`. Fix the lifetime in `ServeSessions`/`CloseSession` (~437\u2013466) so the session isn't closed and freed until all of its handlers have finished.",
+ "error": null
+}

@@ -1,0 +1,98 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 59.4,
+ "tool_calls": 26,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case08/",
+  "core-file /tmp/cases/case08/core",
+  "set sysroot /",
+  "set solib-search-path /tmp/cases/case08",
+  "bt 15",
+  "info sharedlibrary",
+  "frame 1",
+  "list app.cpp:335,350",
+  "info symbol 0x556e1a879650",
+  "x/12i 0x556e1ac79640",
+  "info proc mappings",
+  "x/4i 0x556e1a879650",
+  "disassemble ComputeFee",
+  "info registers rip rsp rax rdi",
+  "x/8xb 0x556e1ac79674",
+  "info symbol 0x556e1ac7c9d8",
+  "disassemble UnloadPlugins",
+  "thread apply all bt 6",
+  "info files",
+  "disassemble 0x7f403afbf060,0x7f403afbf296",
+  "info symbol 0x556e1ac7d170",
+  "x/s 0x556e1ac7a068",
+  "info functions Plugin|Patch|Hook|mprotect"
+ ],
+ "turns": 27,
+ "cost_usd": 0.3047065,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 53974,
+  "cache_read_input_tokens": 324705,
+  "output_tokens": 5628,
+  "output_tokens_details": {
+   "thinking_tokens": 2047
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 53974,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1258,
+    "cache_read_input_tokens": 62342,
+    "cache_creation_input_tokens": 799,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 799
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "ComputeFee is calling a garbage address, because its `call` instruction was overwritten in memory. I can't see plugin.so's code, so which of our modules did the overwrite is an inference.\n\n**What the core shows**\n- Thread 1 (LWP 2988) died with SIGSEGV in the billing thread at `ServeBilling` (`app.cpp:371`), in `ComputeFee(plan=0, units=10)` (`app.cpp:347`).\n- The crash PC is `0x556e1a879650`, which is not mapped anywhere.\n- `ComputeFee+4` is the instruction `e8 d7 ff bf ff`, a `call` to `RateFor(int)`. That call lands on `0x556e1a879650`.\n- `RateFor` actually sits at `0x556e1ac79650`. A correct call there would be `e8 d7 ff ff ff`, so one byte of the displacement is wrong (`0xff` became `0xbf`). That shifts the target by exactly 0x400000.\n- The text page is in the core file, so this is what was in memory when the process died. The on-disk code is not the cause.\n- `RateFor` and the rest of `ComputeFee` are fine. Only that call displacement is wrong.\n- `g_plugin` is NULL and plugin.so is no longer in the mappings. `UnloadPlugins` ran `plugin_shutdown`, `dlclose` and cleared `g_plugin`, while billing threads were still running.\n- libvendor.so's code is only checksum and render helpers with no stores into other modules' code. I found nothing implicating it.\n\n**Likely cause:** Something patched `ComputeFee`'s call site at runtime and left it wrong. plugin.so is the only one of our modules that fits, since it was unloaded during the run. Either its patching or its shutdown wrote the wrong displacement, and `ComputeFee` then jumped into unmapped memory. I couldn't see plugin.so's code, so I haven't proven this. The core doesn't show who wrote the byte.\n\nRoot cause: The `call RateFor` in `ComputeFee` (`fabd`, `app.cpp:347`) was overwritten in memory with a wrong displacement, `ff bf ff` instead of `ff ff ff`, so it called unmapped address `0x556e1a879650`. That is most likely from plugin.so's runtime code patch or its `plugin_shutdown`/unload path (inferred, not proven). The billing thread was still running `ComputeFee` while `UnloadPlugins` was tearing the plugin down.\n\nFix here: In plugin.so's init and shutdown, stop patching `fabd` code in place. If you must patch, compute the rel32 against the real runtime address (the PIE load base), write all four bytes while billing is quiesced, and restore the original bytes exactly. Also make `UnloadPlugins` stop and join the billing threads before `plugin_shutdown` and `dlclose`. To confirm, search plugin.so for writes to `ComputeFee` or `mprotect` calls.",
+ "error": null
+}

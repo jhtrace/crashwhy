@@ -1,0 +1,66 @@
+{
+ "case": "case09",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 26.1,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "thread apply all bt full",
+  "core-file /tmp/cases/case09/core",
+  "thread apply all bt full",
+  "print g_cfgLock",
+  "list app.cpp:478,515",
+  "disassemble SpawnHelper",
+  "info proc"
+ ],
+ "turns": 11,
+ "cost_usd": 0.0819221,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 12521,
+  "cache_read_input_tokens": 103061,
+  "output_tokens": 2150,
+  "output_tokens_details": {
+   "thinking_tokens": 430
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 12521,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 891,
+    "cache_read_input_tokens": 19531,
+    "cache_creation_input_tokens": 2158,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2158
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The helper process hung in its own `ReadConfig` and was then killed by its own watchdog.\n\n**What happened**\n- The core is from the forked helper (`fabd --role 10`). It aborted with SIGABRT from `WatchdogExpired` (`app.cpp:70`), called by the `Watchdog` thread.\n- The helper's main thread was stuck in `pthread_mutex_lock(&g_cfgLock)`. The stack was `ReadConfig` (`app.cpp:486`), called from `SpawnHelper` (`app.cpp:498`), called from `ServeHelpers` and `main`.\n- `g_cfgLock` was locked by thread ID 3025 (`__lock=2`, `__owner=3025`). The helper only has threads 3026 and 3027, so 3025 is a thread in the parent that doesn't exist in the child.\n- In the `SpawnHelper` disassembly, the child branch after `fork()` calls `StartWatchdog()` and then `ReadConfig()`. The parent branch calls `waitpid`.\n- `fork()` copies only the calling thread. If another parent thread held `g_cfgLock` at that moment, the child inherits the lock in the locked state with no owner able to release it.\n- The child's `ReadConfig` therefore blocked forever. The watchdog then fired after its timeout and aborted the process.\n\nI couldn't read the source because `/src/fabd/app.cpp` isn't on this machine. The above comes from the stack, the lock state and the disassembly. I don't know which parent thread held the lock.\n\nRoot cause: `SpawnHelper` in `fabd` (`app.cpp:498`) takes `g_cfgLock` in the child after `fork()` in a multithreaded process. Another parent thread (TID 3025) held the lock at fork time, so the child inherited it locked and blocked forever. The watchdog then aborted it.\nFix here: In `SpawnHelper` (`app.cpp` around lines 490\u2013500), don't call `ReadConfig` or take any mutex between `fork()` and `exec`. Read the config before `fork()` and pass it to the child. Alternatively, `exec` a fresh helper, or register `pthread_atfork` handlers that acquire `g_cfgLock` before the fork and release it in both the parent and the child.",
+ "error": null
+}

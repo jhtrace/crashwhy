@@ -1,0 +1,79 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 44.8,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case07/core",
+  "set solib-search-path /tmp/cases/case07",
+  "bt",
+  "thread apply all bt 8",
+  "print g_dbLock",
+  "info symbol 0x55b373f8c884",
+  "info sharedlibrary",
+  "shell ls /tmp/cases/case07 /src/fabd 2>&1; grep -n \"g_dbLock\" /src/fabd/app.cpp 2>&1 | head -30",
+  "info functions .",
+  "shell objdump -d --no-show-raw-insn -C /tmp/cases/case07/fabd | grep -n \"g_dbLock\\|^[0-9a-f]* <\" | grep -B1 \"g_dbLock\" | head -60",
+  "shell nm -D /tmp/cases/case07/libvendor.so /tmp/cases/case07/plugin.so | head -40; objdump -d --no-show-raw-insn /tmp/cases/case07/libvendor.so | tail -60",
+  "shell objdump -d --no-show-raw-insn -C /tmp/cases/case07/fabd --start-address=0x57f0 --stop-address=0x5900",
+  "shell objdump -s --start-address=0x6090 --stop-address=0x60d0 /tmp/cases/case07/fabd"
+ ],
+ "turns": 18,
+ "cost_usd": 0.19196939999999998,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 31863,
+  "cache_read_input_tokens": 316114,
+  "output_tokens": 3285,
+  "output_tokens_details": {
+   "thinking_tokens": 488
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 31863,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1036,
+    "cache_read_input_tokens": 40224,
+    "cache_creation_input_tokens": 807,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 807
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The process aborted because the watchdog expired. The cause is a deadlock on `g_dbLock`: a thread took the lock, hit an early return in `SaveRecord`, and never released it.\n\n- **Crash site:** thread 1 is in `Watchdog()` \u2192 `WatchdogExpired()` \u2192 `abort()` (`app.cpp:70` and `:76`). That is the watchdog killing a stuck process, not a memory fault.\n- **Who is stuck:** threads 4, 12 and 25 are blocked in `FlushDb()` at `app.cpp:419`, waiting on `g_dbLock`. The rest of the pool is idle.\n- **Who holds the lock:** `g_dbLock` shows `__owner = 2948`, with `__lock = 2` and `__nusers = 1`. No thread in the core has LWP 2948, so the owner has exited while still holding the mutex. Nothing can release it.\n- **How it leaked:** the disassembly of `SaveRecord(const char*)` shows it calls `pthread_mutex_lock(&g_dbLock)` first. If the record is null or empty (`cmpb $0,(%rbx)`), it jumps to the `return -1` path without calling `pthread_mutex_unlock`. Only the success path unlocks.\n- **Who triggered it:** the `ServeRecords()` thread calls `SaveRecord(\"alpha\")` and then `SaveRecord(\"\")`. The second argument is the empty string at `.rodata` 0x60c7. That call returns -1 holding the lock, and the thread exits.\n- **Not the cause:** `libvendor.so` only has `vendor_checksum` and `vendor_render`, which are pure computation. `plugin.so` isn't involved in this hang.\n\nI had no source files, so this comes from disassembly and `.rodata` offsets. The code is `SaveRecord`, `ServeRecords` and `FlushDb` in `/src/fabd/app.cpp`.\n\nRoot cause: `SaveRecord()` in fabd returns -1 on a null or empty record while still holding `g_dbLock`. `ServeRecords` passes `\"\"`, so the thread exits owning the mutex (owner LWP 2948, which no longer exists). The `FlushDb` threads then block forever and the watchdog aborts the process.\n\nFix here: `SaveRecord()` in `fabd/app.cpp`. Validate the argument before locking, or use `std::lock_guard<std::mutex>` so every return path unlocks. Also fix `ServeRecords` so it stops passing an empty record.",
+ "error": null
+}

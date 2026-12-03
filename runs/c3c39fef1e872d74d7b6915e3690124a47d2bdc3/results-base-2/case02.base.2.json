@@ -1,0 +1,78 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 27.6,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case02/core",
+  "set solib-search-path /tmp/cases/case02",
+  "sharedlibrary",
+  "info sharedlibrary",
+  "x/12i $pc-30",
+  "info registers",
+  "frame 1",
+  "info source",
+  "x/14i 0x000055f6e434e0fb-40",
+  "x/2gx *(long*)&g_ring",
+  "x/12i ResetRing",
+  "info symbol 0x000055f6e434e110"
+ ],
+ "turns": 18,
+ "cost_usd": 0.0947104,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 13609,
+  "cache_read_input_tokens": 139344,
+  "output_tokens": 2630,
+  "output_tokens_details": {
+   "thinking_tokens": 248
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 13609,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 853,
+    "cache_read_input_tokens": 21411,
+    "cache_creation_input_tokens": 1365,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1365
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "This is a use-after-free race on the global `g_ring`. The `fabd` code frees the ring while another thread is still checksumming it.\n\n- **Crash site:** Thread 1 got SIGSEGV in `vendor_checksum` (`libvendor.so`, a third-party library). It was called from `PumpRing()` at `/src/fabd/app.cpp:167`.\n- **Why the library faulted:** `PumpRing` loads `g_ring->data` and `g_ring->len` and passes them to `vendor_checksum(ptr, len)`. The call received `len = 0x4b40e7702d1c730e`, a huge garbage value, so the loop read until it ran off the end of the mapped memory. `libvendor.so` was handed bad arguments.\n- **Where the garbage came from:** The `g_ring` struct at `0x55f701bc4e30` holds `{data=0x55f6e4351960, len=0x4b40917948e759ae}`. That second word is not a length. It looks like the allocator's free-list key, which means the chunk was freed.\n- **The race:** `ResetRing()` does `free(g_ring->data)` and then `free(g_ring)`. It is run from the `ServeRing()` lambda thread. Nothing synchronizes it with `PumpRing`, which reads `g_ring` on another thread.\n- **Not a library bug:** `vendor_checksum` has no way to detect a freed buffer.\n\nRoot cause: `ResetRing()` (run from the `ServeRing()` thread) frees `g_ring` and its data while `PumpRing()` at `app.cpp:167` is still reading them. `PumpRing` then passes a stale pointer and a garbage length (freed-chunk metadata) to `vendor_checksum`, which runs off the end of mapped memory.\n\nFix here: in `fabd` `app.cpp`, make `g_ring` ownership safe. Guard `PumpRing` and `ResetRing` with a mutex, or use `shared_ptr` or a snapshot of the pointer and length. Join or stop the pump thread before `ResetRing` frees the ring, and null `g_ring` after the free. Optionally validate `len` before calling `vendor_checksum`.",
+ "error": null
+}

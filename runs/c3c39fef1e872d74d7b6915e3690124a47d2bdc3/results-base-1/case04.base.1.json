@@ -1,0 +1,98 @@
+{
+ "case": "case04",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 41.2,
+ "tool_calls": 27,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case04/",
+  "core-file core",
+  "set solib-search-path /tmp/cases/case04",
+  "info sharedlibrary",
+  "bt 15",
+  "info proc mappings",
+  "frame 1",
+  "info locals",
+  "info symbol 0x7f24314b7160",
+  "info functions Timer|Plugin|plugin",
+  "info variables",
+  "info functions -n",
+  "print t.name",
+  "x/12i RunTimers+0",
+  "info functions ^(Run|Serve|Unload|Load|Reg|Add|Cancel|Reload)",
+  "info variables ^g_|timers|handle",
+  "x/24gx &g_timers",
+  "x/s *(char**)0x55a1d65ecd60",
+  "info line app.cpp:296",
+  "x/s 0x55a1cb6280d8",
+  "x/s 0x7f24314b8000",
+  "info threads"
+ ],
+ "turns": 28,
+ "cost_usd": 0.1465594,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 21028,
+  "cache_read_input_tokens": 220254,
+  "output_tokens": 4037,
+  "output_tokens_details": {
+   "thinking_tokens": 570
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 21028,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 933,
+    "cache_read_input_tokens": 26377,
+    "cache_creation_input_tokens": 3817,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3817
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call into code that was already unmapped. A timer callback from `plugin.so` was still registered in fabd after the plugin was unloaded. I couldn't see the unload code itself, because `app.cpp` isn't available here and the binary has no symbol for it.\n\n**Evidence from the core**\n- Thread 1 died with SIGSEGV at `0x7f24314b7160`, which is not in any mapped module. `info symbol` finds nothing there. `RunTimers` (`app.cpp:296`) called through it.\n- The mappings list `libvendor.so` and the system libraries, but no `plugin.so`. The gap between libgcc and libvendor, where `0x7f24314b7160` falls, is unmapped. So `plugin.so` was loaded once and then unloaded, and the crash address was in it.\n- `g_timers` is a static table in fabd. Its entries look like `{fn, ctx, name}`.\n  - Entry 0 is `{fn=0x55a1cb626840, ctx=0, name=\"heartbeat\"}`. It points into fabd and is fine.\n  - Entry 1 is `{fn=0x7f24314b7160, ctx=0x55a1d65ecd60, name=0x7f24314b8000}`. The `fn` is the faulting address. The `name` pointer is also in the unmapped plugin range, and reading it fails with \"Cannot access memory\".\n- So the plugin registered a timer in `g_timers`, using a function and a name string that both live inside the plugin. The plugin was then unloaded, probably with `dlclose`, and the timer was never removed. The next `RunTimers` pass in the `ServePlugins` thread called the dead pointer.\n\n**Which code is at fault**\nIt's our code. `libvendor.so` is mapped and healthy, and the frames involved are in `fabd` and the unloaded `plugin.so`.\n\nRoot cause: `plugin.so` registered a timer in fabd's `g_timers` (a callback and a name string, both inside the plugin). The plugin was unloaded without unregistering it, so `RunTimers` at `app.cpp:296` called a function in unmapped memory and got SIGSEGV.\n\nFix here: Make the plugin unload path in fabd (`ServePlugins` / `app.cpp`) remove the plugin's `g_timers` entries under `g_timerLock` before it unloads the plugin, and make `plugin.so` unregister its timers in its shutdown hook. Don't `dlclose` while timers can still fire. Also have `RunTimers` copy the `fn` and `name` it needs while it holds `g_timerLock`, so it never uses an entry that was removed concurrently.",
+ "error": null
+}
