@@ -1,0 +1,68 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 43.7,
+ "tool_calls": 20,
+ "tools": [
+  "ToolSearch",
+  "load_core_dump",
+  "get_panic_info",
+  "get_running_tasks",
+  "get_dmesg",
+  "list_modules",
+  "eval_expression",
+  "lookup_symbol",
+  "identify_address",
+  "read_memory",
+  "read_memory",
+  "read_memory",
+  "identify_address",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "read_memory",
+  "read_memory",
+  "lookup_symbol",
+  "eval_expression"
+ ],
+ "commands": [],
+ "turns": 21,
+ "cost_usd": 0.15828979999999998,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 22053,
+  "cache_read_input_tokens": 227598,
+  "output_tokens": 4727,
+  "output_tokens_details": {
+   "thinking_tokens": 1870
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 22053,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1057,
+    "cache_read_input_tokens": 28690,
+    "cache_creation_input_tokens": 2529,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2529
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a slab overflow in our own `fabnet.ko`. `contosoflt` and `fabplug` are not at fault, and I did not disassemble the writer function.\n\n**What crashed.** The `fab_cache` kernel thread (pid 86) took a general protection fault in `trim_cache+0x12` [fabnet], called from `cache_thread`. It was dereferencing the non-canonical address `0x736c742037302d9a`. The panic came from the fatal exception handler, and `pvpanic` fired during panic.\n\n**The corrupt pointer.**\n- `trim_cache` walks a singly linked list from a global head in fabnet's data. The head points at `0xffff8ad541d1d1c0`.\n- The first 8 bytes of that node read `b-07 tls=` in ASCII, which is `0x736c742037302d62`. That is the value in RAX.\n- The next-pointer load added `0x38` to that value, which gives the faulting address.\n\n**Where the text came from.**\n- Memory around the node holds repeating 128-byte units. Each unit is a text banner at offset 0 followed by a list node at offset 0x40. Here is the banner, which is 78 characters plus a NUL, so 79 bytes:\n  `FABNET/2.1 route=EU-WEST-3 stats=on build=2026.11.30-rc4 node=fab-07 tls=on ok`\n- The `fab_frames` slab cache has 64-byte objects. The 79-byte banner doesn't fit in one object, so its last 15 bytes (`b-07 tls=on ok\\0`) spill into the next object.\n- The next object is the list node. Its first 16 bytes, including the `next` pointer, are now banner text.\n- This matches the other units in the dump, which show the same spill-over.\n- Fabnet is the only module that loaded and produced this text. The crash is not a use-after-free.\n\nRoot cause: fabnet writes a 79-byte `FABNET/2.1 \u2026 tls=on ok` banner string into a 64-byte `fab_frames` slab object, probably through an unbounded `strcpy` or `sprintf`. The overflow overwrites the `next` pointer of the adjacent list node. `trim_cache`, running in the `fab_cache` thread, then follows the corrupted pointer and takes a GPF.\nFix here: in fabnet, where the banner is built into the `fab_frames` object, use a bounded copy (`strscpy` or `snprintf` with the real size). Either allocate a buffer large enough for the longest banner (at least 80 bytes) or shorten the banner. Also make `trim_cache` stop on a bad node pointer instead of dereferencing it.",
+ "error": null
+}

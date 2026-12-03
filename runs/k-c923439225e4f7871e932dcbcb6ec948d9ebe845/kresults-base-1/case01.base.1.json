@@ -1,0 +1,56 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 24.5,
+ "tool_calls": 8,
+ "tools": [
+  "ToolSearch",
+  "load_core_dump",
+  "get_panic_info",
+  "get_dmesg",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression"
+ ],
+ "commands": [],
+ "turns": 9,
+ "cost_usd": 0.11758070000000001,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 19761,
+  "cache_read_input_tokens": 121147,
+  "output_tokens": 2639,
+  "output_tokens_details": {
+   "thinking_tokens": 704
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 19761,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1059,
+    "cache_read_input_tokens": 24693,
+    "cache_creation_input_tokens": 2485,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2485
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`contoso_checksum` in the vendor module is where the oops happened, but fabnet caused it. fabnet leaves `g_ring` dangling after `reset_ring()` frees it. I did not trace what calls `reset_ring()`. The disassembly of `fabplug.ko`'s `on_flush` was inconclusive.\n\n**Evidence**\n- The panic is a GPF in kthread `fab_ring` (PID 87). The call path is `ring_thread` \u2192 `pump_ring` \u2192 `contoso_checksum`. The panic message \"Fatal exception\" came from the oops path.\n- The faulting pointer was RDI = `0x207075206b6e696c`, which is the ASCII bytes of `\"link up \"`. A text string was being used as a buffer pointer.\n- `pump_ring` loads `g_ring`, then calls `contoso_checksum(g_ring->buf, g_ring->len)`. `g_ring` is a 16-byte `kmalloc` object holding `{buf, len}`.\n- `log_link_event()` in fabnet does `snprintf(kmalloc(16), 16, \"link up port %d\")`. It uses the same 16-byte kmalloc cache as `g_ring`, so it can be handed the freed `g_ring` slot. That would overwrite `g_ring->buf` with `\"link up \"`.\n- `reset_ring()` does `kfree(g_ring->buf); kfree(g_ring);`. It never sets `g_ring = NULL`, so `pump_ring` and `map_ring` still reach the freed object through the stale global. There is no lock or check between them.\n- `contoso_checksum` is a plain FNV hash loop and is correct. It was only given a garbage pointer, so the vendor module is not at fault.\n\nRoot cause: fabnet's `reset_ring()` frees `g_ring` and its buffer but leaves the global pointing at them. The 16-byte slot was then reused by `log_link_event()`'s `\"link up port %d\"` string. `pump_ring()` read the stale `g_ring`, passed `\"link up \"` as the buffer pointer to `contoso_checksum`, and caused the GPF and panic.\nFix here: in fabnet (`reset_ring`/`pump_ring`/`map_ring`), set `g_ring = NULL` after freeing it. Also stop or synchronize the `fab_ring` thread (for example `kthread_stop`, or a lock/RCU around `g_ring`) before `reset_ring()` frees it, and have `pump_ring` check for NULL.",
+ "error": null
+}

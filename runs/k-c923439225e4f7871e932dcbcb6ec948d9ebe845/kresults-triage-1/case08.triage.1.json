@@ -1,0 +1,52 @@
+{
+ "case": "case08",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 17.2,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 5,
+ "cost_usd": 0.0539571,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 7481,
+  "cache_read_input_tokens": 67791,
+  "output_tokens": 1723,
+  "output_tokens_details": {
+   "thinking_tokens": 261
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 7481,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1093,
+    "cache_read_input_tokens": 15897,
+    "cache_creation_input_tokens": 750,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 750
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a slab overrun in `fabnet`. A banner string is copied into a 64-byte buffer without a length check. I couldn't read the source, because only the binaries are in the case directory. The file and line numbers come from the debug info and the triage output.\n\n- **Crash:** `fab_cache` (pid 86) took a general protection fault in `trim_cache` (fabnet.c:92\u201393), called from `cache_thread` (fabnet.c:109). The faulting address was 0x736c742037302d9a, which is not a valid pointer. Its bytes spell ASCII text, \".-07 tls\".\n- **Source of the text:** `g_banner` is \"FABNET/2.1 route=EU-WEST-3 stats=on build=2026.11.30-rc4 node=fab-07 tls=on ok\". It is 79 bytes with the NUL. The text at offset 64 is \"07 tls=on ok\".\n- **Overrun:** `g_frames[0]` is at 0xffff8ad541d1d000, a 64-byte object in the `fab_frames` cache. `send_hello` (fabnet.c:74) passes `g_banner` to `build_frame`. `build_frame` copies all 79 bytes into the 64-byte object, so the last 15 bytes land in the next slab object at 0xffff8ad541d1d040.\n- **Why it faults:** the overrun overwrites the first 8 bytes of the next object, which hold a list pointer. `trim_cache` later follows that pointer and faults.\n- **Other modules:** I found nothing implicating `fabplug` or the vendor's `contosoflt`.\n\nI did not confirm the `build_frame` copy directly. The 64-byte object size and the overwritten pointer both come from the triage output. The `g_frames` slots are 0x80 apart but the slab objects are 64 bytes. I take this to mean the objects at +0x40 belong to other users of the cache.\n\nRoot cause: `send_hello` (fabnet.c:74) calls `build_frame`, which copies the 79-byte `g_banner` into a 64-byte `fab_frames` object with no bounds check. The 15-byte overrun overwrites the list pointer of the neighbouring object, and `trim_cache` (fabnet.c:92\u201393) then dereferences that corrupted pointer and faults.\n\nFix here: bound the copy in `build_frame`/`send_hello` (fabnet.c:74) by the object size, for example with `strscpy(frame, text, FRAME_SZ)`. Alternatively, create the `fab_frames` cache with objects of at least `strlen(g_banner)+1` bytes. The banner has grown with the new build and node fields, so check any fixed frame-size constant against it.",
+ "error": null
+}

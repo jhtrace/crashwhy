@@ -1,0 +1,70 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 49.6,
+ "tool_calls": 22,
+ "tools": [
+  "ToolSearch",
+  "load_core_dump",
+  "get_panic_info",
+  "get_dmesg",
+  "list_modules",
+  "eval_expression",
+  "eval_expression",
+  "read_memory",
+  "read_memory",
+  "identify_address",
+  "read_memory",
+  "identify_address",
+  "get_slab_info",
+  "read_memory",
+  "read_memory",
+  "read_memory",
+  "eval_expression",
+  "identify_address",
+  "search_memory",
+  "read_memory",
+  "read_memory",
+  "read_memory"
+ ],
+ "commands": [],
+ "turns": 23,
+ "cost_usd": 0.19036950000000002,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 27130,
+  "cache_read_input_tokens": 322995,
+  "output_tokens": 4949,
+  "output_tokens_details": {
+   "thinking_tokens": 1953
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 27130,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 915,
+    "cache_read_input_tokens": 35577,
+    "cache_creation_input_tokens": 719,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 719
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap overflow inside `fabnet`. `contosoflt` is not the cause.\n\n**Evidence**\n- The panic is a general protection fault in `trim_cache+0x12` [fabnet], called from `cache_thread` in the `fab_cache` kthread. The faulting address is non-canonical: `0x736c742037302d62`. Those bytes are the ASCII text `b-07 tls`.\n- `trim_cache` walks a global singly linked list. The head is at `fabnet+0x2820` and points to a `fab_frames` slab object at `0xffff8ad541d1d1c0`. The `next` pointer at offset 0 of that node should be a kernel pointer. It holds the text `b-07 tls=on ok`, and the walk follows it.\n- The `fab_frames` cache has 64-byte objects. The text is the tail of an 80-byte banner, `FABNET/2.1 route=EU-WEST-3 stats=on build=2026.11.30-rc4 node=fab-07 tls=on ok\\0`. That banner is a constant at `fabnet+0x5120`.\n- Several adjacent objects (`\u2026d000`, `d080`, `d100`, `d180`) each start with that banner. For example, the banner copied into the object at `d180` spills its last 15 bytes into the next object at `d1c0`. That is the list node whose `next` pointer was destroyed.\n- The writer is a loop in `fabnet` at `fabnet+0x290`, which I read from the module bytes. It copies bytes until it reaches a NUL (`movzx; mov; inc; test; jnz`), so it is a bare `strcpy` with no length limit. It writes the banner into the object that the per-frame fill routine at `fabnet+0x2c0` picks from the table. That object is only 64 bytes, so the 80-byte banner overruns it.\n- `contosoflt` only has a read-only hash routine at `contosoflt+0x10`. I found no writes from it into these objects.\n\nRoot cause: `fabnet` copies the 80-byte `FABNET/2.1 \u2026` banner into 64-byte `fab_frames` objects with an unbounded `strcpy`-style loop. The overflow overwrites the `next` pointer of the adjacent list node. `trim_cache` in the `fab_cache` thread then follows the overwritten pointer and takes a GP fault.\n\nFix here: In `fabnet`, replace the unbounded copy in the frame-fill routine (`fabnet+0x290`, called from `fabnet+0x2c0`) with a bounded copy such as `strscpy(dst, banner, sizeof(dst))`. Either shorten the banner to fit, or enlarge the `fab_frames` cache object size to hold the full string.",
+ "error": null
+}

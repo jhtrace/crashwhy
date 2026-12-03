@@ -1,0 +1,60 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 31.5,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "load_core_dump",
+  "get_panic_info",
+  "get_dmesg",
+  "list_modules",
+  "eval_expression",
+  "Bash",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression"
+ ],
+ "commands": [
+  "cd /tmp/kcases/case01; for m in fabnet fabplug contosoflt; do echo == $m; objdump -d -r --no-show-raw-insn $m.ko | grep -v '^$' | head -150; done; strings -n 4 fabplug.ko | head -40; ls ../case01/ -la"
+ ],
+ "turns": 11,
+ "cost_usd": 0.1578653,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 26642,
+  "cache_read_input_tokens": 172173,
+  "output_tokens": 3404,
+  "output_tokens_details": {
+   "thinking_tokens": 1121
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 26642,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1223,
+    "cache_read_input_tokens": 30247,
+    "cache_creation_input_tokens": 3812,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3812
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free in `fabnet`'s ring code. The vendor's `contosoflt` only faulted because `fabnet` passed it garbage.\n\n**What happened**\n- Thread `fab_ring` (pid 87) took a general protection fault in `contoso_checksum+0x11`, at `movzbl (%rdi)`. `RDI` was `0x207075206b6e696c`, a non-canonical address. Those bytes are the ASCII text `\"link up \"`. The panic followed from the oops.\n- `contoso_checksum(buf, len)` is a simple FNV hash. It only faulted because it was given a pointer made of text.\n- The caller is `pump_ring`, called from `ring_thread` in `fabnet`. It loads `g_ring`, then calls `contoso_checksum(g_ring->data, g_ring->len)`.\n- `ring_thread` runs `map_ring`, `pump_ring`, `reset_ring`, then `log_link_event(3)`, then `msleep(50)`, then `pump_ring` again.\n- `reset_ring` calls `kfree(g_ring->data)` and then `kfree(g_ring)`. It never sets `g_ring = NULL`.\n- `log_link_event` then does `kmalloc(16)` and `snprintf(\"link up port %d\")`. `g_ring` is a 16-byte object (`data` pointer plus `len`), so this allocation gets the slot `g_ring` was just freed from.\n- The text overwrites the stale `g_ring`: `data` becomes `\"link up \"` and `len` becomes `\"port 3\\0\"`.\n- The second `pump_ring` then reads that dangling `g_ring` and hands the text to the checksum.\n\nI read the module code with `objdump` and matched it to the registers in the dmesg oops. I did not read `g_ring` or the slab object from the vmcore itself. `fabplug` is not loaded and is not involved.\n\nRoot cause: `fabnet`'s `reset_ring()` frees `g_ring` and its data buffer but leaves the global `g_ring` pointer dangling. The next `pump_ring()` in `ring_thread` uses the freed object after `log_link_event()`'s 16-byte `kmalloc` has reused it. `contosoflt` then dereferences `\"link up \"` as a buffer pointer.\n\nFix here: `fabnet.ko`, in `reset_ring()`, `map_ring()` and `pump_ring()`.\n- In `reset_ring()`, set `g_ring = NULL` after the frees. Better, take a local copy, publish `NULL` first, and free after that.\n- In `pump_ring()`, bail out if `g_ring` is NULL.\n- Protect `g_ring` with a lock or RCU, or re-run `map_ring()` before pumping again.",
+ "error": null
+}

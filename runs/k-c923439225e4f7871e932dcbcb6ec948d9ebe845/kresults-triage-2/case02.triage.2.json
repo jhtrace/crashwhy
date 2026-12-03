@@ -1,0 +1,51 @@
+{
+ "case": "case02",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 12.9,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 4,
+ "cost_usd": 0.1025828,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 21655,
+  "cache_read_input_tokens": 52928,
+  "output_tokens": 1065,
+  "output_tokens_details": {
+   "thinking_tokens": 102
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 21655,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 673,
+    "cache_read_input_tokens": 15989,
+    "cache_creation_input_tokens": 14832,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 14832
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a NULL pointer dereference in our `fabnet.ko`. I didn't see why the clear is racy, because the source file wasn't readable in the sandbox. The line numbers below come from the automated triage, and I didn't check them against the source.\n\n- **Crash:** `kworker/1:1` (pid 41) oopsed in `strlen()` with `RDI=0x4`, called from `handle_request` at fabnet.c:322. `request_work_fn` (fabnet.c:327) runs it from the `events` workqueue. `oops=panic` turned the oops into the panic.\n- **Pointer:** the kernel read address 4, so a field at offset 4 (apparently a name string) of the global `g_session` was read while `g_session` was NULL.\n- **Clear:** `close_session` (fabnet.c:311) sets `g_session` to NULL. It is called from `on_disconnect` (fabnet.c:317). `session_thread` (fabnet.c:334) sets it.\n- **Race:** the work item was still queued or running when the disconnect cleared the session. `handle_request` never checks for NULL.\n- **Other modules:** `fabplug` isn't loaded in the dump. `contosoflt` is loaded but isn't on the crash stack.\n\nRoot cause: `on_disconnect` calls `close_session`, which sets `g_session` to NULL while a `request_work_fn` work item is still pending or running. `handle_request` then passes `g_session`'s name field to `strlen()` with no NULL check.\n\nFix here: in fabnet.c, make `close_session` (line 311) stop the request work before it clears `g_session`, for example with `cancel_work_sync()` or `flush_work()` on the request work. Also make `handle_request` (line 322) check `g_session` for NULL, or take a reference to the session, before it uses it.",
+ "error": null
+}

@@ -1,0 +1,67 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 53.0,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "load_core_dump",
+  "get_panic_info",
+  "get_dmesg",
+  "eval_expression",
+  "identify_address",
+  "identify_address",
+  "eval_expression",
+  "lookup_symbol",
+  "read_memory",
+  "read_memory",
+  "read_memory",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression"
+ ],
+ "commands": [],
+ "turns": 20,
+ "cost_usd": 0.269154,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 44285,
+  "cache_read_input_tokens": 344240,
+  "output_tokens": 5753,
+  "output_tokens_details": {
+   "thinking_tokens": 2652
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 44285,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1131,
+    "cache_read_input_tokens": 46962,
+    "cache_creation_input_tokens": 6489,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 6489
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`fab_billing` crashed because fabnet's own `warm_caches()` patches the machine code of `compute_fee()` at run time and breaks its call to `rate_for()`.\n\n**What the dump shows**\n- The panic is \"Fatal exception\" after a page fault with an instruction fetch at `0x40027b60`. The faulting task is the kthread `fab_billing` (PID 87). The call chain is `billing_thread` \u2192 `compute_fee+0xc` \u2192 a jump to `0x40027b60`.\n- `0x40027b60` isn't mapped. The nearby valid address is `0xffffffffc0027b60`, which is `rate_for` in fabnet.\n- In the loaded module memory, the call in `compute_fee` is `e8 c4 ff ff 7f`. `fabnet.ko` on disk has the correct relocation, which resolves to `e8 c4 ff ff ff`. So the top byte of the call displacement is `0x7f` instead of `0xff`, which clears bit 31 of the target. The call lands at `0x40027b60`.\n- fabnet itself caused this, in `warm_caches()` at `.text+0xbe0`, which `billing_thread` calls first.\n  - It scans the first `0x30` bytes of `compute_fee` for the `0xe8` call opcode.\n  - It then adds `0xffffff80` (\u2212128) to the byte at offset +4 of that instruction, which is the high byte of the displacement.\n  - That turns `0xff` into `0x7f`. After the module's text was relocated, this write to its own text corrupted the call.\n- contosoflt (the vendor module) only contains `contoso_checksum`, so it isn't involved. fabplug wasn't loaded.\n\n**Unrelated problems seen in fabnet while reading its disassembly**\n- `build_frame` copies a string with no length limit.\n- `handle_request` can use a freed session pointer after `close_session`.\n- `run_timers` calls a function pointer without checking it.\n\nI didn't chase these.\n\nRoot cause: fabnet's `warm_caches()` (called at the start of `billing_thread`) modifies the code of `compute_fee()` at run time. It subtracts 0x80 from the high byte of the `call rate_for` displacement, turning `0xff` into `0x7f`, so the call jumps to the unmapped address `0x40027b60`.\nFix here: in fabnet, remove the code-patching loop in `warm_caches()` so nothing writes into `compute_fee()`. Module text is meant to be read-only and relocated only by the loader. If warming is really needed, do it with ordinary data.",
+ "error": null
+}

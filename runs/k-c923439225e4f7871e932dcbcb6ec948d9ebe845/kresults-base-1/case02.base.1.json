@@ -1,0 +1,63 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 30.3,
+ "tool_calls": 15,
+ "tools": [
+  "ToolSearch",
+  "load_core_dump",
+  "get_panic_info",
+  "get_dmesg",
+  "identify_address",
+  "identify_address",
+  "eval_expression",
+  "read_memory",
+  "read_memory",
+  "eval_expression",
+  "read_memory",
+  "lookup_symbol",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression"
+ ],
+ "commands": [],
+ "turns": 16,
+ "cost_usd": 0.1131124,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 16521,
+  "cache_read_input_tokens": 148924,
+  "output_tokens": 3210,
+  "output_tokens_details": {
+   "thinking_tokens": 876
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 16521,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1014,
+    "cache_read_input_tokens": 24559,
+    "cache_creation_input_tokens": 1128,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1128
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "fabnet's `handle_request` dereferenced a global pointer that was still NULL. The `strlen` call took the address of a field at offset 4 of that NULL pointer, so it faulted at address 4 and the kernel panicked.\n\n**Evidence**\n- The panic is a NULL pointer dereference at address 0x4 in `strlen`, hit by kworker/1:1 (pid 41). The workqueue line shows it was running `request_work_fn [fabnet]`.\n- The call path is `request_work_fn`, then `handle_request+0x1d` in fabnet, then `strlen(RDI=4)`.\n- I read the bytes of `handle_request` at 0xffffffffc01909b0. It does `call X; mov rbx,rax; mov rax,[rip+0x1e3c]; lea rdi,[rax+4]; call strlen`. The `mov` loads a global pointer in fabnet's data at 0xffffffffc0192800, and `rdi` becomes that pointer plus 4.\n- In the dump, that global is 0. So `strlen` was called on `NULL+4`, which looks like `strlen(global->name)` with a NULL `global`.\n- Only fabnet and contosoflt are loaded. fabplug is not loaded, and fabnet has no `module_use` dependency on it.\n- The oops happened at about 1.23 s, right after contosoflt was loaded at 1.18 s. `request_work_fn` was therefore already running during early init.\n\n**Confidence:** The NULL global and the missing check are confirmed from the dump. I couldn't read symbol names, so I did not confirm which module is supposed to set the pointer. My guess is fabplug, because it is our module and is not loaded. The faulting code is fabnet's, and contosoflt is not in the crash path.\n\nRoot cause: fabnet's `handle_request` (run from the `request_work_fn` work item) reads a module-global pointer at 0xffffffffc0192800 that is still NULL. It passes `ptr+4` to `strlen`, which faults at address 4. Nothing guarantees the pointer is set first. It is probably meant to be set by fabplug, which was never loaded, and the work item runs without waiting for it.\n\nFix here: in fabnet's `handle_request` and `request_work_fn`, check the pointer for NULL and return an error. Also don't queue or run the work until the pointer is registered. If fabplug is meant to set it, make fabnet depend on fabplug (a `symbol_get` or exported registration API) or load fabplug first.",
+ "error": null
+}
