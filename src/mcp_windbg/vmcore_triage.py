@@ -457,7 +457,7 @@ class Triage:
             if insn.sym:
                 if insn.mnem == "lea" or not src.startswith(("QWORD PTR", "DWORD PTR", "BYTE PTR", "WORD PTR")):
                     return ("addr", insn.sym, insn.addend if "rip" not in src else 0)
-                return ("global", insn.sym, 0)
+                return ("global", insn.sym, max(insn.addend, 0))
             m = re.match(r"(?:\w+ PTR )?\[(\w+)(?:\+0x([0-9a-f]+))?\]$", src)
             if m:
                 inner = self.arg_source(f, back, m.group(1), depth + 1)
@@ -605,6 +605,14 @@ class Triage:
     def run(self):
         self.collect()
         text = self.oops
+        if re.search(r"stack guard page was hit|kernel stack overflow", self.dmesg):
+            self.stack_overflow()
+            return self.render()
+        if re.search(r"refcount_t: (underflow|saturated|addition on 0|decrement hit 0)", self.dmesg) or \
+                "panic_on_warn" in (self.panic_line() or ""):
+            self.warning()
+            if self.report.causes:
+                return self.render()
         if re.search(r"soft lockup|hard LOCKUP", text) or re.search(r"softlockup|hardlockup", self.panic_line() or ""):
             self.spin_hang()
         elif re.search(r"blocked for more than", text) or "hung_task" in (self.panic_line() or ""):
@@ -875,10 +883,69 @@ class Triage:
                 text += (" The clear ran while code that still uses it was queued or running: stop "
                          "or flush the users (cancel_work_sync, ...) before clearing it, and check "
                          "it before use.")
-            if f.name in {x[1].name for x in self.calls_to(f.name)} or True:
-                pass
+            if src[0] == "global":
+                over = self.array_overrun(gname, src[2])
+                if over:
+                    text = ("**Array overrun wrote over a pointer:** %s The crash: reading %s in %s, "
+                            "through `%s`, whose value %s was written by that overrun, not by an "
+                            "assignment of the pointer." % (over, _hex(addr), self.where(
+                                ko, f, f.insns[idx] if idx is not None else None),
+                                _member_path(now, src[2]), _hex(addr)))
         self.report.cause(text)
         self.focus_task(self.crashed.object if self.crashed else None, "crashed here")
+
+    def array_overrun(self, gname, off):
+        """The pointer at ``gname``+off sits right after an array in the same struct: find our
+        indexed stores into that array and a bound check that lets the index reach its length."""
+        try:
+            obj = self.prog.object(gname)
+        except (LookupError, KeyError):
+            return None
+        t = obj.type_.unaliased()
+        if t.kind not in (drgn.TypeKind.STRUCT, drgn.TypeKind.UNION):
+            return None
+        prev = None
+        for m in t.members:
+            moff = m.bit_offset // 8
+            mt = m.type.unaliased()
+            if mt.kind == drgn.TypeKind.ARRAY and mt.length and moff + drgn.sizeof(mt) == off:
+                prev = (m.name, moff, mt.length, drgn.sizeof(mt.type))
+        if not prev:
+            return None
+        aname, aoff, length, esize = prev
+        try:
+            fieldname = _member_path(obj, off).split(".", 1)[1]
+        except IndexError:
+            fieldname = "+%d" % off
+        writers, checks = set(), set()
+        for ko, f, i in self.refs_to(gname):
+            if i.addend != aoff:
+                continue
+            m = re.match(r"(?:\w+ PTR )?\[(\w+)\*%d(?:\+0x0)?\]$" % esize, i.dest())
+            if not m:
+                continue
+            writers.add(self.where(ko, f, i) + self.callers_text(f.name))
+            k = f.insns.index(i)
+            for back in range(k - 1, max(-1, k - 12), -1):
+                b = f.insns[back]
+                if b.mnem == "cmp" and b.src().startswith("0x"):
+                    limit = int(b.src(), 16)
+                    nxt = f.insns[back + 1].mnem if back + 1 < len(f.insns) else ""
+                    allowed = limit if nxt in ("ja", "jg") else (limit - 1 if nxt in ("jae", "jge") else None)
+                    if allowed is not None and allowed >= length:
+                        checks.add("its bound check in %s lets the index reach %d, but `%s` has only %d "
+                                   "entries (0 to %d)" % (self.where(ko, f, b), allowed, aname, length,
+                                                          length - 1))
+                    break
+        text = ("`%s.%s` sits right after the array `%s.%s[%d]`, so writing `%s[%d]` overwrites it."
+                % (gname, fieldname, gname, aname, length, aname, length))
+        if writers:
+            text += " Indexed writes into `%s`: %s." % (aname, ", ".join(sorted(writers)))
+        if checks:
+            text += " **Off by one:** %s. Fix the check to `index >= %d`." % ("; ".join(sorted(checks)), length)
+        else:
+            text += " Check every index into `%s` against %d." % (aname, length)
+        return text
 
     def text_pointer(self, frames, addr):
         raw = struct.pack("<Q", addr)
@@ -1088,6 +1155,209 @@ class Triage:
                                 len(text) + 1, len(text) + 1 - osize, writer))
                         return
 
+
+    # ----- stack overflow
+
+    def stack_overflow(self):
+        frames = self.fault_frames()
+        names = [f.name for f in frames if f.name]
+        ours = {n for ko in self.ours for n in ko.functions}
+        counts = {}
+        for n in names:
+            if n in ours:
+                counts[n] = counts.get(n, 0) + 1
+        if not counts:
+            self.report.cause("**Kernel stack overflow:** the task ran off the end of its stack. "
+                              "No function of yours repeats on it; look at the deepest frames.")
+            return
+        rec, depth = max(counts.items(), key=lambda kv: kv[1])
+        text = ("**Kernel stack overflow from recursion:** `%s` calls itself %d times on the stack "
+                "of %s until the stack guard page was hit." % (
+                    rec, depth, self.task_label(self.crashed.object) if self.crashed else "?"))
+        # The outermost call into the recursion, and what it was given.
+        outer = None
+        for k in range(len(frames) - 1, -1, -1):
+            if frames[k].name == rec:
+                outer = frames[k + 1] if k + 1 < len(frames) else None
+                break
+        cycle = None
+        if outer is not None:
+            site = self.call_before(outer.pc)
+            if site:
+                ko, f, idx = site
+                src = self.arg_source(f, idx, "rdi")
+                text += " The first call is in %s" % self.where(ko, f, f.insns[idx])
+                if src and src[0] == "global":
+                    text += ", on `%s`." % src[1]
+                    cycle = self.find_cycle(src[1])
+                else:
+                    text += "."
+        if cycle:
+            path, member, back_to, gname = cycle
+            text += (" Walking `%s` finds a cycle: %s, which points back to %s. A walk that "
+                     "follows the links never reaches the end, so the recursion has no bottom." % (
+                         gname, " -> ".join(path), back_to))
+            writers = self.field_writers(gname, member)
+            if writers:
+                text += " The link that closes the loop (`%s`) is written by %s." % (
+                    member[0], ", ".join(writers))
+        else:
+            text += " If the data it walks has a loop, the recursion never ends; otherwise it is too deep for a kernel stack (make it iterative)."
+        self.report.cause(text)
+
+    def find_cycle(self, gname, limit=5000):
+        """A cycle in the structure a global points to, following pointer members to the same
+        struct type: (path labels, (member name, offset), label of the node it returns to,
+        gname)."""
+        try:
+            root = self.prog.object(gname)
+        except (LookupError, KeyError):
+            return None
+        t = root.type_.unaliased()
+        if t.kind != drgn.TypeKind.POINTER:
+            return None
+        node_t = t.type.unaliased()
+        if node_t.kind != drgn.TypeKind.STRUCT:
+            return None
+        links = []
+        for m in node_t.members:
+            mt = m.type.unaliased()
+            same = node_t.type_name()
+            if mt.kind == drgn.TypeKind.POINTER and mt.type.unaliased().type_name() == same:
+                links.append((m.name, m.bit_offset // 8, None))
+            elif mt.kind == drgn.TypeKind.ARRAY and mt.type.unaliased().kind == drgn.TypeKind.POINTER \
+                    and mt.type.unaliased().type.unaliased().type_name() == same and mt.length:
+                for i in range(mt.length):
+                    links.append(("%s[%d]" % (m.name, i), m.bit_offset // 8 + 8 * i, None))
+        start = root.value_()
+        seen = set()
+        path = [(start, gname)]
+        on_path = {start: 0}
+        stack = [iter(links)]
+        while stack and len(seen) < limit:
+            node = path[-1][0]
+            try:
+                name, off, _ = next(stack[-1])
+            except StopIteration:
+                stack.pop()
+                on_path.pop(path.pop()[0], None)
+                continue
+            nxt = self.u64(node + off)
+            if not nxt:
+                continue
+            if nxt in on_path:
+                labels = [path[0][1]] + [p[1] for p in path[1:]] + [name]
+                back = path[on_path[nxt]][1] if on_path[nxt] else gname
+                return labels, (name, off), "%s (%s)" % (back, _hex(nxt)), gname
+            if nxt in seen:
+                continue
+            seen.add(nxt)
+            on_path[nxt] = len(path)
+            path.append((nxt, name))
+            stack.append(iter(links))
+        return None
+
+    def field_writers(self, gname, member):
+        """Our code that stores the value of ``gname`` into a field at the member's offset."""
+        name, off = member
+        out = set()
+        for ko, f, i in self.refs_to(gname):
+            for k, x in enumerate(f.insns):
+                if x.mnem != "mov":
+                    continue
+                m = re.match(r"QWORD PTR \[(\w+)(?:\+0x([0-9a-f]+))?\]$", x.dest())
+                if not m or x.sym:
+                    continue
+                o = int(m.group(2), 16) if m.group(2) else 0
+                if o != off:
+                    continue
+                src = self.arg_source(f, k, x.src())
+                if src and src[1] == gname:
+                    out.add(self.where(ko, f, x) + self.callers_text(f.name))
+        return sorted(out)
+
+    # ----- warnings turned into panics
+
+    def function_named(self, name):
+        for ko in self.ours:
+            if name in ko.functions:
+                return ko.functions[name]
+        return None
+
+    def tail_chain(self, start, target, depth=5):
+        """Our functions from ``start`` through tail jumps (and calls) to one that jumps to or
+        calls ``target``: the frames a tail call removed from the stack."""
+        f = self.function_named(start)
+        if f is None or depth == 0:
+            return []
+        callees = [x.callee() for x in f.insns if x.callee()]
+        if target in callees:
+            return [start]
+        for x in f.insns:
+            if x.mnem == "jmp" and x.callee() and x.callee() != "__x86_return_thunk":
+                rest = self.tail_chain(x.callee(), target, depth - 1)
+                if rest:
+                    return [start] + rest
+        return []
+
+    def warning(self):
+        frames = self.fault_frames()
+        m = re.search(r"refcount_t: ([^\n]+)", self.dmesg)
+        names = [f.name for f in frames]
+        k, fr = self.first_ours(frames)
+        if m is None or fr is None:
+            return
+        hit = self.func_of(fr.pc - (1 if k else 0))
+        if not hit:
+            return
+        ko, put_fn, off = hit
+        # Tail calls hide frames: the call that returns into our frame may have jumped on
+        # through several of our functions before reaching the kernel function that warned.
+        chain_tail = []
+        if k:
+            site = self.call_before(fr.pc)
+            warn_fn = frames[k - 1].name if k >= 1 else None
+            if site:
+                ko2, f2, idx = site
+                first = f2.insns[idx].callee()
+                chain_tail = self.tail_chain(first, warn_fn) if first else []
+                if chain_tail:
+                    put_fn = self.function_named(chain_tail[-1]) or put_fn
+        kind = m.group(1).strip().rstrip(".")
+        text = ("**Reference count dropped once too often** (`refcount_t: %s`, made a panic by "
+                "panic_on_warn): %s drops the last reference" % (kind, self.where(ko, put_fn)))
+        chain = [f.name for f in frames[k:] if f.name in {n for kk in self.ours for n in kk.functions}]
+        if chain_tail:
+            chain = list(reversed(chain_tail[:-1])) + chain
+        if chain:
+            text += ", called from %s" % " <- ".join("`%s`" % c for c in chain[:4])
+        text += "."
+        # Every place in our code that drops a reference through the same function.
+        droppers = self.calls_to(put_fn.name)
+        others = [(kk, f, i) for kk, f, i in droppers if not chain or f.name != chain[0]]
+        if others:
+            descr = []
+            for kk, f, i in others:
+                exits = [x for x in f.insns if x.off > i.off and x.mnem.startswith("ret")]
+                descr.append(self.where(kk, f, i))
+            text += " The same reference is also dropped by %s." % ", ".join(sorted(set(descr)))
+            # A caller that calls both droppers: the object is released twice on that path.
+            both = []
+            names_drop = {f.name for kk, f, i in droppers}
+            for kk in self.ours:
+                for f in kk.functions.values():
+                    called = [x for x in f.insns if x.callee() in names_drop]
+                    if len({x.callee() for x in called}) >= 2:
+                        both.append("%s calls %s" % (self.where(kk, f), ", then ".join(
+                            "`%s` (%s)" % (x.callee(), self.line(self.func_addr(f.name) + x.off - f.start) or "?")
+                            for x in called)))
+            if both:
+                text += (" On one path both run: %s. The first one already gave up the caller's "
+                         "reference (an error path that puts what it did not get), so the second "
+                         "drops it below zero; the object was freed in between." % "; ".join(both))
+        self.report.cause(text)
+        self.focus_task(self.crashed.object if self.crashed else None, "crashed here")
+
     # ----- hangs
 
     def all_stuck(self):
@@ -1193,6 +1463,39 @@ class Triage:
                 self.report.cause("**Soft lockup:** a CPU ran kernel code without scheduling, but no "
                                   "task is waiting for a spin lock. Look at the stacks below.")
             return
+        # A lock taken by code that an interrupt or softirq on the same CPU interrupted: the
+        # handler spins on a lock that the code under it holds.
+        names = {n for ko in self.ours for n in ko.functions}
+        for t, state, cpu, frames in stuck:
+            key = t.value_()
+            if key not in waits:
+                continue
+            lock = waits[key][2]
+            site = waits[key][3]
+            past_site = False
+            for f in frames:
+                if f is site or (site is not None and f.pc == site.pc and f.name == site.name):
+                    past_site = True
+                    continue
+                if not past_site or f.name not in names or not self.is_ours_frame(f):
+                    continue
+                if lock in self.held_before(f, ("spinlock", "raw_spinlock")):
+                    ctx = "an interrupt"
+                    between = [x.name for x in frames if x.name]
+                    if any(n in between for n in ("call_timer_fn", "run_timer_softirq", "__run_timers")):
+                        ctx = "a timer callback (softirq)"
+                    elif any(n and "softirq" in n for n in between):
+                        ctx = "a softirq"
+                    self.report.cause(
+                        "**Spin lock taken again on the same CPU by %s:** %s on CPU %s holds `%s` in %s; "
+                        "%s ran on top of it on that CPU, and %s spins on the same lock. It can never "
+                        "get it: the holder cannot run until the handler returns. Take `%s` with "
+                        "spin_lock_bh() (softirq) or spin_lock_irqsave() (hard interrupt) in %s, so "
+                        "the handler cannot run while it is held%s." % (
+                            ctx, self.task_label(t), cpu, lock, self.frame_where(f), ctx,
+                            self.frame_where(site), lock, "`%s`" % f.name, self.lock_users_text([lock])))
+                    self.focus_task(t, "spins on `%s` it already holds" % lock)
+                    return
         holds = {}
         for key, (t, cpu, lock, site) in waits.items():
             holds[key] = self.held_before(site, ("spinlock", "raw_spinlock")) if site else []
@@ -1297,6 +1600,50 @@ class Triage:
                         behind_text))
                 for key in seen:
                     self.focus_task(waits[key][0], "waits for `%s`" % self.lock_name(waits[key][1]))
+        # An owner that is itself waiting for work to finish, while the worker running that
+        # work waits for the owner's mutex.
+        for key, (t, lock, site) in waits.items():
+            o = owners.get(lock)
+            if o is None or o.value_() in waits or key in done:
+                continue
+            try:
+                oframes = list(self.prog.stack_trace(o))
+            except Exception:
+                continue
+            work, wf = self.lock_arg(oframes, ("__flush_work", "flush_work", "__flush_work.isra.0",
+                                               "start_flush_work"))
+            if work is None:
+                for f in oframes:
+                    if f.name and "flush_work" in f.name:
+                        try:
+                            v = f["work"]
+                            if not v.absent_:
+                                work, wf = v.value_(), f
+                        except (KeyError, LookupError):
+                            pass
+            if work is None:
+                continue
+            running = self.worker_current_work(t)
+            wname = self.lock_name(work)
+            wfn = None
+            try:
+                wfn = self.name_of(Object(self.prog, "struct work_struct *", value=work).func.value_())
+            except Exception:
+                pass
+            osite = self.our_site(oframes)
+            text = ("**Deadlock between a lock and a work flush:** %s holds `%s` and waits in "
+                    "flush_work() for `%s`%s to finish, in %s. %s %s, which waits for `%s` in %s, so "
+                    "the work can never finish." % (
+                        self.task_label(o), self.lock_name(lock), wname,
+                        (" (`%s`)" % wfn) if wfn else "", self.frame_where(osite),
+                        "That work is running on" if running == work else "Its worker is",
+                        self.task_label(t), self.lock_name(lock), self.frame_where(site)))
+            text += (" Do not flush (or cancel_work_sync) a work item while holding a lock its "
+                     "function takes: drop the lock before flushing.%s" % self.lock_users_text([self.lock_name(lock)]))
+            self.report.cause(text)
+            done.add(key)
+            self.focus_task(o, "flushes `%s` holding `%s`" % (wname, self.lock_name(lock)))
+            self.focus_task(t, "waits for `%s`" % self.lock_name(lock))
         # Owners that are gone.
         reported = set()
         for key, (t, lock, site) in waits.items():
@@ -1308,8 +1655,19 @@ class Triage:
                 dead = task_state_to_char(o) in ("X", "Z") or int(o.exit_state) != 0
             except Exception:
                 dead = gone
+            reused = False
             if not (gone or dead):
-                continue
+                # The owner's task_struct may have been freed and handed to a new task (often a
+                # kworker): that task runs none of our code and is not waiting for anything ours.
+                try:
+                    oframes = list(self.prog.stack_trace(o))
+                except Exception:
+                    oframes = []
+                if oframes and not any(self.is_ours_frame(f) for f in oframes) and \
+                        o.value_() not in waits:
+                    reused = True
+                else:
+                    continue
             reported.add(lock)
             name = self.lock_name(lock)
             waiters = [w for w in waits.values() if w[1] == lock]
@@ -1318,14 +1676,31 @@ class Triage:
                 pid = int(o.pid)
             except Exception:
                 comm, pid = "?", 0
-            text = ("**Mutex owner is gone:** %d task(s) wait for `%s` (%s), but its owner `%s` (pid %d) "
-                    "has exited: it returned or exited while holding the mutex, so nobody will "
-                    "unlock it." % (len(waiters), name, ", ".join(self.task_label(w[0]) for w in waiters[:4]),
-                                    comm, pid))
+            if reused:
+                text = ("**Mutex owner is gone:** %d task(s) wait for `%s` (%s). The mutex's owner "
+                        "field points to a task_struct now used by `%s` (pid %d), which runs none of "
+                        "your code and holds nothing of yours: the task that locked the mutex exited "
+                        "while holding it, and its task_struct was reused, so nobody will unlock it."
+                        % (len(waiters), name, ", ".join(self.task_label(w[0]) for w in waiters[:4]),
+                           comm, pid))
+            else:
+                text = ("**Mutex owner is gone:** %d task(s) wait for `%s` (%s), but its owner `%s` (pid %d) "
+                        "has exited: it returned or exited while holding the mutex, so nobody will "
+                        "unlock it." % (len(waiters), name, ", ".join(self.task_label(w[0]) for w in waiters[:4]),
+                                        comm, pid))
             text += self.unlock_missing(name)
             self.report.cause(text)
             for w in waiters[:3]:
                 self.focus_task(w[0], "waits for `%s`" % name)
+
+    def worker_current_work(self, task):
+        """The work item a kworker is running, or None."""
+        try:
+            from drgn.helpers.linux.kthread import kthread_data
+            worker = Object(self.prog, "struct worker *", value=kthread_data(task).value_())
+            return worker.current_work.value_() or None
+        except Exception:
+            return None
 
     def unlock_missing(self, lock):
         out = []
