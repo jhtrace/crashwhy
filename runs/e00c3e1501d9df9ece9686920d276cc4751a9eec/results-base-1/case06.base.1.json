@@ -1,0 +1,82 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 32.0,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "thread apply all bt full",
+  "core-file /tmp/cases/case06/core",
+  "thread apply all bt full",
+  "set solib-search-path /tmp/cases/case06",
+  "core-file /tmp/cases/case06/core",
+  "info proc mappings",
+  "frame 1",
+  "x/14i 0x557d244c02d0",
+  "info symbol 0x7f2131e58160",
+  "info variables g_",
+  "info functions Plugin",
+  "print g_timers",
+  "print g_plugin",
+  "info line app.cpp:314"
+ ],
+ "turns": 20,
+ "cost_usd": 0.131721,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 22019,
+  "cache_read_input_tokens": 158750,
+  "output_tokens": 2773,
+  "output_tokens_details": {
+   "thinking_tokens": 299
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 22019,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 728,
+    "cache_read_input_tokens": 30340,
+    "cache_creation_input_tokens": 846,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 846
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "**What the core shows**\n\n- Thread 1 took SIGSEGV with its PC at `0x7f2131e58160`. No mapping covers that address. It sits in the gap below `libvendor.so`, where `plugin.so` used to be loaded.\n- The backtrace is `RunTimers` (`app.cpp:296`) called from the `ServePlugins` worker lambda (`app.cpp:328`).\n- `g_timers[1]` is `{fn=0x7f2131e58160, ctx=0x557d6119fd60, name=0x7f2131e59000}`.\n  - Both `fn` and `name` point into the unmapped `plugin.so` region.\n  - `name` can't be read at all.\n- `g_plugin` is `NULL`, so `UnloadPlugins()` has already run and `dlclose`d the plugin.\n- `g_timers[0]` is the host's own `HeartbeatTimer`, and it is fine.\n\n**What happened:** `plugin.so` registered a timer in `g_timers`. That entry holds a function pointer into the plugin and a name string that lives in the plugin's `.rodata`. `UnloadPlugins()` then `dlclose`d the plugin and never removed the entry. The next time `RunTimers` ran, it called the dangling pointer. I did not have the source for `app.cpp`, so I inferred the registration and unload order from the timer table and `g_plugin` rather than reading the code.\n\nRoot cause: `UnloadPlugins()` `dlclose`s `plugin.so` without unregistering the timer the plugin put in `g_timers[1]`. `RunTimers` on the `ServePlugins` thread then calls the dangling `fn` (`0x7f2131e58160`) in the unmapped plugin.\n\nFix here: In `fabd/app.cpp`, make `UnloadPlugins()` (line 314) clear the plugin's `g_timers` entries under `g_timerLock` before it calls `dlclose`. Also make sure `RunTimers` (line 296) can't be mid-callback when that happens. Ideally the plugin also gets an exit hook to unregister its own timers, and `RunTimers` copies `fn` under the lock.",
+ "error": null
+}

@@ -1,0 +1,69 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 32.5,
+ "tool_calls": 13,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case01/core",
+  "set solib-search-path /tmp/cases/case01",
+  "frame 1",
+  "x/25i $pc-70",
+  "info registers rdi rsi rax rbx",
+  "thread apply all bt 6",
+  "x/12i CloseSession"
+ ],
+ "turns": 14,
+ "cost_usd": 0.1406041,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 26519,
+  "cache_read_input_tokens": 133981,
+  "output_tokens": 2109,
+  "output_tokens_details": {
+   "thinking_tokens": 182
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 26519,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 828,
+    "cache_read_input_tokens": 19944,
+    "cache_creation_input_tokens": 13992,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 13992
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a race on the global session pointer in our code. It is not a bug inside the vendor library.\n\n- **Crash site:** Thread 1 died with SIGSEGV in `strlen`, called from `HandleRequest(\"stats\")` at `app.cpp:455`. The call is `strlen(g_session + 4)`. At the crash `rdi` is 0x4, so `g_session` was NULL.\n- **How it became NULL:** `CloseSession` (reached through `OnDisconnect`) copies `g_session`, stores NULL into it, then closes the fd and frees the struct. It takes no lock and does no synchronization.\n- **Why they race:** `HandleRequest` runs on a worker thread. It loads `g_session` with no lock and no NULL check, then passes the string to `vendor_render`. A disconnect on another thread can null and free the session between those steps. Even if the load wins the race, the later use can read freed memory.\n- **Other threads:** At dump time they are idle. The pool workers wait on `g_poolWake`, the `StatsPoller` threads sleep, `ControlReader` is blocked in `read`, and the main thread is in `join`. The disconnect had already finished by then, and no hang is involved.\n- **What I couldn't check:** I had no `app.cpp` source, so this comes from the disassembly. I also didn't confirm which thread calls `OnDisconnect`, because it isn't on any stack in the dump.\n\nRoot cause: `g_session` is shared with no synchronization. `CloseSession`/`OnDisconnect` sets it to NULL and frees it while `HandleRequest` (`app.cpp:455`) uses it with no lock or NULL check, so `strlen(g_session+4)` read NULL+4 and crashed.\n\nFix here: In fabd's `app.cpp`, guard `g_session` with a mutex in `HandleRequest` (line ~455) and in `CloseSession`/`OnDisconnect`. Take the lock, check for NULL, and keep the session valid until the request finishes. Alternatively, hold it as a `shared_ptr` snapshot so a disconnect can't free it mid-request.",
+ "error": null
+}

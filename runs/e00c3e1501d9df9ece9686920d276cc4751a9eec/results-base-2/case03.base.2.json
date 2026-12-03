@@ -1,0 +1,112 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 68.4,
+ "tool_calls": 34,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case03/core",
+  "set solib-search-path /tmp/cases/case03",
+  "frame 9",
+  "info locals",
+  "x/24gx 0x7f9b90000bc0-16",
+  "info symbol 0x7f9b90000bc0",
+  "x/12i 0x00005604711f0fbd-40",
+  "thread apply all bt 8",
+  "x/s 0x7f9b90000c10",
+  "info functions vendor",
+  "x/s 0x7f9b90000b70",
+  "x/30gx 0x7f9b90000b20",
+  "disassemble TrimCache",
+  "disassemble ServeHello",
+  "x/40i vendor_render",
+  "x/8gx &g_cache",
+  "info line app.cpp:136",
+  "find /b 0x5604711f0000, +0x6000, 'F','A','B','N','E','T'",
+  "info functions Serve|Hello|Render|Banner|Fill|Cache",
+  "info functions ^_Z",
+  "x/s &g_banner",
+  "info symbol 0x5604711f007e",
+  "disassemble 0x5604711efff0,0x5604711f00a0",
+  "disassemble 'ServeHello()'",
+  "info functions Hello",
+  "disassemble SendHello",
+  "list app.cpp:100,125",
+  "disassemble BuildFrame",
+  "x/8gx &g_frames"
+ ],
+ "turns": 35,
+ "cost_usd": 0.2561037,
+ "usage": {
+  "input_tokens": 34,
+  "cache_creation_input_tokens": 38560,
+  "cache_read_input_tokens": 456057,
+  "output_tokens": 5619,
+  "output_tokens_details": {
+   "thinking_tokens": 1363
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 38560,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1071,
+    "cache_read_input_tokens": 46785,
+    "cache_creation_input_tokens": 942,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 942
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap overflow in our own code. `free()` aborted with \"free(): invalid size\" in `TrimCache`, and the overflow was written earlier by `BuildFrame`.\n\n**Evidence**\n- The crashing thread (LWP 2806) is in `TrimCache()` at `app.cpp:120`. It calls `free()` on a `g_cache` entry, `0x7f9b90000bc0`. glibc aborts with SIGABRT because that chunk's size field is garbage.\n- The 8 bytes just before that block, at `0x\u2026bb8`, should hold the chunk size. They hold ASCII text instead, `\"=on ok\\0\\0\"`. That is the tail of `g_banner`: `\"FABNET/2.1 route=EU-WEST-3 stats=on build=2026.11.30-rc4 node=fab-07 tls=on ok\"`.\n- That text starts at `0x\u2026b70`, which is `g_frames[0]`. This buffer is a 0x50-byte chunk with 0x48 (72) usable bytes, and the banner is 78 characters plus a NUL.\n- `SendHello(int)` passes `g_frames[i]` and `g_banner` to `BuildFrame(char*, const char*)`. Its disassembly is a plain copy-until-NUL loop (`mov %dl,(%rdi,%rax)` \u2026 `test %dl,%dl; jne`), so it has no length limit.\n- The overflow runs about 7 bytes past the 72-byte buffer. It overwrites the size field of the next heap chunk, which is the `g_cache[0]` block.\n- `TrimCache` then frees that block, and the corrupted header triggers the abort.\n- I found nothing wrong in `libvendor.so`. `vendor_render` takes a size argument and checks it. The other threads are idle (pool workers waiting, stats pollers sleeping, the control reader blocked in `read`).\n\n**Why it started now:** the banner got longer (build `2026.11.30-rc4`, `tls=on`, `node=fab-07`), and it no longer fits the 72-byte frame buffers.\n\nRoot cause: `BuildFrame()` in `fabd` copies `g_banner` into the heap frame buffers `g_frames[]` with no length limit. The banner is now 79 bytes including the NUL and the buffers hold 72, so the copy overruns into the next chunk's malloc header. The later `free()` in `TrimCache` (`app.cpp:120`) aborts on that corrupted header.\n\nFix here: in `fabd` `app.cpp`, change `BuildFrame` (called from `SendHello`) to take the buffer size and copy with a bound, for example `snprintf` or `strlcpy`. Also allocate the `g_frames` buffers from `strlen(g_banner)+1` or a constant that is at least as large as the banner.",
+ "error": null
+}

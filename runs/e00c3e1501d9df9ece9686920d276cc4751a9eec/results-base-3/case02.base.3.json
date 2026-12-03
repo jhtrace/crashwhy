@@ -1,0 +1,85 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 57.4,
+ "tool_calls": 20,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case02/core",
+  "set solib-search-path /tmp/cases/case02",
+  "info sharedlibrary",
+  "bt 15",
+  "frame 1",
+  "x/6i 0x0000563f59452679-12",
+  "info proc mappings",
+  "disassemble /r ComputeFee",
+  "info symbol 0x563f59052650",
+  "info functions vendor",
+  "shell objdump -d --start-address=0x1670 --stop-address=0x1680 /tmp/cases/case02/fabd; ls /tmp/cases/case02; objdump -T /tmp/cases/case02/libvendor.so | head -20",
+  "shell objdump -d --start-address=0x5670 --stop-address=0x5680 /tmp/cases/case02/fabd; objdump -d /tmp/cases/case02/fabd | grep -B3 -A3 \"ComputeFee\" | head -50",
+  "shell objdump -d /tmp/cases/case02/fabd --start-address=0x5650 --stop-address=0x5670; objdump -d /tmp/cases/case02/plugin.so | grep -c . ; nm -D /tmp/cases/case02/plugin.so",
+  "x/24xb 0x563f59452660",
+  "dump binary memory /tmp/mem_text.bin 0x563f59450000 0x563f59453000",
+  "shell dd if=/tmp/cases/case02/fabd bs=4096 skip=3 count=3 2>/dev/null | cmp -l - /tmp/mem_text.bin | head; info threads"
+ ],
+ "turns": 21,
+ "cost_usd": 0.13832000000000003,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 17925,
+  "cache_read_input_tokens": 244440,
+  "output_tokens": 4212,
+  "output_tokens_details": {
+   "thinking_tokens": 983
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 17925,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1208,
+    "cache_read_input_tokens": 26720,
+    "cache_creation_input_tokens": 372,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 372
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a corrupted instruction in `fabd`'s code, not a logic bug in the source.\n\n**What the core shows**\n- Thread 1 died with SIGSEGV at `0x563f59052650`. That address isn't in any mapping and has no symbol.\n- The backtrace is `ComputeFee` (app.cpp:347), called from the `ServeBilling` lambda (app.cpp:371).\n- The first instruction of `ComputeFee` is `call RateFor`. In the core it is `e8 d7 ff bf ff`, which calls `0x563f59052650`.\n- The same instruction in `/tmp/cases/case02/fabd` on disk is `e8 d7 ff ff ff`, which calls `RateFor` at `0x5650`.\n- I dumped the core's read-only code segment (`0x563f59450000` to `0x563f59453000`) and compared it with the file. Exactly one byte differs: file offset `0x5677`, `0xff` in the file and `0xbf` in memory. That is a single flipped bit (`0x40`) in the call's displacement. It moves the call target by `-0x400000`, out of the mapped image.\n- The arguments are normal (`plan=0`, `units=10`). `RateFor` masks its argument with `& 3`, so plan 0 is valid and isn't the cause.\n- `libvendor.so` and libstdc++ are not involved. `libvendor.so` shows only `vendor_checksum` and `vendor_render`, neither of which is on the crashing path. `plugin.so` isn't mapped in the core.\n\n**What I couldn't determine**\n- The core doesn't say what changed that byte. The page is mapped read-only, so the likely causes are:\n  - a hardware or memory bit flip;\n  - a stray write by someone who called `mprotect` on the code page, or by a debugger, patcher or injector;\n  - a corrupted copy of the binary in memory.\n- The loaded binary is `/opt/fabd/fabd`, which I couldn't open. I compared against the copy next to the core, so I can't say whether the deployed file also differs.\n- The same bad call would crash every call to `ComputeFee` in this process, since each call goes through that instruction.\n\nRoot cause: One byte of `fabd`'s in-memory code was corrupted, a single-bit `0xff`\u2192`0xbf` flip in the `call RateFor` displacement at the start of `ComputeFee`. The call jumped to unmapped `0x563f59052650` and crashed. No source line in app.cpp is wrong.\n\nFix here: Check the deployed `/opt/fabd/fabd` against the build with a checksum, and redeploy it if it differs. Run memtest and check ECC/MCE logs on the host. Look for anything that writes into the text segment or makes it writable, such as `mprotect`/`dlopen` code in `plugin.so`, patchers or injectors. If it doesn't recur, treat it as a hardware fault.",
+ "error": null
+}

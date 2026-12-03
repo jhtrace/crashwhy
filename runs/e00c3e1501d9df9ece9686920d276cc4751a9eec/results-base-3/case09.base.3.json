@@ -1,0 +1,91 @@
+{
+ "case": "case09",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 53.3,
+ "tool_calls": 23,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case09/core",
+  "set solib-search-path /tmp/cases/case09",
+  "bt 15",
+  "info sharedlibrary",
+  "x/12i $pc-30",
+  "info registers rip rax rbx rcx rdx rsi rdi",
+  "frame 1",
+  "x/30i PumpRing+0",
+  "info proc mappings",
+  "x/2gx *(long*)&g_ring",
+  "info symbol 0x5579d6161000",
+  "x/4gx &g_ring",
+  "x/16gx 0x5579e30fde10",
+  "info symbol 0x5579d615f960",
+  "disassemble ServeRing",
+  "info functions ServeRing|Ring",
+  "thread apply all bt 6",
+  "disassemble _Z9ServeRingv",
+  "disassemble 0x5579d615b18c-200,0x5579d615b18c+60"
+ ],
+ "turns": 24,
+ "cost_usd": 0.200929,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 33745,
+  "cache_read_input_tokens": 269530,
+  "output_tokens": 3894,
+  "output_tokens_details": {
+   "thinking_tokens": 735
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 33745,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1111,
+    "cache_read_input_tokens": 39397,
+    "cache_creation_input_tokens": 3515,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3515
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free on the global ring buffer. It happens in thread 1, in `vendor_checksum` (`libvendor.so`), which `PumpRing` (`app.cpp:167`) calls. I did not find the line that frees the ring, so that part is inferred.\n\n- **Crash site:** `PumpRing` loads `g_ring` and passes its two fields, a data pointer and a length, to `vendor_checksum`. The checksum loop faults on `movzbl (%rdi)` at `rdi=0x5579d6161000`. That address is just past the end of fabd's last mapping, because the length is a huge garbage value.\n- **Bad contents:** `g_ring` points to a 16-byte heap chunk at `0x5579e30fde30`. It holds `{0x5579d615f960, 0xe8d611172a5eaca5}`.\n  - The first word is the vtable of `std::thread::_State_impl<... ServeRing()::{lambda()#3}>`, which is the state object of the pump thread itself.\n  - The second word is garbage, and `PumpRing` reads it as the length.\n- **What that means:** the chunk that held the ring descriptor was freed, and `new` then handed the same 16 bytes to the next `std::thread` state object. `g_ring` was never cleared or replaced, so `PumpRing` kept using it.\n- **Where it happens:** the disassembly shows `ServeRing` starting and joining several lambda threads in a row (`app.cpp:176`), then starting the pump thread. An earlier step in that sequence frees the ring while `g_ring` still points at it. I couldn't see the source, so I couldn't confirm which line does the free.\n- **Vendor library:** `vendor_checksum` is just doing what it was told. It has no bounds check and takes a raw pointer and length, so the fault is in our code, not theirs.\n\nRoot cause: `g_ring` in fabd (`app.cpp`, `ServeRing`/`PumpRing`) is freed while still published as a global, and its heap chunk is reused by a `std::thread` state object. `PumpRing` (`app.cpp:167`) then passes the stale pointer and garbage length to `vendor_checksum`, which reads past the end of the mapping and takes a SIGSEGV.\n\nFix here: in `app.cpp`, `ServeRing` and `PumpRing`, fix the ring's lifetime. Don't free it, or clear `g_ring`, until `PumpRing` has been joined. Better still, make `g_ring` a `shared_ptr` or an object with static storage, and have `PumpRing` take a local copy under a lock and check it is non-null and that its length is valid before calling `vendor_checksum`.",
+ "error": null
+}

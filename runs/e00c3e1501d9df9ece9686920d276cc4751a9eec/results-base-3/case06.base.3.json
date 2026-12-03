@@ -1,0 +1,83 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 41.8,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case06/core",
+  "set solib-search-path /tmp/cases/case06",
+  "info proc mappings",
+  "bt 15",
+  "x/6i $pc",
+  "info registers rsp rip rdi rsi",
+  "frame 1",
+  "list app.cpp:230,335",
+  "x/25i 0x0000557d244c02fd-70",
+  "info functions Plugin|Timer|plugin",
+  "x/24ga 0x557d244c41c0",
+  "info symbol 0x557d244c0335",
+  "info functions ^_Z|^[A-Za-z]",
+  "shell nm -D --defined-only /tmp/cases/case06/plugin.so; nm -D /tmp/cases/case06/fabd | grep -i -E \"dl|timer|plugin\"; strings /tmp/cases/case06/fabd | grep -i -E \"plugin|timer|unload\"",
+  "shell objdump -d --no-show-raw-insn /tmp/cases/case06/plugin.so | grep -A12 -E \"<plugin_(init|shutdown)>:\"; objdump -d --no-show-raw-insn /tmp/cases/case06/fabd | grep -A40 \"<_Z13UnloadPluginsv>:\" | grep -E \"call|>:\""
+ ],
+ "turns": 20,
+ "cost_usd": 0.13023200000000001,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 18405,
+  "cache_read_input_tokens": 215500,
+  "output_tokens": 3501,
+  "output_tokens_details": {
+   "thinking_tokens": 441
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 18405,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 989,
+    "cache_read_input_tokens": 26282,
+    "cache_creation_input_tokens": 1290,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1290
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call to a plugin timer callback after `plugin.so` had been unloaded.\n\n**What happened**\n- The crashing thread is a `ServePlugins` worker running `RunTimers()` (`app.cpp:296`). It jumped to `0x7f2131e58160`, which isn't mapped in the core. That address is where `plugin.so` used to sit: the mappings go from libgcc straight to `libvendor.so`, with no `plugin.so` in between. The fault is therefore SIGSEGV on an instruction fetch.\n- `RunTimers` walks the `g_timers` table (24-byte entries) and calls `fn(arg)` for each one. Entry 0 is the built-in `HeartbeatTimer`. A later entry still holds `fn=0x7f2131e58160` and `arg=0x557d6119fd60`.\n- That callback is `OnFlush`. `plugin_init` registers it with `RegisterTimer`, passing a `calloc`'d state block as the argument.\n- `plugin_shutdown` only does `free(g_state)` and sets it to NULL. It never calls `UnregisterTimer`.\n- `UnloadPlugins` calls `plugin_shutdown` and then `dlclose`, and it doesn't call `UnregisterTimer` either. The timer entry stays in `g_timers`, so the next `RunTimers` pass calls code that is no longer mapped. The argument would also be a freed pointer.\n- `RunTimers` copies `fn` and `arg` under `g_timerLock`, releases the lock, and only then calls `fn`. So even a correct unregister can race with a callback that is already in flight.\n\n**What to fix**\n- Call `UnregisterTimer` for the plugin's timer inside `plugin_shutdown`, or in `UnloadPlugins` before `dlclose`. Do this before freeing `g_state`.\n- Make `UnregisterTimer` wait for any callback that is currently running. You can do that by holding the lock, or a per-entry \"running\" flag, while the callback executes. Without this, unload can still race with `RunTimers`.\n\nI didn't open the `RunTimers` source because it wasn't available. The diagnosis comes from the disassembly, the `g_timers` contents, the memory map, and the `plugin_shutdown` and `UnloadPlugins` code.\n\nRoot cause: `plugin.so`'s `OnFlush` timer callback was registered with `RegisterTimer` but never unregistered. `plugin_shutdown` and `UnloadPlugins` freed the state and ran `dlclose` while `g_timers` still held it, so `RunTimers` called into unmapped memory.\nFix here: In `plugin.so`'s `plugin_shutdown`, and in `UnloadPlugins` in `fabd/app.cpp`, call `UnregisterTimer` before `dlclose` and before freeing the state. Make `UnregisterTimer` wait for any in-flight callback to finish.",
+ "error": null
+}
