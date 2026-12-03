@@ -1,0 +1,86 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 36.9,
+ "tool_calls": 21,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "sharedlibrary",
+  "frame 1",
+  "x/30i $pc-90",
+  "x/gx &g_session",
+  "x/16i CloseSession",
+  "thread apply all bt 8",
+  "info symbol OnDisconnect",
+  "info functions vendor|Vendor|Register|Disconnect",
+  "disassemble /s ControlReader",
+  "info symbol 0x562b3b2b3000",
+  "info functions .",
+  "info symbol 0x562b3b2b6128",
+  "info sharedlibrary",
+  "x/60i 0x00007f0c24e9e060"
+ ],
+ "turns": 22,
+ "cost_usd": 0.1946209,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 32972,
+  "cache_read_input_tokens": 308369,
+  "output_tokens": 3184,
+  "output_tokens_details": {
+   "thinking_tokens": 317
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 32972,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 942,
+    "cache_read_input_tokens": 39616,
+    "cache_creation_input_tokens": 2522,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2522
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-close race on the global `g_session` in our own `fabd` code. `libvendor.so` and the plugin are not involved.\n\n**What the core shows**\n- Thread 1 (a worker thread) died with SIGSEGV inside `strlen`, called from `HandleRequest(\"stats\")` at `app.cpp:455`.\n- In the disassembly, `HandleRequest` loads the global `g_session` and calls `strlen(g_session + 4)`, which is the session's name string. It does not check for NULL or take a lock.\n- In the core, `g_session` is `0x0`. `strlen` was therefore handed address `0x4`, which is unmapped.\n- `CloseSession()` (also reachable as `OnDisconnect()`) does this:\n  1. It copies `g_session` into a local.\n  2. It sets `g_session = NULL`.\n  3. It calls `close(session->fd)`.\n  4. It calls `free(session)`.\n- None of those steps hold a lock. A disconnect can run on another thread while a pool or request thread is in `HandleRequest`.\n- The `line` buffer in the crashed frame holds stack garbage.\n- No other thread was inside `CloseSession` when the core was taken. The other threads are idle pool workers, `StatsPoller` sleepers, `ControlReader` and `main` joining, so the closer had already finished. I couldn't see which thread called it.\n- Even if `HandleRequest` had loaded the pointer just before the NULL store, it would then read freed memory. That is a second symptom of the same race.\n- `libvendor.so` only contains `vendor_checksum`, a plain FNV hash, and nothing from it is on the crashing stack.\n\nRoot cause: `HandleRequest` (`app.cpp:455`) reads the global `g_session` and calls `strlen(g_session->name)` with no lock or NULL check. `CloseSession`/`OnDisconnect` can run on another thread, set `g_session = NULL` and free it, so `strlen` gets address 0x4 and segfaults.\n\nFix here: `app.cpp`, in `CloseSession`/`OnDisconnect` and `HandleRequest` (line 455). Guard `g_session` with a mutex, or hold it as a `shared_ptr`. `HandleRequest` should take a local copy under the lock, return early if it is NULL, and use only that copy. `CloseSession` should swap the pointer out under the same lock and free it only after in-flight requests have finished.",
+ "error": null
+}

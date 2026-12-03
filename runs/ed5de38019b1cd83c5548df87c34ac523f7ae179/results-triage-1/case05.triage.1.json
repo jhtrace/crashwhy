@@ -1,0 +1,61 @@
+{
+ "case": "case05",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 15.9,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "info source",
+  "list SendHello",
+  "disassemble /s SendHello",
+  "info symbol BuildFrame",
+  "disassemble /s BuildFrame"
+ ],
+ "turns": 8,
+ "cost_usd": 0.0608561,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 9142,
+  "cache_read_input_tokens": 88001,
+  "output_tokens": 1546,
+  "output_tokens_details": {
+   "thinking_tokens": 91
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 9142,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 827,
+    "cache_read_input_tokens": 17713,
+    "cache_creation_input_tokens": 595,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 595
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I read `BuildFrame`'s disassembly, and it confirms the triage. The function is an unbounded byte-copy loop, equivalent to `strcpy`, so I can write up the result.\n\n**What happened**\n- `fabd --role 1` aborted with SIGABRT. glibc reported `free(): invalid size` when `TrimCache` (app.cpp:120) freed the block at 0x7f0dec000bc0.\n- The size field in that block's header holds the ASCII bytes `\"n=on k\"` (0x6b6f206e6f3d). That is part of the text \"FABNET/2.1 route=EU-WEST-3 stats=on build=\u2026 ok\".\n- That text is `g_banner`, and it is 79 bytes with its NUL. The text starts at 0x7f0dec000b70, inside a block that holds only 0x48 (72) bytes. The copy ran past the end of the block and overwrote the next block's header.\n- `SendHello` (app.cpp:106) passes `g_banner` to `BuildFrame(char *dst, const char *src)` with `dst = g_frames[i]`.\n- `BuildFrame` (app.cpp:99-102) copies byte by byte until it reaches the NUL. It never checks the size of `dst`.\n- glibc only checks a block's header when the block is freed, so the abort happened later in `TrimCache`. `TrimCache` itself is not at fault, and `libvendor.so` is not involved.\n\nI did not have the source files, so this comes from the disassembly and the memory contents. I didn't find where `g_frames[i]` is allocated, but the 0x48-byte block size comes from the heap chunk header.\n\nRoot cause: `BuildFrame` in app.cpp (lines 99-102) copies `g_banner` into a `g_frames[i]` buffer with no size limit. The banner is 79 bytes and the buffer holds 72, so the copy overwrites the next heap block's header, and `free()` in `TrimCache` (app.cpp:120) aborts when it reaches that block.\n\nFix here: `BuildFrame` and `SendHello` in app.cpp (lines 99-106). Pass the buffer size to `BuildFrame` and copy at most that many bytes, with `snprintf` or `strlcpy` semantics. Also allocate the `g_frames` buffers at least `strlen(g_banner)+1` bytes, or make them a fixed constant larger than the banner.",
+ "error": null
+}

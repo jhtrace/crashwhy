@@ -1,0 +1,75 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 32.0,
+ "tool_calls": 15,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case08/",
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "frame 1",
+  "x/30i $pc-90",
+  "info registers rdi rsi rax rbx rdx",
+  "disassemble CloseSession",
+  "thread apply all bt 6",
+  "info symbol OnDisconnect",
+  "x/gx &g_session",
+  "disassemble ControlReader"
+ ],
+ "turns": 16,
+ "cost_usd": 0.1486665,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 26724,
+  "cache_read_input_tokens": 153205,
+  "output_tokens": 2641,
+  "output_tokens_details": {
+   "thinking_tokens": 326
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 26724,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1051,
+    "cache_read_input_tokens": 34340,
+    "cache_creation_input_tokens": 1551,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1551
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null-pointer dereference in `HandleRequest`. A disconnect had already freed the global session and set `g_session` to NULL.\n\n**What the core shows**\n- The crashing thread is thread 1, a worker thread. It was in `strlen` called from `HandleRequest(\"stats\")` at `app.cpp:455`.\n- `rdi` and `rax` are `0x4`. The code loads `g_session` and passes `g_session + 4` to `strlen`, which looks like `strlen(g_session->name)`. In the core `g_session` is `0x0`, so `strlen` read address 4.\n- `CloseSession()` (also reached through `OnDisconnect()`) copies `g_session` into a local, sets the global to `NULL`, closes `*fd`, then calls `free()` on the copy.\n- Nothing in the code I disassembled takes a lock or checks `g_session` before using it. I disassembled `HandleRequest`, `CloseSession`, `OnDisconnect` and `ControlReader`.\n\n**What I couldn't confirm**\n- I could not find which thread called `OnDisconnect`. It had already returned by the time of the dump, and no thread in the core was inside it.\n- The 20 other threads are idle: they are waiting in the pool, polling stats, or reading the control pipe. None of them is inside `CloseSession`.\n- The source file `/src/fabd/app.cpp` was not available, so I read the behavior from the disassembly.\n- `libvendor.so` has no debug symbols, so I could not tell whether it calls `OnDisconnect`. The crash is in our own code either way.\n\n**Why it crashes**\n- Pool threads run `HandleRequest` while a disconnect can tear down the session at the same time.\n- `g_session` is a bare global pointer with no lock, no reference count and no NULL check.\n- If `g_session` is read after the teardown, the result is NULL and `strlen` faults at address 4. If it is read just before, the code could use a freed session instead, which is a use-after-free.\n\nRoot cause: `g_session` is a plain global pointer. `CloseSession()` and `OnDisconnect()` null it and free it with no synchronization, while `HandleRequest` (`app.cpp:455`) reads `g_session->name` on a pool thread with no lock and no NULL check. A request that arrives after a disconnect passes `NULL+4` to `strlen` and crashes with SIGSEGV.\n\nFix here: in `fabd`'s `app.cpp`, protect `g_session` with a mutex, or hold it as a `std::shared_ptr` that each request copies. Have `HandleRequest` check for NULL and return an error. Make `CloseSession` swap the pointer out under the same lock, and free it only after in-flight requests have released it.",
+ "error": null
+}

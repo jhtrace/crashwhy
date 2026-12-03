@@ -1,0 +1,110 @@
+{
+ "case": "case04",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 58.6,
+ "tool_calls": 33,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "Bash",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case04/core",
+  "set solib-search-path /tmp/cases/case04",
+  "core-file /tmp/cases/case04/core",
+  "x/12i $pc-30",
+  "info registers",
+  "frame 1",
+  "list app.cpp:140,172",
+  "info symbol 0x55cc6fe26000",
+  "disassemble /s PumpRing",
+  "info proc mappings",
+  "x/2gx *(long*)0x55cc6fe250e8",
+  "x/8gx *(long*)0x55cc6fe250e8 - 0x20",
+  "info symbol 0x55cc6fe250e8",
+  "info symbol 0x55cc6fe24960",
+  "thread apply all bt 6",
+  "disassemble /s ServeRing",
+  "disassemble /s 'ServeRing()'",
+  "info line app.cpp:176",
+  "disassemble /s _Z9ServeRingv",
+  "thread 2",
+  "frame 5",
+  "disassemble /s",
+  "x/45i $pc-150",
+  "grep -n \"g_ring\\b\\|g_ring>\" /home/runner/.claude/projects/-tmp-tmp7ovdaqku/8e396517-a303-4d37-94f1-0dc0df8ebad4/tool-results/mcp-gdb-gdb_command-1796267663074-2vq8qi.txt | head -30; cd /tmp/cases/case04; ls; objdump -d --no-show-raw-insn fabd -C | grep -n \"g_ring>\" | head",
+  "info functions ServeRing",
+  "x/75i 0x55cc6fe1fe90",
+  "x/40i 0x55cc6fe20033",
+  "x/45i 0x55cc6fe21050"
+ ],
+ "turns": 34,
+ "cost_usd": 0.31679650000000004,
+ "usage": {
+  "input_tokens": 46,
+  "cache_creation_input_tokens": 47856,
+  "cache_read_input_tokens": 696905,
+  "output_tokens": 5559,
+  "output_tokens_details": {
+   "thinking_tokens": 1213
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 47856,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1101,
+    "cache_read_input_tokens": 54501,
+    "cache_creation_input_tokens": 2522,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2522
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free in our code, not a bug in `libvendor.so`. `PumpRing` reads `g_ring` after `ResetRing` has freed it.\n\n**What the core shows**\n- Thread 1 (LWP 2798) took SIGSEGV in `vendor_checksum+24`, at `movzbl (%rdi),%edx`. It was called from `PumpRing()` at `app.cpp:167`. `rdi` is `0x55cc6fe26000`, which is past the end of the mapped fabd image, and the length in `rsi` is a huge value.\n- `PumpRing` loads `g_ring`, then calls `vendor_checksum(g_ring->data, g_ring->len)`.\n- `g_ring` points to `0x55cc84a69e30`, a 0x20-byte heap chunk that has been freed and reused. It now holds `0x000055cc6fe24960`, the vtable of a `std::thread` `_State_impl` for the `ServeRing` lambda, followed by a garbage \"length\" of `0x2a28ce498aee9d57`.\n- So `vendor_checksum` was given a vtable pointer as its data and about 3e18 as its length. It ran off the end of the mapping, which is expected for that input.\n- `MapRing` mallocs a 24-byte `{data, len, ...}` struct, stores it in `g_ring`, and callocs the data buffer.\n- `ResetRing` frees `g_ring->data`. It then frees `g_ring` itself, and it never sets `g_ring = nullptr`. It is one of the `ServeRing` thread bodies, which `main` joins.\n- `PumpRing` runs in a separate thread and has no lock, no null check and no lifetime tie to the reset. It therefore read the dangling pointer after the free.\n\n**Fix:** protect `g_ring` with a mutex or `std::shared_ptr`, make `ResetRing` null `g_ring` under the lock, and have `PumpRing` check for null and hold the lock while it calls `vendor_checksum`.\n\nRoot cause: `ResetRing` in fabd's `app.cpp` frees the ring struct and its buffer but leaves the global `g_ring` pointing at the freed memory. Meanwhile the `PumpRing` thread (`app.cpp:167`) still reads `g_ring->data` and `->len` with no synchronization. The freed chunk was reused by a `std::thread` state object, so `vendor_checksum` got a vtable pointer and a garbage length and ran off the mapping. `libvendor.so` is not at fault.\n\nFix here: `ResetRing` and `PumpRing` in fabd `app.cpp` (around lines 150\u2013168). Guard `g_ring` with a mutex, set `g_ring = nullptr` after freeing, and have `PumpRing` skip the call when it is null. Alternatively, stop or join the `PumpRing` thread before `ResetRing` frees the ring.",
+ "error": null
+}

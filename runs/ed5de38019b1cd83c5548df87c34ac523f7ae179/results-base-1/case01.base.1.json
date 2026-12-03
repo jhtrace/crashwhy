@@ -1,0 +1,76 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 32.9,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case01/core",
+  "set solib-search-path /tmp/cases/case01",
+  "ls /tmp/cases/case01",
+  "frame 1",
+  "info sharedlibrary",
+  "info proc mappings",
+  "disassemble /s RunTimers",
+  "info symbol 0x7fa356864160",
+  "info functions Plugin|Unload|Load|Timer",
+  "x/18gx 0x55bc9e78c1c0",
+  "thread apply all bt 6"
+ ],
+ "turns": 17,
+ "cost_usd": 0.16371940000000001,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 30381,
+  "cache_read_input_tokens": 157214,
+  "output_tokens": 2643,
+  "output_tokens_details": {
+   "thinking_tokens": 451
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 30381,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 995,
+    "cache_read_input_tokens": 23631,
+    "cache_creation_input_tokens": 14167,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 14167
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm wrapping up. The crashing thread's program counter is in unmapped memory, and I've checked it against the timer table.\n\n**What the dump shows**\n- The crash is SIGSEGV in thread 1, which is the timer thread started by `ServePlugins` (`app.cpp:328`).\n- The faulting PC, `0x7fa356864160`, is not in any mapping. `info symbol` finds nothing there. `plugin.so` is also missing from the library list and the memory map. Only `libvendor.so` and the system libraries are loaded.\n- In `RunTimers` (`app.cpp:296`), the loop takes `g_timerLock` and copies a timer's function pointer and argument. It releases the lock and then calls `fn(arg)`.\n- The `g_timers` table (`0x55bc9e78c1c0`) has a second entry whose function pointer is exactly `0x7fa356864160`. That address lies in the gap where `plugin.so` used to be mapped.\n- So `plugin.so` was unloaded (`dlclose`) while a timer it had registered was still in `g_timers`. The timer thread then jumped into the unmapped code.\n- The lock does not help here. The pointer is copied under the lock but called after the unlock, so the plugin can be unloaded between the copy and the call.\n- `libvendor.so` is not involved. It is mapped and none of its code is on the crashing stack.\n\nRoot cause: `plugin.so` was unloaded while its timer callback was still registered in `fabd`'s `g_timers` table. `RunTimers` then called the stale function pointer (`0x7fa356864160`) in memory that was no longer mapped.\n\nFix here: In `fabd`'s plugin unload path (`ServePlugins`, `app.cpp`), remove all of a plugin's timers from `g_timers` before the `dlclose`. Do that removal under `g_timerLock`. Also make `RunTimers` hold off unloading while a callback runs, or refcount the plugin around the call, because it currently invokes the callback after releasing the lock. `plugin.so` should also cancel its own timers in its shutdown hook.",
+ "error": null
+}

@@ -1,0 +1,59 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 15.7,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "print g_timers",
+  "list app.cpp:265,335",
+  "info sharedlibrary",
+  "info proc mappings"
+ ],
+ "turns": 7,
+ "cost_usd": 0.0681187,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 11932,
+  "cache_read_input_tokens": 67567,
+  "output_tokens": 1361,
+  "output_tokens_details": {
+   "thinking_tokens": 171
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 11932,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 740,
+    "cache_read_input_tokens": 16701,
+    "cache_creation_input_tokens": 2648,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2648
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "fabd crashed with SIGSEGV in the timer thread. It called a timer callback that lives in `plugin.so`, and that library had already been unloaded.\n\n- **Crash site:** thread 1 faulted at `0x7fa356864160`, called from `RunTimers (app.cpp:296)`. That address is in no loaded module. The mappings have no `plugin.so` any more, and `info sharedlibrary` doesn't list it either.\n- **Stale entry:** `g_timers[1]` still holds `fn=0x7fa356864160`, `ctx=0x55bcd7e80d60` and `name=0x7fa356865000`. The `name` pointer is unreadable too, so it pointed into the same unmapped library. `g_timers[0]` is fabd's own `HeartbeatTimer` and is fine.\n- **Cause:** the plugin registered a timer through `RegisterTimer` (app.cpp:272). `UnloadPlugins` (app.cpp:318) later called `dlclose()` on the plugin, and nothing removed the timer first. `UnregisterTimer` (app.cpp:283) was never called for it. The next `RunTimers` pass (app.cpp:290\u2013296) jumped into the freed code.\n- **What I didn't check:** I couldn't read `app.cpp` (the source isn't on this machine), so I didn't confirm the registering call in the plugin's init code.\n\nRoot cause: `plugin.so` registered a timer callback (and name string) in fabd's `g_timers` and was `dlclose()`d without unregistering it. `RunTimers` (app.cpp:296) then called into the unmapped library.\n\nFix here: unregister the plugin's timers with `UnregisterTimer` in the plugin's shutdown path before `UnloadPlugins` (app.cpp:318) calls `dlclose()`. It would also help to make `UnloadPlugins` stop or lock out `RunTimers` while it unloads.",
+ "error": null
+}
