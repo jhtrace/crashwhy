@@ -1,0 +1,53 @@
+{
+ "case": "case18",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 47.2,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 6,
+ "cost_usd": 0.12669940000000002,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 21238,
+  "cache_read_input_tokens": 87194,
+  "output_tokens": 3300,
+  "output_tokens_details": {
+   "thinking_tokens": 1504
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 21238,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1876,
+    "cache_read_input_tokens": 19217,
+    "cache_creation_input_tokens": 11188,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 11188
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm checking the warning at scan.c:1797 against the dumped state of the new BSS entry. That's enough to name the cause.\n\n**What the dump shows**\n- panic_on_warn turned a `WARN` in the inlined `cfg80211_combine_bsses()` into a panic. It was called from `__cfg80211_bss_update()` at scan.c:1797 for a new beacon (`found == NULL`). The path was `cfg80211_inform_bss_frame_data`, called from mac80211 RX in softirq context, with a hwsim-injected frame.\n- The new entry `new` (0xffff888011b8a800) has `list = {NULL, NULL}`, so it isn't yet in `rdev->bss_list`. It has `hidden_beacon_bss = NULL`, `proberesp_ies = NULL` and `refcount = 3`.\n- Its `hidden_list` is not empty. Both `next` and `prev` are 0xffff8880121fb410, which is the `hidden_list` member of another BSS. `rdev->bss_list.next` is 0xffff8880121fb400, so that entry is the first BSS already on the list.\n- A fresh entry should have an empty, self-pointing `hidden_list`. This one is already linked into an existing BSS's hidden list, even though it isn't on `bss_list` and isn't marked hidden (`hidden_beacon_bss == NULL`).\n- `n_entries=2` and `bss_entries=3`. A BSS with the same BSSID 50:50:50:50:50:50 is probably already present.\n\nI couldn't read the source, because no scan.c was available on the machine. I inferred the check from the stack's line numbers and the dumped structure state. I'm confident about the state of `new` but less sure which exact condition line 1797 tests.\n\nRoot cause: in `__cfg80211_bss_update()`, the `!found` path (new BSS) reaches `cfg80211_combine_bsses()` with `new->hidden_list` already non-empty and linked into another BSS's `hidden_list`. It has no hidden-SSID relationship (`hidden_beacon_bss == NULL`, no probe-response IEs) and isn't on `bss_list`. The WARN catches this inconsistent list state, and panic_on_warn then panics the machine. The cause is that the hidden-BSS linking (the `list_add(&new->hidden_list, ...)` / `hidden_beacon_bss` assignment) runs for the new entry, or `INIT_LIST_HEAD(&new->hidden_list)` is skipped or reordered, before the combine step.\n\nFix here: net/wireless/scan.c, in `__cfg80211_bss_update()`'s `!found` branch, around line 1797 and the `cfg80211_combine_bsses()` call. Make sure `INIT_LIST_HEAD(&new->hidden_list)` and `INIT_LIST_HEAD(&new->pub.nontrans_list)` run before any `list_add` onto a hidden list. Only link `new` into a hidden BSS's list when `hidden_beacon_bss` is set. Don't call `cfg80211_combine_bsses()` for an entry whose `hidden_list` is already populated.",
+ "error": null
+}

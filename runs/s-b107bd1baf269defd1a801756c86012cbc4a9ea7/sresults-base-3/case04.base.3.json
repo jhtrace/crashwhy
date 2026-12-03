@@ -1,0 +1,73 @@
+{
+ "case": "case04",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 111.3,
+ "tool_calls": 25,
+ "tools": [
+  "ToolSearch",
+  "load_core_dump",
+  "get_panic_info",
+  "get_dmesg",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "get_source_location",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression"
+ ],
+ "commands": [],
+ "turns": 26,
+ "cost_usd": 0.30711740000000004,
+ "usage": {
+  "input_tokens": 50,
+  "cache_creation_input_tokens": 36242,
+  "cache_read_input_tokens": 664894,
+  "output_tokens": 9556,
+  "output_tokens_details": {
+   "thinking_tokens": 4644
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 36242,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2296,
+    "cache_read_input_tokens": 43196,
+    "cache_creation_input_tokens": 2212,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2212
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The kernel hit a deliberate `BUG_ON` in `sock_sendmsg_nosec` (net/socket.c:778) because `packet_sendmsg` returned -529. That is `-EIOCBQUEUED`, and the BUG_ON treats it as a value no sync `sendmsg` may return. I traced the value to a field in the user-writable TX ring. I didn't have the C source, so that step comes from disassembling vmlinux, not from reading `af_packet.c`.\n\n**Crash:**\n- A task named `repro` (PID 371) called `write()` on an `AF_PACKET` socket. The stack is `sock_write_iter` \u2192 `__sock_sendmsg` \u2192 `sock_sendmsg_nosec`, and the socket's ops are `packet_ops`, so the call went to `packet_sendmsg`.\n- The panic registers show `RAX = RBP = 0xfffffdef`, which is -529, the value that tripped the BUG_ON.\n\n**Where -529 came from:**\n- `packet_sendmsg` has `tpacket_snd` and `packet_snd` inlined, and none of its code constructs -529 itself.\n- In `tpacket_snd`, the error path is `err = tp_len`, near af_packet.c:2892 in the disassembly. `tp_len` is an `int`.\n- I read `tp_len` from the TX ring frame header with `mov 0x4(%r14)`/`0x8(%r14)`. That header sits in memory mapped to userspace.\n- The repro wrote `tp_len = 0xfffffdef` into that header. The only size check, in `tpacket_fill_skb`, is `tp_len > size_max`. As a signed compare, a negative value passes it.\n- The later `tp_len < 0` check then treats the value as an error code. `tpacket_snd` returns it, and `sock_sendmsg_nosec` hits the BUG_ON.\n\nI didn't recover the dead `packet_sendmsg` stack frame, so the `tp_len` value itself isn't confirmed from memory. The evidence is the disassembly plus RAX = -529 and the user-mapped fault address (CR2 `0x200000000200`).\n\nRoot cause: `tpacket_snd`/`tpacket_fill_skb` in net/packet/af_packet.c take `tp_len` from the user-writable TX ring header as a signed `int`. The range check misses negative values, so the code returns the user's value as the `sendmsg` error. A value of -529 (-EIOCBQUEUED) then triggers `BUG_ON(ret == -EIOCBQUEUED)` in `sock_sendmsg_nosec`.\n\nFix here: in `tpacket_fill_skb()` in net/packet/af_packet.c, reject a bad length right after reading `tp_len` from `ph.h1`, `h2` or `h3`. Use `if (unlikely(tp_len < 0 || tp_len > size_max)) return -EMSGSIZE;`, or read it as unsigned. Also make the `tp_len < 0` error path in `tpacket_snd` (`err = tp_len`) return a fixed errno such as -EINVAL, not the raw ring value.",
+ "error": null
+}

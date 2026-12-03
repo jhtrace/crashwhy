@@ -1,0 +1,58 @@
+{
+ "case": "case18",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 83.7,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 11,
+ "cost_usd": 0.2395603,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 31629,
+  "cache_read_input_tokens": 257163,
+  "output_tokens": 8728,
+  "output_tokens_details": {
+   "thinking_tokens": 5112
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 31629,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1926,
+    "cache_read_input_tokens": 37547,
+    "cache_creation_input_tokens": 3248,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3248
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The WARN is a `WARN_ON(!list_empty(&bss->hidden_list))` check in `cfg80211_combine_bsses`, at net/wireless/scan.c:1797. It fires because the BSS list is in a state the code doesn't expect, and `panic_on_warn` turns it into a panic. I had no source tree, so I mapped the check from the line table and disassembly of `cfg80211.ko`. The reasoning about which earlier code created the bad state is inferred from the dump, not read from source.\n\n**What the dump shows**\n- `repro` (pid 378) was in softirq RX. The path was mac80211 \u2192 `cfg80211_inform_bss_frame_data` \u2192 `__cfg80211_bss_update` \u2192 `cfg80211_combine_bsses`.\n- The new entry is a beacon-only BSS at `0xffff888011b8a800`. It has `beacon_ies` set, no `proberesp_ies`, and a zero-length SSID, so it is a hidden-SSID beacon. Its BSSID is 50:50:50:50:50:50.\n- `rdev->bss_list` already holds three entries with that BSSID and channel:\n  - **A (`0xffff8880121fb400`)** has a non-zero SSID and already has `beacon_ies`. Earlier in the same loop it was combined with the new BSS: its `hidden_beacon_bss` points at the new entry and its `beacon_ies` is now the new entry's.\n  - **B (`0xffff88801197fc00`)** has no `beacon_ies`, a zeroed 6-byte SSID, and `hidden_beacon_bss == NULL`. Its `hidden_list` is non-empty, because it is the parent of C.\n  - **C (`0xffff888011fca400`)** also has no `beacon_ies` and a zeroed SSID. Its `hidden_beacon_bss` points at B (`0x\u2026fc68`), so B is acting as C's \"hidden beacon\" parent.\n- B is a probe-response-only entry, so it has no beacon. It still serves as the parent of the hidden group, and C hangs off it.\n- When the new beacon arrives, the combine loop reaches B. B has no `beacon_ies` and a matching SSID, so it passes the earlier filters. Its non-empty `hidden_list` then trips the `WARN_ON`.\n\n**Why the state is bad**\nA hidden-SSID group should have a parent that has a beacon, with only probe-response entries as children. Here a probe-response-only entry (B) became the parent, and the beacon-less probe response C was linked under it. The code that links a new probe-response BSS to a \"hidden\" BSS in `__cfg80211_bss_update` (the `rb_find_bss` lookup with `BSS_CMP_HIDE_ZLEN`/`BSS_CMP_HIDE_NUL`, and `cmp_hidden_bss`) chose a parent that has no `beacon_ies`. That is the step I'd check first.\n\nRoot cause: In our cfg80211 `scan.c`, a probe-response-only BSS with a zeroed SSID (C) was linked as a hidden child of another probe-response-only BSS (B) that has no beacon. When the real hidden-SSID beacon arrived, `cfg80211_combine_bsses` found B with a non-empty `hidden_list`. That hit `WARN_ON(!list_empty(&bss->hidden_list))` at scan.c:1797, and `panic_on_warn` panicked the machine.\n\nFix here: Fix the hidden-BSS parent lookup in `__cfg80211_bss_update` and `cmp_hidden_bss` (net/wireless/scan.c). It must only pick a parent that has `beacon_ies` and no `hidden_beacon_bss`. Also make the loop in `cfg80211_combine_bsses` (scan.c:1795\u20131797) skip such entries, using `continue` rather than a `WARN_ON` that is reachable from received frames.",
+ "error": null
+}

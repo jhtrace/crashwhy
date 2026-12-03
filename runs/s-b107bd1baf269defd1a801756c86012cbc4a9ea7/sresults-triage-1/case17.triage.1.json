@@ -1,0 +1,51 @@
+{
+ "case": "case17",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 25.1,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 4,
+ "cost_usd": 0.05326790000000001,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 7279,
+  "cache_read_input_tokens": 52619,
+  "output_tokens": 1887,
+  "output_tokens_details": {
+   "thinking_tokens": 660
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 7279,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1512,
+    "cache_read_input_tokens": 16077,
+    "cache_creation_input_tokens": 368,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 368
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a deliberate `WARN_ON_ONCE` that fired. `panic_on_warn` was set, so the warning panicked the machine. I couldn't read `tdls.c`, because the source isn't on this machine. The code described below is my reading of the dump plus what I remember of upstream mac80211.\n\n**Evidence from the dump**\n- The panic happened in task `repro` (pid 381) at `net/mac80211/tdls.c:615`, inside `ieee80211_tdls_add_setup_cfm_ies`.\n- The call chain is a netlink request: nl80211 (`cfg80211`) \u2192 `ieee80211_tdls_prep_mgmt_packet` (tdls.c:1057) \u2192 `ieee80211_tdls_build_mgmt_packet_data` \u2192 `ieee80211_tdls_add_ies` \u2192 `ieee80211_tdls_add_setup_cfm_ies`.\n- Values captured at the check: `action_code=2`, `initiator=True`, `sta=NULL`. Action code 2 is TDLS Setup Confirm.\n- From memory of upstream, the check at that line is `WARN_ON_ONCE(!sta)`, right after `sta = sta_info_get(sdata, peer)`. The dump's `sta=NULL` matches that.\n\n**What happened**\n- A user-space request (`TDLS_MGMT` with a Setup Confirm action) named a peer MAC that has no station entry on the interface.\n- Setup Confirm only makes sense after the peer has been added.\n- The mac80211 TDLS path doesn't check that the peer exists before building the frame. The unknown peer is treated as an internal bug rather than bad input, and the `WARN` fires.\n\nRoot cause: In `ieee80211_tdls_add_setup_cfm_ies` (net/mac80211/tdls.c:615), `sta_info_get()` returns NULL for a TDLS Setup Confirm sent to a peer with no station entry, and a `WARN_ON_ONCE(!sta)` fires on that user-controllable condition. With `panic_on_warn` set, this panics the machine.\n\nFix here: Reject the request before building the frame. In `ieee80211_tdls_prep_mgmt_packet` / `ieee80211_tdls_mgmt` (tdls.c, around line 1057), look up the peer station for Setup Confirm (and the other non-discovery actions). Return `-ENOLINK` or `-ENOENT` if it's missing. Also make `ieee80211_tdls_add_setup_cfm_ies` return an error quietly instead of using `WARN_ON_ONCE` on a condition user space can trigger.",
+ "error": null
+}

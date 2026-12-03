@@ -1,0 +1,56 @@
+{
+ "case": "case17",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 27.2,
+ "tool_calls": 8,
+ "tools": [
+  "ToolSearch",
+  "load_core_dump",
+  "get_panic_info",
+  "get_dmesg",
+  "eval_expression",
+  "get_source_location",
+  "eval_expression",
+  "eval_expression"
+ ],
+ "commands": [],
+ "turns": 9,
+ "cost_usd": 0.09586249999999999,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 15550,
+  "cache_read_input_tokens": 125005,
+  "output_tokens": 2113,
+  "output_tokens_details": {
+   "thinking_tokens": 401
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15550,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1105,
+    "cache_read_input_tokens": 23680,
+    "cache_creation_input_tokens": 1036,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1036
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The panic comes from a `WARN` in our mac80211 module, and `panic_on_warn` turned it into a panic. The `WARN` fires on input from userspace.\n\n- **Crash:** `Kernel panic - not syncing: kernel: panic_on_warn set ...` in task `repro` (PID 381).\n- **The warning:** `WARNING: net/mac80211/tdls.c:615 at ieee80211_tdls_build_mgmt_packet_data+0x3153 [mac80211]`. The trap is a `ud2` at that offset.\n- **Call path:** `sendmsg` \u2192 netlink \u2192 `nl80211_tdls_mgmt` (cfg80211) \u2192 `ieee80211_tdls_prep_mgmt_packet` \u2192 `ieee80211_tdls_build_mgmt_packet_data` \u2192 `WARN` \u2192 `__warn` \u2192 `check_panic_on_warn` \u2192 `panic`. The panic notifier is `pvpanic`.\n- **Trigger:** the `NL80211_CMD_TDLS_MGMT` request came straight from a user process. It fired in `ieee80211_tdls_build_mgmt_packet_data`, which is the function that builds the frame for the request's `action_code`.\n\nI couldn't resolve the source line from the dump, because the module's debug info didn't load. I'm inferring from the line number and the call path that line 615 is the unsupported or unexpected `action_code` branch. I haven't confirmed that against the source.\n\nRoot cause: `ieee80211_tdls_build_mgmt_packet_data` (`net/mac80211/tdls.c:615`) hits a `WARN` on a case that a user-supplied `NL80211_CMD_TDLS_MGMT` request can reach. The request's `action_code` and related fields aren't validated first, so a normal unprivileged-input error path becomes a kernel warning. With `panic_on_warn` set, that warning panics the machine.\n\nFix here: `net/mac80211/tdls.c`, around line 615 in `ieee80211_tdls_build_mgmt_packet_data`. Replace the `WARN`/`WARN_ON` with a plain `return -EINVAL` (or `-EOPNOTSUPP`) on the unsupported-input branch. Also validate `action_code` and the TDLS state at the top of `ieee80211_tdls_mgmt` / `ieee80211_tdls_prep_mgmt_packet`, so bad requests are rejected before the frame is built.",
+ "error": null
+}

@@ -1,0 +1,85 @@
+{
+ "case": "case04",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 194.7,
+ "tool_calls": 35,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "Bash",
+  "run_drgn_command",
+  "run_drgn_command",
+  "open_core_dump",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command"
+ ],
+ "commands": [
+  "cd /tmp/kcases/case04; ls; grep -rn \"EIOCBQUEUED\\|529\" --include=af_packet.c . 2>/dev/null | head; find / -name af_packet.c 2>/dev/null | head -2"
+ ],
+ "turns": 36,
+ "cost_usd": 0.5794309,
+ "usage": {
+  "input_tokens": 74,
+  "cache_creation_input_tokens": 69157,
+  "cache_read_input_tokens": 1263549,
+  "output_tokens": 17630,
+  "output_tokens_details": {
+   "thinking_tokens": 8668
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 69157,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2981,
+    "cache_read_input_tokens": 77795,
+    "cache_creation_input_tokens": 529,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 529
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The kernel hit `BUG_ON(ret == -EIOCBQUEUED)` in `sock_sendmsg_nosec` (net/socket.c:778). `packet_sendmsg` returned -529 (-EIOCBQUEUED) because it passed a user-controlled frame length back as an error code. I traced this through disassembly rather than source, so the exact line numbers are approximate.\n\n**What the dump shows**\n- The crashing task is `repro` (pid 371). It called `write()` on an AF_PACKET `SOCK_RAW` socket. The socket's `ops` is `packet_ops`, so `packet_sendmsg` ran, which inlines `tpacket_snd`.\n- The socket is bound to `lo` with a TPACKET_V1 TX ring: 4 blocks, frame size 2048, `tp_hdrlen` 52. It has `sk_err` = 0.\n- In `sock_sendmsg_nosec`, `ret` is -529 (0xfffffdef), which is -EIOCBQUEUED. That is exactly what the BUG check rejects.\n- The first TX frame header in the ring has `tp_status` = 4 (TP_STATUS_WRONG_FORMAT) and `tp_len` = 0xfffffdef, which is -529 as an int. Userspace wrote that value into the shared ring, and the kernel set the status to WRONG_FORMAT.\n- No instruction in `packet_sendmsg` loads the constant -529 or 0x211. The value therefore comes from the frame's `tp_len`, not from a kernel error constant.\n- The other negative returns I checked don't produce it. The wait-timeout path gives -ETIMEDOUT (-110) or -ERESTARTSYS (-512), and `packet_xmit` / `loopback_xmit` don't return it.\n\n**How it happens**\n1. `tpacket_snd` reads `ph.h1->tp_len` as a signed `int` from the mmapped ring, which userspace controls.\n2. `tpacket_parse_header` hands that value back and the `tp_len < 0` check treats it as an error code.\n3. The `tpacket_error` path sets WRONG_FORMAT and does `err = tp_len`, so the socket write returns the user-supplied -529.\n4. A value that happens to equal -EIOCBQUEUED hits the BUG_ON and panics the machine. Any unprivileged-looking ring contents can therefore trigger the panic.\n\nRoot cause: `tpacket_snd` in net/packet/af_packet.c returns the unvalidated, user-supplied `tp_len` from the TX ring frame as the `sendmsg` error code (`err = tp_len` in the `tpacket_error` path). A negative `tp_len` of -529 (-EIOCBQUEUED) reaches `sock_sendmsg_nosec` and trips its BUG_ON.\n\nFix here: in net/packet/af_packet.c, make `tpacket_parse_header` / `tpacket_snd` validate `tp_len` as an unsigned length (reject a value above `size_max` or above INT_MAX with -EMSGSIZE or -EINVAL). Then in the `tpacket_error` path, return a fixed errno such as -EINVAL instead of `err = tp_len`.",
+ "error": null
+}

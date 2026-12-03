@@ -1,0 +1,77 @@
+{
+ "case": "case04",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 112.0,
+ "tool_calls": 29,
+ "tools": [
+  "ToolSearch",
+  "load_core_dump",
+  "get_panic_info",
+  "get_dmesg",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "get_source_location",
+  "get_stack_trace",
+  "Skill",
+  "ToolSearch",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "get_source_location",
+  "eval_expression",
+  "get_source_location",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression"
+ ],
+ "commands": [],
+ "turns": 31,
+ "cost_usd": 0.2853064,
+ "usage": {
+  "input_tokens": 56,
+  "cache_creation_input_tokens": 31610,
+  "cache_read_input_tokens": 676144,
+  "output_tokens": 9114,
+  "output_tokens_details": {
+   "thinking_tokens": 4091
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 31610,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2460,
+    "cache_read_input_tokens": 34820,
+    "cache_creation_input_tokens": 5956,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 5956
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The dump shows a user-controlled `tp_len` in the TX ring being returned from the packet code as an error code. That value happens to equal `-EIOCBQUEUED`, which trips a `BUG_ON` in the socket core.\n\n**What the dump shows**\n- The panic is \"Fatal exception\". It follows `kernel BUG at net/socket.c:778`, which is the `BUG_ON(ret == -EIOCBQUEUED)` check in `sock_sendmsg_nosec`. The `repro` process (pid 371) hit it through `write()` \u2192 `sock_write_iter` \u2192 `__sock_sendmsg`.\n- RAX and RBP are `0xfffffdef`, which is -529, or `-EIOCBQUEUED`. fd 3 is an `AF_PACKET`/`SOCK_RAW` socket on `lo`. Its `ops->sendmsg` is `packet_sendmsg`, and it has a TPACKET_V1 TX ring set up.\n- Frame 0 of the TX ring holds `tp_status = 4` (`TP_STATUS_WRONG_FORMAT`) and `tp_len = 0xfffffdef`. Userspace wrote that length into the mmap'd ring.\n- The disassembly has no `-529` constant in `packet_sendmsg`. So the value comes from the ring data, not from a deliberate return of `-EIOCBQUEUED`.\n- I had no `af_packet.c` source and no disassembler, so the path below is partly inferred. I'm confident about the `tp_len` value, the `WRONG_FORMAT` status and the `BUG_ON`. I did not read the exact comparison in `tpacket_fill_skb`.\n\n**How the value becomes the return code**\n1. `tpacket_snd` calls `tpacket_fill_skb` for the frame.\n2. `tpacket_fill_skb` reads `tp_len` from the ring into a signed `int` and returns it.\n3. The length check is signed, so `0xfffffdef` becomes -529 and passes.\n4. `tpacket_snd` sees `tp_len < 0`, sets `TP_STATUS_WRONG_FORMAT` on the frame, and returns it as `err`.\n5. `packet_sendmsg` passes that back to `sock_sendmsg_nosec`. The value matches `-EIOCBQUEUED` exactly, so the `BUG_ON` fires.\n\nAny unprivileged user who can open a packet socket can trigger this from a user namespace.\n\nRoot cause: `tpacket_fill_skb` in `net/packet/af_packet.c` uses the user-written `tp_len` from the TX ring as a signed `int` and returns it as the result. A length like `0xfffffdef` (-529) passes the signed size check and goes back up through `tpacket_snd` and `packet_sendmsg` as an errno. That value equals `-EIOCBQUEUED`, so `BUG_ON(ret == -EIOCBQUEUED)` in `sock_sendmsg_nosec` kills the kernel.\n\nFix here: `tpacket_fill_skb` in `net/packet/af_packet.c`. Read `tp_len` as unsigned, or reject `tp_len < 0` with `-EMSGSIZE` or `-EINVAL`, before the size check. Also make `tpacket_snd` return only real errno values (or the byte count) and never the raw ring `tp_len`.",
+ "error": null
+}

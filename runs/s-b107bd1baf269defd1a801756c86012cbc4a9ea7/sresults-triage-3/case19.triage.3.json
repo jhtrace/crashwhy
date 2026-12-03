@@ -1,0 +1,55 @@
+{
+ "case": "case19",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 41.3,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 8,
+ "cost_usd": 0.10386110000000001,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 14532,
+  "cache_read_input_tokens": 125571,
+  "output_tokens": 3314,
+  "output_tokens_details": {
+   "thinking_tokens": 1171
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 14532,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1203,
+    "cache_read_input_tokens": 21977,
+    "cache_creation_input_tokens": 1722,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1722
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The kernel panicked because a WARN_ON fired and `panic_on_warn` was set. The check at `offchannel.c:402` in `ieee80211_start_next_roc` is `WARN_ON(roc->started)`. I read that from the disassembly, since no source tree was available.\n\nThe panic happened in kworker `u16:0`, in `ieee80211_scan_work` (`scan.c:1193`) called through `cfg80211_wiphy_work`. At that point `local->scanning` was 0 and `scan_req` was NULL. The scan had already finished, and the scan work then tried to start the next remain-on-channel (ROC) request.\n\nThe first entry on `local->roc_list` is `0xffff8880022aeb00`. It is an `IEEE80211_ROC_TYPE_MGMT_TX` request with `started=1`, `notified=1`, `duration=2587` and `mgmt_tx_cookie=0xffffffff`. It is already running, and it is on the list head that `start_next_roc` assumes is idle. The scan completion path called `ieee80211_start_next_roc` anyway.\n\nHow it got there: a management-TX ROC was started and notified while the scan work was still queued or running. The scan path then ran `start_next_roc` again without checking that the head ROC was already active. The scan-completion path and the ROC start/work path are not serialised against each other. That includes the `local->scanning` and `scan_req` conditions checked at `offchannel.c:390` and `offchannel.c:396`.\n\nRoot cause: `ieee80211_scan_work` (`scan.c:1193`) calls `ieee80211_start_next_roc` when the head of `local->roc_list` is already started. A mgmt-TX ROC (`started=1`) began while the scan was ending, so the `WARN_ON(roc->started)` at `offchannel.c:402` fired and `panic_on_warn` turned it into a panic.\n\nFix here: in `ieee80211_start_next_roc` (`net/mac80211/offchannel.c:~385-402`), and at its call site in `ieee80211_scan_work` (`net/mac80211/scan.c:1193`), return quietly when the first ROC is already `started`. Don't WARN in that case. Do the check and the ROC start under `local->mtx`, so scan completion and ROC start can't both act on the same entry.",
+ "error": null
+}

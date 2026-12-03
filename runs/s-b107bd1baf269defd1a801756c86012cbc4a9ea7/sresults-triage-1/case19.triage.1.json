@@ -1,0 +1,53 @@
+{
+ "case": "case19",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 33.3,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 6,
+ "cost_usd": 0.11578070000000001,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 20599,
+  "cache_read_input_tokens": 86967,
+  "output_tokens": 2466,
+  "output_tokens_details": {
+   "thinking_tokens": 817
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 20599,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1355,
+    "cache_read_input_tokens": 18582,
+    "cache_creation_input_tokens": 11183,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 11183
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm still investigating. The crash is a `WARN_ON` that panicked the machine because `panic_on_warn` is set. I've pulled the locals from the crashing frame and I'm reading them now.\n\n**What the dump shows**\n- The panic is at `ieee80211_start_next_roc()` (`offchannel.c:402`). It was called from `ieee80211_scan_work()` (`scan.c:1193`), which ran in the `cfg80211_wiphy_work` workqueue item on kworker pid 12.\n- The warning is `__ret_warn_on = 1`. The roc at the head of `local->roc_list` is already running: `started=1`, `notified=1`, `hw_begun=0`, `on_channel=0`, type `MGMT_TX`.\n- That roc has `duration = req_duration = 2587`, `cookie = 0` and `mgmt_tx_cookie = 0xffffffff`.\n- `start_time` is 4294672640, and `roc_work.timer.expires` is 4294675227. The roc is still live and its timeout is pending, so it wasn't stale.\n- `local->scan_sdata` is NULL, `next_scan_state` is `SCAN_DECISION`, and `scan_channel_idx` is 38. So the scan worker was finishing its final pass and then tried to start the next roc.\n- The `WARN_ON` is the check that the head roc has not already started. That check failed because `start_next_roc` was called while an already-started roc was at the head of the list.\n\n**What I couldn't confirm**\nThere is no source tree on this machine, so I couldn't read the code around the warning. I haven't confirmed which path started the roc during the scan. I inferred the mechanism from the data above.\n\nRoot cause: When the scan work finishes (`ieee80211_scan_work`, `scan.c:1193`), it calls `ieee80211_start_next_roc()` without checking whether the head of `local->roc_list` has already started. Here a MGMT_TX roc had started (`started=1`, `notified=1`, timeout timer pending) while the scan was still in progress. `start_next_roc` therefore hit its `WARN_ON(roc->started)` at `offchannel.c:402`, and `panic_on_warn` turned that into a panic.\n\nFix here: In `ieee80211_start_next_roc()` at `offchannel.c:402`, return quietly if the head roc is already started, or if a roc is already running. Also fix the caller at `scan.c:1193`. It should only call `start_next_roc` when no roc is active. The offchannel path that starts a roc while `local->scanning` is set should either defer the roc until the scan completes, or it shouldn't start the roc at all. That path is probably in `ieee80211_start_roc_work` or `ieee80211_roc_work`, which I couldn't read.",
+ "error": null
+}

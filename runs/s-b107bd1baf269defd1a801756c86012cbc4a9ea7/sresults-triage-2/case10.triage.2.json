@@ -1,0 +1,57 @@
+{
+ "case": "case10",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 50.1,
+ "tool_calls": 9,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 10,
+ "cost_usd": 0.13604780000000002,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 18052,
+  "cache_read_input_tokens": 184058,
+  "output_tokens": 4539,
+  "output_tokens_details": {
+   "thinking_tokens": 1537
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 18052,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1685,
+    "cache_read_input_tokens": 26601,
+    "cache_creation_input_tokens": 618,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 618
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a `BUG_ON(skb_shared(skb))` in `pskb_expand_head`. TIPC's receive path calls `skb_cow_data` on an skb it shares with another holder. I did not identify the holder of the second reference.\n\n- **Crash:** `kernel BUG at net/core/skbuff.c:2305` fired in the softirq on the `repro` task (pid 371).\n- **Call chain:** `tipc_l2_rcv_msg` \u2192 `tipc_rcv` \u2192 `tipc_crypto_rcv` \u2192 `tipc_aead_decrypt` (crypto.c:894) \u2192 `skb_cow_data` \u2192 `__pskb_pull_tail` \u2192 `pskb_expand_head`.\n- **skb state:** the skb (0xffff888017ff3ce8, len 120) has `users = 2` and `cloned = 1`. `pskb_expand_head` requires the caller to be the only owner, so the check fails.\n- **Likely source of the second reference:** the stack shows `deliver_ptype_list_skb` above `tipc_l2_rcv_msg`. When several packet-type handlers match, such as a packet tap or an AF_PACKET socket, the core network code hands the same skb to each one and takes a reference for each. A handler must therefore not modify the skb in place unless it checks whether the skb is shared (`skb_share_check`) or makes a private copy first.\n- **What TIPC does wrong:** nothing on the receive path makes the skb private before `skb_cow_data` runs.\n- **What I couldn't check:** the kernel source tree isn't on this machine, so I couldn't read `crypto.c` or `bearer.c`. I inferred the cause from the registers, the skb fields and the module's debug-info line numbers.\n\nRoot cause: TIPC's receive path, `tipc_l2_rcv_msg` \u2192 `tipc_rcv` \u2192 `tipc_crypto_rcv` \u2192 `tipc_aead_decrypt`, passes a shared and cloned skb (users=2) to `skb_cow_data`, which ends in the `skb_shared()` BUG_ON in `pskb_expand_head`.\nFix here: in the receive path, make the skb private before decrypting. Do this in `tipc_l2_rcv_msg` (bearer.c:669) or at the top of `tipc_aead_decrypt` (crypto.c:894), using `skb_share_check(skb, GFP_ATOMIC)` or `skb_unshare`/`skb_copy` when `skb_shared(skb)` or `skb_cloned(skb)` is true. Also handle the case where that call returns NULL.",
+ "error": null
+}

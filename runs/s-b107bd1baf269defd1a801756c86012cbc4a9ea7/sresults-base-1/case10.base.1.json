@@ -1,0 +1,56 @@
+{
+ "case": "case10",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 32.7,
+ "tool_calls": 8,
+ "tools": [
+  "ToolSearch",
+  "load_core_dump",
+  "get_panic_info",
+  "get_dmesg",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression"
+ ],
+ "commands": [],
+ "turns": 9,
+ "cost_usd": 0.11132830000000002,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 18323,
+  "cache_read_input_tokens": 132943,
+  "output_tokens": 2471,
+  "output_tokens_details": {
+   "thinking_tokens": 789
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 18323,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 879,
+    "cache_read_input_tokens": 27334,
+    "cache_creation_input_tokens": 155,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 155
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm checking the skb that hit the BUG. It has `users=2` and `cloned=1`, so it's shared. That matches `BUG_ON(skb_shared(skb))` at `skbuff.c:2305`.\n\n**What happened**\n- A netlink request enabled the TIPC bearer `eth:veth0`. That went through `tipc_nl_bearer_enable`, then `tipc_enable_bearer`, then `tipc_bearer_xmit_skb`, then `tipc_l2_send_msg`.\n- The packet was transmitted on `veth0`. When the softirq ran on `local_bh_enable`, it was delivered straight back into the receive path. `deliver_ptype_list_skb` gave the same skb to several handlers, so its refcount rose to 2.\n- The receive path in tipc.ko ran `tipc_l2_rcv_msg`, then `tipc_rcv`, then `tipc_crypto_rcv`. That function calls `skb_cow_data`, which calls `__pskb_pull_tail`, then `pskb_expand_head`.\n- `pskb_expand_head` requires an skb that nobody else holds. This one is shared, so it hit the BUG. The oops happened in interrupt context, so the kernel panicked with \"Fatal exception in interrupt\".\n\n**What to fix**\nIn tipc.ko, make the skb private before decrypting it. This is `tipc_crypto_rcv`, where `tipc_aead_decrypt` is inlined. Either check `skb_shared()` and call `skb_unshare()` or `skb_share_check()` before `skb_cow_data`, or use `skb_copy()` or `skb_unclone()` first. Drop the packet if that fails.\n\nI haven't read the module source, so I can't say whether the upstream `tipc_l2_rcv_msg` already does a share check.\n\nRoot cause: `tipc_crypto_rcv` in tipc.ko calls `skb_cow_data()` on a shared, cloned skb (`users=2`, `cloned=1`). This one was looped back from TIPC's own transmit on veth0 and also held by packet taps. That trips `BUG_ON(skb_shared(skb))` in `pskb_expand_head` (`skbuff.c:2305`), and the oops in softirq causes the panic.\nFix here: `tipc_crypto_rcv` (the inlined `tipc_aead_decrypt` path, in `net/tipc/crypto.c`). Call `skb_share_check()`/`skb_unshare()` (or `skb_unclone()`) on the skb before `skb_cow_data()`, and drop the packet if that fails.",
+ "error": null
+}

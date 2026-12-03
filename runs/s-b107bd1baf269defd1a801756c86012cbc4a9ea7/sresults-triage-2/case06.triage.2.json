@@ -1,0 +1,54 @@
+{
+ "case": "case06",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 34.8,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 7,
+ "cost_usd": 0.1338135,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 23678,
+  "cache_read_input_tokens": 123495,
+  "output_tokens": 2672,
+  "output_tokens_details": {
+   "thinking_tokens": 727
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 23678,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 909,
+    "cache_read_input_tokens": 32056,
+    "cache_creation_input_tokens": 789,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 789
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I have enough from the stack and log to name the cause. I didn't confirm it against the child socket's fields, and the module source wasn't available.\n\n**What happened**\n- KASAN reported a null-pointer read at address 0x8 in `l2cap_chan_hold_unless_zero()`. It was called from `l2cap_sock_cleanup_listen()`, which was called from `l2cap_sock_release()`. Task `repro` (pid 2609) was closing a listening L2CAP SOCK_SEQPACKET socket. `panic_on_warn` then turned the report into a panic.\n- In the dump, the parent's `sk_ack_backlog` is 0 and `skc_state` is 4 (`BT_LISTEN`). `bt_accept_dequeue()` had already handed back a child `sk`, so that child was just removed from the accept queue.\n- `l2cap_sock_cleanup_listen()` read `l2cap_pi(sk)->chan` from that child and passed it straight to `l2cap_chan_hold_unless_zero()`. The pointer was NULL, so the refcount read at offset 8 faulted.\n- The child's `chan` was cleared while the child was still on the parent's accept queue. The usual way is the child's own teardown or destruct path, which does `l2cap_pi(sk)->chan = NULL` or `chan->data = NULL`. Here it ran at the same time as the listener's close.\n- The kernel log shows repeated \"Ignoring HCI_Connection_Complete for existing connection\" and \"command tx timeout\" messages before the crash. Connections were being torn down while the socket was closing.\n\nRoot cause: `l2cap_sock_cleanup_listen()` in `net/bluetooth/l2cap_sock.c` assumes every socket from `bt_accept_dequeue()` still has a valid `l2cap_pi(sk)->chan`. A child whose channel was already detached has `chan == NULL`, and `l2cap_chan_hold_unless_zero(chan)` dereferences it with no NULL check.\n\nFix here: in `l2cap_sock_cleanup_listen()` in `net/bluetooth/l2cap_sock.c`, check `chan` for NULL right after `l2cap_pi(sk)->chan` is read and before `l2cap_chan_hold_unless_zero()`. On NULL, skip the channel close and just `l2cap_sock_kill(sk)` (or `sock_put`) the child. Also check the places that NULL `l2cap_pi(sk)->chan` (`l2cap_sock_destruct`, `l2cap_sock_teardown_cb`, `l2cap_sock_kill`). They need to do it under the same lock, or remove the socket from the accept queue first.",
+ "error": null
+}

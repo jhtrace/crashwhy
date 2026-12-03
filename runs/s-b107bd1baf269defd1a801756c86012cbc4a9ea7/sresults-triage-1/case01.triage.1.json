@@ -1,0 +1,55 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 265.0,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 8,
+ "cost_usd": 0.1563993,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 26989,
+  "cache_read_input_tokens": 116213,
+  "output_tokens": 3679,
+  "output_tokens_details": {
+   "thinking_tokens": 1552
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 26989,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1371,
+    "cache_read_input_tokens": 23386,
+    "cache_creation_input_tokens": 11020,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 11020
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is an out-of-bounds read in `ext4_read_inline_data` (`fs/ext4/inline.c`). KASAN reported it as a use-after-free. I only had the vmcore and vmlinux, not the source, so the code-level claims below come from drgn's frame locals and my recollection of upstream ext4.\n\n**What happened**\n- A `repro` process (pid 379) called `getdents64` on inline-data directory inode #12, on a loop-mounted ext4 image. The path was `ext4_readdir` \u2192 `ext4_read_inline_dir` \u2192 `ext4_read_inline_data`.\n- `ext4_read_inline_data` ran with `len=68`. It copied the first 60 bytes from `i_block` (`cp_len=60`). It then went to the in-inode xattr to read the remaining 8 bytes.\n- The in-inode xattr entry was garbage. The inode has `i_extra_isize=32`, so the entry sits at raw_inode+0xa4. It held `e_name_len=116`, `e_name_index=105`, `e_value_offs=25974` and `e_value_size=115`. These look like ASCII text, not a real xattr header.\n- The code used that corrupt `e_value_offs` of 25974 as an offset from the in-inode xattr area and ran `memcpy` from there. The source address landed in an unrelated freed page, `ffff88805e96a51a`, which is why KASAN called it a use-after-free.\n- `panic_on_warn` then turned the KASAN report into the panic.\n- Before the crash, the log shows repeated `empty_inline_dir ... bad inline directory (dir #12)` warnings on the same corrupted image.\n\n**Why the code is wrong**\n- The `ibody` xattr lookup isn't validated against a corrupt inode. The code doesn't check that the xattr magic is valid, that the entry lies inside the inode, or that `e_value_offs + len` stays inside the inode body (`i_inode_size - EXT4_GOOD_OLD_INODE_SIZE - i_extra_isize`).\n- It also doesn't clamp `len` to `e_value_size`.\n- A crafted or corrupt filesystem can therefore steer the `memcpy` anywhere.\n\nRoot cause: `ext4_read_inline_data` (fs/ext4/inline.c, called from `ext4_read_inline_dir`, inline.c:1413) trusts `e_value_offs` and `e_value_size` from an unvalidated in-inode xattr entry on a corrupted inline-data directory. The `memcpy` of 68 bytes (60 from `i_block` plus 8 from the xattr value) then reads far outside the inode buffer.\n\nFix here: in `ext4_read_inline_data` (inline.c:~214) and the `ext4_xattr_ibody_find` / `ext4_get_inline_size` path:\n1. Validate the in-inode xattr with the ibody check (`xattr_check_inode`, or an equivalent magic and entry-bounds check) before using it. Return `-EFSCORRUPTED` on failure.\n2. Check that `e_value_offs + e_value_size` lies within the inode body.\n3. Clamp `len` to `min(len, e_value_size)` before the `memcpy`.",
+ "error": null
+}

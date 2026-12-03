@@ -1,0 +1,59 @@
+{
+ "case": "case18",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 84.0,
+ "tool_calls": 11,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 12,
+ "cost_usd": 0.2451355,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 32558,
+  "cache_read_input_tokens": 284315,
+  "output_tokens": 8642,
+  "output_tokens_details": {
+   "thinking_tokens": 4809
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 32558,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2552,
+    "cache_read_input_tokens": 39627,
+    "cache_creation_input_tokens": 2098,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2098
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The kernel panicked because `panic_on_warn` was set and a `WARN_ON` fired in the cfg80211 BSS table code at `net/wireless/scan.c:1797`. I had no source tree, only `cfg80211.ko` with line info. I read the check from the disassembly, so the exact `WARN_ON` text is inferred.\n\n**What happened**\n- `repro` (pid 378) ran in softirq context, with mac80211_hwsim delivering a frame. The path was `ieee80211_rx` \u2192 `cfg80211_inform_bss_frame_data` \u2192 `cfg80211_inform_single_bss_data` \u2192 `__cfg80211_bss_update` \u2192 `cfg80211_combine_bsses`.\n- The incoming frame was a beacon with a hidden SSID: 6 zero bytes, same BSSID `50:50:50:50:50:50`, same channel.\n- `cfg80211_combine_bsses()` loops over `rdev->bss_list`. It looks for earlier probe-response-only entries to attach to the new beacon as `hidden_beacon_bss`.\n- The disassembly shows two checks at lines 1795 and 1797. They are probably `WARN_ON(bss->pub.hidden_beacon_bss)` and `WARN_ON(!list_empty(&bss->hidden_list))`. The 1797 check tripped.\n- The BSS list already held three entries with that BSSID and channel:\n  - Entry A at `0xffff8880121fb400` had been combined with the new beacon (`n_entries=2`).\n  - Entry B at `0xffff88801197fc00` is a probe-response-only entry with no beacon IEs and `hidden_beacon_bss == NULL`. Its `hidden_list` is non-empty.\n  - Entry C at `0xffff888011fca400` is also probe-response-only. Its `hidden_beacon_bss` points to B, so B already acts as C's \"hidden beacon\" parent.\n- The loop reached B, which only matches the \"probe response without beacon\" filter. It is already a parent with a non-empty `hidden_list`, so combining it would corrupt the hidden-BSS list. The `WARN_ON` fired and `panic_on_warn` turned it into a panic.\n\n**Why B is a parent:** when C arrived as a probe response with a zero-filled hidden SSID, the lookup that finds the hidden parent (`rb_find_bss` with `BSS_CMP_HIDE_ZLEN`) picked B. B is another probe-response entry, not a real beacon. Nothing requires the parent to have beacon IEs, so a probe-response-only entry became a parent. This is my reading of the data. I did not check the update path's code.\n\nRoot cause: In `cfg80211_combine_bsses()` (scan.c ~1795\u20131797), a probe-response-only BSS that already heads a `hidden_list` is treated as a candidate to combine with the new hidden-SSID beacon. The `WARN_ON(!list_empty(&bss->hidden_list))` fires, and `panic_on_warn` makes that fatal.\n\nFix here: In `net/wireless/scan.c`, make `__cfg80211_bss_update()` and the `rb_find_bss(..., BSS_CMP_HIDE_ZLEN/NUL)` lookup only accept a hidden parent that has `beacon_ies` and is not itself a child. Also make the `cfg80211_combine_bsses()` loop silently `continue` on entries with a non-empty `hidden_list`, or on ones that already have a `hidden_beacon_bss`. Those entries are reachable from received frames, so they should not hit a `WARN_ON`.",
+ "error": null
+}

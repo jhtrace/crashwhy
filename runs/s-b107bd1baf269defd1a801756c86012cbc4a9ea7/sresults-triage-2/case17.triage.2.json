@@ -1,0 +1,51 @@
+{
+ "case": "case17",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 29.3,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 4,
+ "cost_usd": 0.0524044,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 7208,
+  "cache_read_input_tokens": 52624,
+  "output_tokens": 1829,
+  "output_tokens_details": {
+   "thinking_tokens": 628
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 7208,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1468,
+    "cache_read_input_tokens": 16077,
+    "cache_creation_input_tokens": 298,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 298
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a deliberate panic, not memory corruption. `panic_on_warn` is set, and a `WARN` in `mac80211` at `net/mac80211/tdls.c:615` fired, so the kernel panicked.\n\n**What happened**\n- The task `repro` (pid 381) sent a TDLS management request through nl80211 and cfg80211.\n- It went `genl_rcv_msg`, then cfg80211, then `ieee80211_tdls_prep_mgmt_packet` (tdls.c:1057), then `ieee80211_tdls_build_mgmt_packet_data`, then `ieee80211_tdls_add_ies`, then `ieee80211_tdls_add_setup_cfm_ies`.\n- The values at the warning were `action_code=2`, which is TDLS Setup Confirm, and `initiator=True`. The peer lookup `sta` was **NULL**.\n- Setup Confirm is only valid as the last step of a setup the local station started. The peer station entry must already exist, so the code assumes it does.\n- `ieee80211_tdls_add_setup_cfm_ies` reads the peer's HT/VHT/HE/WMM capabilities from `sta`. It guards that with `WARN_ON(!sta)`, which I took from the code's behavior and my memory of the upstream source. The source isn't in the dump directory, so I couldn't read it.\n- Userspace can send a Setup Confirm for a peer MAC that isn't in the station table. Nothing checks for that earlier, so the warning is reachable from userspace. With `panic_on_warn` it takes the machine down.\n\nI did not read the surrounding source, so the exact tdls.c line numbers for the fix are from the backtrace only.\n\nRoot cause: A userspace-triggered TDLS Setup Confirm (`action_code=2`) for a peer with no station entry reaches `ieee80211_tdls_add_setup_cfm_ies` with `sta == NULL`. The `WARN` at tdls.c:615 fires, and `panic_on_warn` turns it into a panic.\n\nFix here: Reject the request before it reaches the warning. In `ieee80211_tdls_prep_mgmt_packet` (tdls.c:~1057) and `ieee80211_tdls_mgmt`, look up the peer with `sta_info_get` for Setup Confirm and similar follow-up actions. If it isn't found, return `-ENOENT` or `-EINVAL`. Then have `ieee80211_tdls_add_setup_cfm_ies` (tdls.c:615) fail gracefully instead of using `WARN`.",
+ "error": null
+}

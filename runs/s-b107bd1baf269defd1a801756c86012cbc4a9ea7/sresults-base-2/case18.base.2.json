@@ -1,0 +1,61 @@
+{
+ "case": "case18",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 42.9,
+ "tool_calls": 13,
+ "tools": [
+  "ToolSearch",
+  "load_core_dump",
+  "get_panic_info",
+  "get_dmesg",
+  "identify_address",
+  "get_source_location",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression"
+ ],
+ "commands": [],
+ "turns": 14,
+ "cost_usd": 0.1164813,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 16664,
+  "cache_read_input_tokens": 174453,
+  "output_tokens": 3234,
+  "output_tokens_details": {
+   "thinking_tokens": 977
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 16664,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1229,
+    "cache_read_input_tokens": 25323,
+    "cache_creation_input_tokens": 507,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 507
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm partway through. I loaded the vmcore, found the panic path, and mapped the warning to a source line in `cfg80211.ko`. I can't read the source file here, so the last step comes from my memory of upstream.\n\n**What happened**\n- The panic is `panic_on_warn`, not a hardware fault or a hang.\n- The trigger is `WARNING: net/wireless/scan.c:1797` in `cfg80211_combine_bsses()`. That function is inlined into `__cfg80211_bss_update()`, at `scan.c:2044`.\n- The task is `repro` (PID 378), and its stack is in softirq context.\n- The path is `ieee80211_handle_queued_frames`, then `ieee80211_rx_napi`, `ieee80211_scan_rx`, `ieee80211_bss_info_update`, `cfg80211_inform_bss_frame_data`, `cfg80211_inform_single_bss_data`, and `__cfg80211_bss_update`.\n- A scan frame (beacon or probe response) is being merged into the BSS list when the `WARN_ON` fires. `repro` was sending netlink messages at the time, and the tasklet ran while it was in `__local_bh_enable_ip`.\n\n**Likely cause**\n- `cfg80211_combine_bsses()` runs when a new BSS entry has hidden-SSID or beacon-IE bookkeeping. It looks for existing entries with the same BSSID and channel that have no beacon IEs.\n- Line 1797 is a `WARN_ON` on an assumption about those matched entries. From memory of upstream it checks the `hidden_beacon_bss` link or `hidden_list` state. I haven't confirmed that.\n- A crafted or fuzzed frame (hwsim plus a reproducer) breaks that assumption.\n- The code treats a state that frames received over the air can reach as an impossible internal invariant, so it warns.\n- The panic itself only happens because the machine runs with `panic_on_warn=1`.\n\nRoot cause: A received scan frame reaches a state that the `WARN_ON` at `net/wireless/scan.c:1797` (in `cfg80211_combine_bsses()`, inlined in `__cfg80211_bss_update()`) treats as impossible. The warning then panics the machine because `panic_on_warn` is set.\n\nFix here: In `net/wireless/scan.c`, `cfg80211_combine_bsses()` around line 1797, replace the `WARN_ON` with a normal check that skips the entry (`continue` or return). Also validate the hidden-BSS and beacon-IE state in `__cfg80211_bss_update()` (line 2044) before combining entries.",
+ "error": null
+}

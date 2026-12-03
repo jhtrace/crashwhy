@@ -1,0 +1,54 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 298.4,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 7,
+ "cost_usd": 0.1305809,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 21971,
+  "cache_read_input_tokens": 92789,
+  "output_tokens": 3339,
+  "output_tokens_details": {
+   "thinking_tokens": 1196
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 21971,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2193,
+    "cache_read_input_tokens": 21860,
+    "cache_creation_input_tokens": 7528,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 7528
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`ext4_read_inline_data` (fs/ext4/inline.c, near line 214) trusts the on-disk `e_value_offs` of the `system.data` xattr entry. That let it copy 68 bytes from far outside the inode buffer. I didn't have the source tree, so the line-level reading comes from the dump's locals and the log.\n\n**What the dump shows**\n- The panic is KASAN's `panic_on_warn` after it reported `BUG: KASAN: use-after-free in ext4_read_inline_data+0x1e6/0x2a0`. The report is a read of 68 bytes at `ffff88805e96a51a`, from `repro` (pid 379) calling `getdents64`. The path is `ext4_readdir` \u2192 `ext4_read_inline_dir` \u2192 `ext4_read_inline_data` \u2192 `memcpy`.\n- The directory is inode 12 with inline data. Its `i_size` is 128, so `inline_size` is 128. That is 60 bytes of `i_block` plus 68 bytes of xattr value, which matches the 68-byte read.\n- The inode buffer is `raw_inode = ffff88805e963f00`. The xattr entry sits at `ffff88805e963fa4`, right after the in-inode xattr header, and its fields are garbage: `e_name_len=116`, `e_value_offs=25974` (0x6576), `e_value_size=115`, `e_value_inum=0x756f\u2026`.\n- The copy source is the start of the in-inode xattr area (`ffff88805e963fa4`) plus `e_value_offs` (0x6576), which is `ffff88805e96a51a`. That is exactly the faulting address, about 26 KB past the inode table buffer, in a page that has already been freed.\n- The kernel log has repeated `empty_inline_dir:1779: bad inline directory (dir #12) - inode 0, rec_len 0, name_len 0 inline size 60` warnings. This is a corrupted or fuzzed image: the inline directory's `system.data` xattr is bogus.\n\n**Why it is a bug:** the xattr entry is never checked against the inode body before use. The `len` argument comes from the cached `i_inline_size`, so it is not bounded by the entry either. A bad `e_value_offs` or `e_value_size` turns into an out-of-bounds read, and a crafted image can trigger it.\n\nRoot cause: `ext4_read_inline_data` (fs/ext4/inline.c:~214, reached from `ext4_read_inline_dir`) copies `len` bytes from `IFIRST(header) + le16_to_cpu(entry->e_value_offs)` without checking that the `system.data` xattr entry is valid and that the offset plus length lies inside the on-disk inode. A corrupted inode with `e_value_offs=0x6576` therefore makes the memcpy read about 26 KB beyond the inode buffer, into freed memory.\n\nFix here: in fs/ext4/inline.c `ext4_read_inline_data`, and in the inline-xattr lookup it relies on (`ext4_get_inline_size` / the `i_inline_off` setup, plus the ibody xattr checks in fs/ext4/xattr.c), validate the entry before copying. Check that `e_value_offs + e_value_size` is within `EXT4_SB(sb)->s_inode_size - EXT4_GOOD_OLD_INODE_SIZE - i_extra_isize - sizeof(header)`, that `e_value_size` matches `len`, and that the name is `system.data`. If the check fails, return `-EFSCORRUPTED`. Also run `check_xattrs()` on the in-inode xattrs in `ext4_iget` when `EXT4_STATE_MAY_INLINE_DATA` is set, so a corrupt inline-data inode is rejected at load time.",
+ "error": null
+}

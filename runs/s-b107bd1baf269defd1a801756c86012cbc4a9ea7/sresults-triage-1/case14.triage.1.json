@@ -1,0 +1,52 @@
+{
+ "case": "case14",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 18.3,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 5,
+ "cost_usd": 0.09154380000000001,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 17088,
+  "cache_read_input_tokens": 71478,
+  "output_tokens": 1602,
+  "output_tokens_details": {
+   "thinking_tokens": 251
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 17088,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 832,
+    "cache_read_input_tokens": 19383,
+    "cache_creation_input_tokens": 6871,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 6871
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "This is a crash in the kernel's ieee802154 netlink code, not in tun.ko. The tun0 device (type 804, ARPHRD_NONE) was passed to an ieee802154 llsec dump. Its `ieee802154_ptr` is NULL.\n\nEvidence:\n- The oops is in `ieee802154_llsec_dump_table+0x1d1`, reached through `genl_dumpit` from a `sendto` by the `repro` task.\n- In that function, R12 is `net_device` tun0. `net_device->ieee802154_ptr` (offset 0x5c0) is NULL. The code then reads `wpan_dev + 0x38` (the llsec data), which faults at NULL+0x38. KASAN reports this as a GPF at 0xdffffc0000000007.\n- tun0 has `netdev_ops = tun_netdev_ops` and `rtnl_link_ops` kind \"tun\". It is not an IEEE 802.15.4 device.\n- The dump callback looks up the device by the ifindex the user gave and doesn't check that it is a wpan device. In upstream code, `ieee802154_llsec_dump_table` / `ieee802154_nl_start` use `__dev_get_by_index` without checking `dev->type == ARPHRD_IEEE802154`. Any netdev, such as a tun device, can therefore reach the dump with a NULL `ieee802154_ptr`.\n\nRoot cause: The ieee802154 llsec netlink dump handlers (`ieee802154_llsec_dump_table`, started via `ieee802154_nl_start`) accept any ifindex. They don't verify that the device is an IEEE 802.15.4 device (`dev->type == ARPHRD_IEEE802154` and a non-NULL `ieee802154_ptr`). A user-supplied tun0 therefore gives a NULL `wpan_dev`, and the code dereferences `wpan_dev->llsec` at offset 0x38. tun.ko is not at fault. It only supplied a non-wpan device.\n\nFix here: In `ieee802154_llsec_dump_table` and the dump start/`ieee802154_nl` device lookup in net/ieee802154/nl802154.c (the ieee802154 module), reject devices where `dev->type != ARPHRD_IEEE802154` or `dev->ieee802154_ptr == NULL`. Return `-EINVAL` or `-ENODEV` before touching `wpan_dev`. No change is needed in tun.ko.",
+ "error": null
+}

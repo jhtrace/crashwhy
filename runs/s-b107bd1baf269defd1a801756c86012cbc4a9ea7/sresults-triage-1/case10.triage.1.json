@@ -1,0 +1,53 @@
+{
+ "case": "case10",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 34.2,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 6,
+ "cost_usd": 0.08916260000000001,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 13098,
+  "cache_read_input_tokens": 89326,
+  "output_tokens": 2781,
+  "output_tokens_details": {
+   "thinking_tokens": 1013
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 13098,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1546,
+    "cache_read_input_tokens": 19313,
+    "cache_creation_input_tokens": 2951,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2951
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm wrapping up. I didn't have the tipc source, so this comes from the dump's frames and locals.\n\n**What happened:** The panic was `BUG_ON(skb_shared(skb))` at `net/core/skbuff.c:2305` in `pskb_expand_head`. The packet was a TIPC message received on `veth0`, probably the discovery message TIPC sent when the bearer was enabled. The stack is `tipc_l2_rcv_msg`, then `tipc_rcv`, then `tipc_crypto_rcv` (`crypto.c:1853`). That calls the inlined `tipc_aead_decrypt` (`crypto.c:894`), then `skb_cow_data`, `__pskb_pull_tail` and `pskb_expand_head`.\n\n**Evidence from the dump:**\n- At every level of the stack (`tipc_l2_rcv_msg`, `tipc_aead_decrypt`, `pskb_expand_head`) the skb is the same object. It has `users = 2` and `cloned = 1`.\n- A second reference is normal here. `deliver_ptype_list_skb` takes one when another packet handler, such as a tap or packet socket, also gets the packet. `skb_cow_data` can handle a cloned skb, but it can't expand the head of a shared one.\n- `tipc_aead_decrypt` runs `skb_cow_data` on the received skb without checking whether it is shared.\n- `tipc_crypto_rcv` was entered with `rx = NULL` and was returning `rc = -126`. That is the path for a packet with no node or crypto context yet.\n\n**Limits of this analysis:** I did not read the `tipc_l2_rcv_msg` or `tipc_rcv` source, so I haven't confirmed that nothing earlier in the receive path unshares the skb. A `repro` task triggered the crash, so this is probably a deliberately provoked case.\n\nRoot cause: TIPC's receive path hands the shared skb (`users = 2`, from the extra reference taken in `deliver_ptype_list_skb`) to `tipc_crypto_rcv` and then `tipc_aead_decrypt`. `skb_cow_data` then tries to expand the head of that shared skb and hits the `skb_shared()` BUG in `pskb_expand_head`.\n\nFix here: In `net/tipc/crypto.c`, `tipc_crypto_rcv` (around line 1853) or `tipc_aead_decrypt` (line 894), make the skb private before `skb_cow_data`. For example, call `skb = skb_unshare(skb, GFP_ATOMIC)` or `skb_share_check()` and drop the packet if it returns NULL. Alternatively, do the same once in `tipc_l2_rcv_msg` (`bearer.c:669`) before calling `tipc_rcv`.",
+ "error": null
+}

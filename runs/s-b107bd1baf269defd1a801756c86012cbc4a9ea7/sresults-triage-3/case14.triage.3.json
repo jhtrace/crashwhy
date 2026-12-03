@@ -1,0 +1,52 @@
+{
+ "case": "case14",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 24.2,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 5,
+ "cost_usd": 0.0960984,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 17646,
+  "cache_read_input_tokens": 71504,
+  "output_tokens": 1834,
+  "output_tokens_details": {
+   "thinking_tokens": 386
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 17646,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1216,
+    "cache_read_input_tokens": 19396,
+    "cache_creation_input_tokens": 7417,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 7417
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a NULL pointer dereference in `ieee802154_llsec_dump_table`. It was triggered by a `tun` device that was made to look like an 802.15.4 device. I didn't open the `tun.ko` source or disassembly, so the `TUNSETLINK` path below comes from the dump's device state and my reading of the tun code, not from the module.\n\n**What the dump shows**\n- The panicking task is `repro` (pid 372). It sent a generic netlink dump request (`sendto`) to the ieee802154 family. The path was `netlink_sendmsg` \u2192 `genl_rcv_msg` \u2192 `netlink_dump` \u2192 `genl_dumpit` \u2192 `ieee802154_llsec_dump_table+0x1d1`.\n- The crash was a KASAN general protection fault at 0xdffffc0000000007, which is the shadow address for a NULL pointer plus 0x38. RBX is 0, and the faulting line computes `RDI = RBX + 0x38`.\n- The target device is R12 = `0xffff888011b44000`, which is `tun0`.\n  - Its `netdev_ops` are `tun_netdev_ops`, and its `rtnl_link_ops` kind is \"tun\".\n  - Its `dev->type` is 804, which is `ARPHRD_IEEE802154`.\n  - Its `dev->ieee802154_ptr` is NULL. That field is the `wpan_dev` pointer. A real 802.15.4 device sets it, and a tun device never does.\n- The ieee802154 netlink code treats `dev->type == ARPHRD_IEEE802154` as proof that `ieee802154_ptr` is valid. It then dereferences the NULL pointer (offset 0x38 in `wpan_dev`) for the llsec table dump.\n\n**How tun0 got that type**\ntun lets userspace set the link type with the `TUNSETLINK` ioctl, and I believe it accepts any value while the device is down. That is how `tun0` ended up as type 804 without being an 802.15.4 device.\n\nRoot cause: `tun` accepts an arbitrary `dev->type` through `TUNSETLINK`, so it can be set to `ARPHRD_IEEE802154`. A netlink dump that trusts that type then dereferences the NULL `dev->ieee802154_ptr` in `ieee802154_llsec_dump_table`.\n\nFix here: in `tun_chr_ioctl`'s `TUNSETLINK` case in `tun.c`, accept only link types that tun can actually back, such as `ARPHRD_ETHER` and `ARPHRD_NONE`, and reject `ARPHRD_IEEE802154` and the other types that need driver-private state. As a second guard in the ieee802154 netlink code, check `dev->ieee802154_ptr != NULL` (for example, in `ieee802154_nl_get_dev`/`llsec_dump_table`) before using it.",
+ "error": null
+}

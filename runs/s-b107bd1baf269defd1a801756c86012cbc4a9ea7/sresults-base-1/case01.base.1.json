@@ -1,0 +1,58 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 51.5,
+ "tool_calls": 8,
+ "tools": [
+  "ToolSearch",
+  "load_core_dump",
+  "get_panic_info",
+  "get_dmesg",
+  "eval_expression",
+  "eval_expression",
+  "get_source_location",
+  "Bash"
+ ],
+ "commands": [
+  "find / -name inline.c -path \"*ext4*\" 2>/dev/null | head; ls /tmp/kcases/case01"
+ ],
+ "turns": 9,
+ "cost_usd": 0.13464109999999999,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 21861,
+  "cache_read_input_tokens": 161011,
+  "output_tokens": 3106,
+  "output_tokens_details": {
+   "thinking_tokens": 1406
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 21861,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1340,
+    "cache_read_input_tokens": 29133,
+    "cache_creation_input_tokens": 145,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 145
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a KASAN out-of-bounds read in `ext4_read_inline_data()`, called from `getdents64` \u2192 `ext4_readdir` \u2192 `ext4_read_inline_dir`. `panic_on_warn` turned the KASAN report into the panic. I couldn't confirm the exact missing check, because there is no source tree in this session and one of my memory reads didn't line up with the expected layout.\n\n**What the dump shows**\n- A `repro` process (PID 379) is reading inline-data directory inode #12 on loop4. It has `i_size = 128` and `EXT4_INLINE_DATA_FL` set, and the on-disk inode is a crafted or corrupted image.\n- KASAN reports \"Read of size 68 at addr ffff88805e96a51a\". The `memcpy` source is the in-inode `system.data` xattr value.\n- 68 bytes is `i_size` (128) minus the 60 bytes held in `i_block`. The length therefore comes from `i_size`, not from the xattr's own `e_value_size`.\n- The source address is about 0x661a bytes away from the raw inode at 0xffff88805e963f00, in a different part of the inode-table buffer. That is consistent with an unvalidated `e_value_offs`, though I couldn't confirm that from the dump.\n- The slab shadow is `0xff` there, which means redzone or invalid memory.\n- Just before the crash, `empty_inline_dir` logged \"bad inline directory (dir #12) - inode 0, rec_len 0, name_len 0 inline size 60\". The corruption was already visible at that point.\n\nRoot cause: `ext4_read_inline_data()` (fs/ext4/inline.c, around line 214) trusts the on-disk inode when it copies the xattr-held part of inline data. It copies `i_size - 60` bytes from `IFIRST + e_value_offs` without checking them against the xattr's `e_value_size` or the inode body. A crafted inline directory can therefore make the copy run outside the inode buffer.\n\nFix here: `ext4_read_inline_data()` in fs/ext4/inline.c, with the callers `ext4_read_inline_dir()` and `ext4_get_inline_size()`.\n- Check that `e_value_offs + e_value_size` lies inside the inode body.\n- Check that the requested length is no larger than `e_value_size`.\n- Return `-EFSCORRUPTED` on a mismatch.\n- Alternatively, validate the inline xattr when the inode is loaded (`ext4_iget`, `ext4_xattr_ibody_find`).",
+ "error": null
+}

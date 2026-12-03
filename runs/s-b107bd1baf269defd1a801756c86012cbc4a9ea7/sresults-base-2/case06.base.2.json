@@ -1,0 +1,53 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 19.9,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "load_core_dump",
+  "get_panic_info",
+  "get_dmesg",
+  "lookup_symbol"
+ ],
+ "commands": [],
+ "turns": 6,
+ "cost_usd": 0.0724769,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 12489,
+  "cache_read_input_tokens": 55109,
+  "output_tokens": 1699,
+  "output_tokens_details": {
+   "thinking_tokens": 343
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 12489,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1333,
+    "cache_read_input_tokens": 16580,
+    "cache_creation_input_tokens": 5075,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 5075
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a NULL `chan` in `l2cap_sock_cleanup_listen()`. I got this from the panic backtrace and dmesg. I didn't read the module source or the `chan` pointer from memory, so the cause of the NULL below is inferred.\n\n**What happened**\n- The panic itself is only the KASAN report escalating. `panic_on_warn` was set, so the report called `panic()`, which ran the pvpanic notifier.\n- The report was `BUG: KASAN: null-ptr-deref in l2cap_chan_hold_unless_zero+0x70/0x150 [bluetooth]`. It was a read of size 4 at address 0x8, which means `chan` was NULL and the code read the refcount field at offset 8.\n- Process `repro` (PID 2609) triggered it by closing an L2CAP listening socket. The call path is `close()` \u2192 `sock_close` \u2192 `__sock_release` \u2192 `l2cap_sock_release` \u2192 `l2cap_sock_cleanup_listen` \u2192 `l2cap_chan_hold_unless_zero`.\n- `bt_accept_dequeue()` appears in the trace as an uncertain frame, which is consistent with the loop in `l2cap_sock_cleanup_listen()` that dequeues pending child sockets.\n- Earlier in the log, `hci0` was repeating \"Ignoring HCI_Connection_Complete for existing connection\" and \"command tx timeout\". That is noise from a stressed or fuzzed controller. It is not the faulting path.\n\n**Why `chan` is NULL (inferred)**\n- A child socket sits in the parent's accept queue while its `l2cap_pi(sk)->chan` has already been cleared. That happens when the channel is torn down, for example by a disconnect or a failed connection, and the channel is detached from the socket.\n- `l2cap_sock_cleanup_listen()` takes `chan = l2cap_pi(sk)->chan` from each dequeued child and calls `l2cap_chan_hold_unless_zero(chan)` without checking for NULL. `chan` is NULL, so it faults.\n\nRoot cause: `l2cap_sock_cleanup_listen()` in `net/bluetooth/l2cap_sock.c` dereferences `l2cap_pi(sk)->chan` from a child socket in the accept queue without a NULL check. That `chan` was already cleared by a concurrent channel teardown or disconnect, so `l2cap_chan_hold_unless_zero(NULL)` read address 0x8 when the listening socket was closed.\nFix here: In `l2cap_sock_cleanup_listen()` (`net/bluetooth/l2cap_sock.c`), check `chan` for NULL and skip it, still releasing the child socket, before calling `l2cap_chan_hold_unless_zero()`. Also make the channel-teardown path clear `l2cap_pi(sk)->chan` only under the same lock or RCU protection that the cleanup path uses to read it.",
+ "error": null
+}

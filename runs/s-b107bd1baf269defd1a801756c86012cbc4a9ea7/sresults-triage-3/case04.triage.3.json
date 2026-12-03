@@ -1,0 +1,74 @@
+{
+ "case": "case04",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 139.2,
+ "tool_calls": 26,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 27,
+ "cost_usd": 0.4334048999999999,
+ "usage": {
+  "input_tokens": 56,
+  "cache_creation_input_tokens": 53811,
+  "cache_read_input_tokens": 794189,
+  "output_tokens": 13863,
+  "output_tokens_details": {
+   "thinking_tokens": 6988
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 53811,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1648,
+    "cache_read_input_tokens": 62028,
+    "cache_creation_input_tokens": 950,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 950
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The kernel hit `BUG_ON(ret == -EIOCBQUEUED)` in `sock_sendmsg_nosec` (net/socket.c:778). The `repro` task wrote to an `AF_PACKET`/`SOCK_RAW` socket using a `PACKET_TX_RING` (TPACKET_V1), and `packet_sendmsg` returned -529. That value is -EIOCBQUEUED, which a synchronous `sendmsg` must never return.\n\nI found the source of the value by reading the TX ring pages in the dump. Frame 0 has these fields:\n- `tp_status` is 4 (`TP_STATUS_WRONG_FORMAT`).\n- `tp_len` is `0xfffffdef`, which as a signed int is -529.\n\nThat `tp_len` comes from userspace, because the repro wrote it into the ring. `tpacket_fill_skb` and `tpacket_snd` read it into a signed `int` without checking it. They then treat a negative `tp_len` as an error code. `tpacket_snd` runs the `tp_len < 0` branch, sets `err = tp_len`, and returns that to `sock_sendmsg`. The user-chosen number therefore ends up as the syscall return value.\n\nI couldn't check this against the source because there is no `af_packet.c` next to the dump. I read it from the disassembly of `packet_sendmsg` instead. That function has no -529 constant and no other path that produces the value, so the ring frame is the only source I found.\n\nRoot cause: In `tpacket_snd`/`tpacket_fill_skb` (net/packet/af_packet.c), the TPACKET_V1 `tp_len` comes from the shared TX ring and is stored in a signed `int` without validation. A user value of 0xfffffdef turns into -529. It is returned as `err`, and `sock_sendmsg_nosec` then trips `BUG_ON(ret == -EIOCBQUEUED)`.\n\nFix here: In `tpacket_fill_skb()` (and the `tp_len` handling in `tpacket_snd()`), net/packet/af_packet.c, read `tp_len` as unsigned and reject any value above the maximum frame or MTU size with `-EMSGSIZE` or `-EINVAL`. Never assign a ring-supplied `tp_len` to `err`. Only return fixed errno values, mark the frame `TP_STATUS_WRONG_FORMAT`, and return one of those errno values.",
+ "error": null
+}

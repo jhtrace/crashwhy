@@ -1,0 +1,63 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 103.3,
+ "tool_calls": 13,
+ "tools": [
+  "ToolSearch",
+  "load_core_dump",
+  "get_panic_info",
+  "get_dmesg",
+  "get_source_location",
+  "ToolSearch",
+  "Bash",
+  "get_source_location",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "get_source_location"
+ ],
+ "commands": [
+  "ls /tmp/kcases/case05/; find / -name ring_buffer.c -path '*trace*' 2>/dev/null | head"
+ ],
+ "turns": 14,
+ "cost_usd": 0.23705269999999998,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 25884,
+  "cache_read_input_tokens": 210887,
+  "output_tokens": 11238,
+  "output_tokens_details": {
+   "thinking_tokens": 8059
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25884,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1795,
+    "cache_read_input_tokens": 32656,
+    "cache_creation_input_tokens": 2394,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2394
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is `panic_on_warn` firing on a `WARN_ON` in the ring buffer's user-mapped reader path. I could only partly pin down the cause, because the kernel source tree isn't on this machine and my shell tool is disabled.\n\n**What the dump shows**\n- The panic comes from a `WARN_ON` at `kernel/trace/ring_buffer.c:7875`, in `ring_buffer_map_get_reader()`. The call path is `tracing_buffers_ioctl` \u2192 `ring_buffer_map_get_reader`, from task `repro` (PID 375). The ioctl is `0x5220`, which I take to be the \"get reader\" request on a mapped trace buffer.\n- The faulting instruction sequence is a call to `rb_get_reader_page()` (the call site resolves to `ring_buffer.c:7874`) followed by a NULL test. I read that as `reader = rb_get_reader_page(); if (WARN_ON(!reader)) goto out;`. That is inferred from the disassembly, not from the source.\n- `panic_on_warn` is set, so the warning turned into the panic.\n\n**State of CPU 0's buffer**\n- The buffer is user-mapped: `mapped=1`, `user_mapped=1`, `resize_disabled=1`.\n- It has `nr_pages=2`, plus the reader page, which is 3 sub-buffers in total.\n- `rb_num_of_entries` works out to 436225 \u2212 307128 \u2212 129090 = 7. So the buffer is not empty, and the earlier \"empty\" checks cannot have been the reason for returning NULL.\n- `cpu_buffer->reader_page` is page id 1. It has `read=0` and `commit=4080`, so it holds unread data, yet `rb_get_reader_page()` still returned NULL.\n- The mapped-user meta page is out of step with the kernel's own state. It still reports `reader.id=2, read=4080`, while the kernel's reader is already id 1.\n- `meta.entries` (136624), `meta.overrun` (7533) and `meta.pages_lost` (2511) don't match the live counters (`entries` 436225, `overrun` 307128, `pages_lost` 102376). `last_overrun` is 7533, which matches the meta page and not `overrun`.\n- The old reader page (id 2) now sits in the ring, and it was not reset. It still has `read=4080`, a non-zero `write` and `entries` counter, and `real_end=3084`. The HEAD flag on `commit_page->list.next` points at this stale page.\n- The cached `cpu_buffer->head_page` is id 0, but the page the HEAD flag points to is id 2. So `head_page` is stale.\n- The dmesg lines before the warning report \"commit overrun lost N events\". That points to heavy overwrite load while the buffer was mapped.\n\n**Conclusion**\nThe reader-page swap in `rb_get_reader_page()` and the meta-page update done for mapped buffers (`ring_buffer_map_get_reader()`) have gone out of sync. The kernel swapped in a new reader page. The old reader page went back into the ring without being reset. The mapped meta page and the cached head were left stale. Then `rb_get_reader_page()` returned NULL for a buffer that still had data, and the caller treated that as an impossible condition.\n\nI could not confirm the exact line in `rb_get_reader_page()` that returns NULL. That check is at `ring_buffer.c:5983`, which is the line to look at next.\n\nRoot cause: In the mapped-buffer (`ring_buffer_map_get_reader`) path of `kernel/trace/ring_buffer.c`, `rb_get_reader_page()` returns NULL for a non-empty buffer, which trips `WARN_ON(!reader)` at line 7875. The swap leaves the old reader page un-reset in the ring (`read=4080`, stale `write`/`entries`). The cached `head_page` and the user meta page (`reader.id=2`) are also stale. `panic_on_warn` then turns the warning into a panic.\n\nFix here: `kernel/trace/ring_buffer.c`, in `rb_get_reader_page()` (the NULL-return path near line 5983) and its caller `ring_buffer_map_get_reader()` (line 7874). Reset the old reader page (`write`, `entries`, `page->commit`, `real_end`, `read`) and re-find the head with `rb_set_head_page()` before the next swap. Update the meta page (`rb_update_meta_reader()`, `rb_update_meta_page()`) in the same `reader_lock` section as the swap. Make `ring_buffer_map_get_reader()` handle a NULL reader gracefully instead of using `WARN_ON`.",
+ "error": null
+}

@@ -1,0 +1,55 @@
+{
+ "case": "case06",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 32.8,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_vmcore",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command",
+  "run_drgn_command"
+ ],
+ "commands": [],
+ "turns": 8,
+ "cost_usd": 0.14282820000000002,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 24707,
+  "cache_read_input_tokens": 157642,
+  "output_tokens": 2820,
+  "output_tokens_details": {
+   "thinking_tokens": 591
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 24707,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1418,
+    "cache_read_input_tokens": 32810,
+    "cache_creation_input_tokens": 1064,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1064
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The kernel panicked in the Bluetooth module, in `l2cap_sock_cleanup_listen()`, because it used a child socket's channel pointer after it had been cleared. I couldn't read the module source (no `l2cap_sock.c` in the environment), so the cause of the NULL `chan` comes from the dump and the stack frames, not from reading the code.\n\n**What happened**\n- KASAN reported a NULL pointer read at address 0x8 in `l2cap_chan_hold_unless_zero+0x70` (`net/bluetooth/l2cap_core.c:511`). `panic_on_warn` then turned that report into the panic.\n- The task was `repro` (pid 2609), closing an L2CAP listening socket. Its path was `close` \u2192 `sock_close` \u2192 `l2cap_sock_release` \u2192 `l2cap_sock_cleanup_listen` (`l2cap_sock.c:1535`) \u2192 `l2cap_chan_hold_unless_zero(chan)`.\n- `l2cap_sock_cleanup_listen` takes each queued child with `bt_accept_dequeue(parent)`, then reads the child's channel with `l2cap_pi(sk)->chan`. For the child it dequeued (`sk` = 0xffff88800b828800), that value is NULL.\n- That child is already torn down: `sk_socket` is NULL, `sk_user_data` is NULL, and its state is 2.\n- The log shows hci0 command timeouts and repeated \"Ignoring HCI_Connection_Complete for existing connection\" just before the crash. That points to the connection teardown path running at the same time as the listener close. I did not trace that path, so this is an inference.\n- The kernel log doesn't show what cleared `chan`. The `chan` field is probably cleared when the child's channel is torn down in `l2cap_sock_destruct` or the kill path.\n\n**Bug:** `l2cap_sock_cleanup_listen` assumes every child on the accept queue still has a valid `l2cap_pi(sk)->chan`. A child can already have lost its channel but still be on the queue.\n\nRoot cause: `l2cap_sock_cleanup_listen()` (`net/bluetooth/l2cap_sock.c:~1535`) passes `l2cap_pi(sk)->chan` to `l2cap_chan_hold_unless_zero()` without a NULL check. The child socket from `bt_accept_dequeue()` has already had its channel detached by a concurrent teardown, so the function dereferences NULL at offset 8 (the kref).\n\nFix here: In `l2cap_sock_cleanup_listen()`, read `chan` for each dequeued child and skip the child if it is NULL, before calling `l2cap_chan_hold_unless_zero()`. Make the channel detach (clearing `pi->chan` in `l2cap_sock_destruct`/`l2cap_sock_kill`) and the accept-queue removal happen under the same lock or ordering, so a socket can't sit on the accept queue with no channel.",
+ "error": null
+}

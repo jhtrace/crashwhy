@@ -1,0 +1,68 @@
+{
+ "case": "case19",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 80.9,
+ "tool_calls": 20,
+ "tools": [
+  "ToolSearch",
+  "load_core_dump",
+  "get_panic_info",
+  "get_dmesg",
+  "eval_expression",
+  "eval_expression",
+  "load_core_dump",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "eval_expression",
+  "get_source_location"
+ ],
+ "commands": [],
+ "turns": 21,
+ "cost_usd": 0.20580720000000002,
+ "usage": {
+  "input_tokens": 40,
+  "cache_creation_input_tokens": 21529,
+  "cache_read_input_tokens": 444912,
+  "output_tokens": 7512,
+  "output_tokens_details": {
+   "thinking_tokens": 3628
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 21529,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1437,
+    "cache_read_input_tokens": 30166,
+    "cache_creation_input_tokens": 529,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 529
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The panic is a `WARN_ON` that fired with `panic_on_warn` set. It isn't a hardware fault or a hang.\n\n**What happened**\n- The panic message is \"Kernel panic - not syncing: panic_on_warn set\". The warning is at `net/mac80211/offchannel.c:402`, in `ieee80211_start_next_roc()`.\n- It was called from `ieee80211_scan_work()` (`scan.c`), running on the cfg80211 wiphy work item on CPU 3.\n- I had no source, so I read the code from the stack frames and the structure contents.\n- In `ieee80211_start_next_roc()`, the head of `local->roc_list` is the `ieee80211_roc_work` at `0xffff8880022aeb00`. That entry already has `started=true` and `notified=true`, with `hw_begun=false` and `on_channel=false`.\n- The `WARN_ON` fires when `start_next_roc()` is asked to start a ROC that is already started. From memory of the upstream code, that check is `WARN_ON(roc->started)`. The disassembly doesn't match that exactly, so treat this part as likely rather than confirmed.\n- At that moment `local->scanning` is 0 and `scan_req` is NULL. So the scan had just finished or been aborted, and `scan_work` went on to start the next ROC.\n- The ROC and the scan therefore overlapped. A ROC was already started and had notified userspace, but the scan completion path blindly called `start_next_roc()` for it again.\n\n**Cause in the code**\n- `ieee80211_scan_work()` calls `ieee80211_start_next_roc()` when a scan ends, without checking that the head ROC is still unstarted.\n- Or the scan was allowed to start while a ROC was already running.\n\nRoot cause: `ieee80211_scan_work()` finished or aborted a scan and called `ieee80211_start_next_roc()` while the head entry of `local->roc_list` was already started (`started=true`, `notified=true`). That tripped `WARN_ON(roc->started)` at `offchannel.c:402`, and `panic_on_warn` turned the warning into a panic.\n\nFix here: in `net/mac80211/offchannel.c`, make `ieee80211_start_next_roc()` skip a head ROC that is already `started`, instead of warning. Also fix the scan/ROC interaction in `net/mac80211/scan.c`: don't start a scan while a ROC is started, and don't call `start_next_roc()` at the end of `ieee80211_scan_work()` for a started ROC.",
+ "error": null
+}
