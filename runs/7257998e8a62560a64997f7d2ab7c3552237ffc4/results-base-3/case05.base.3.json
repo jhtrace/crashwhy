@@ -1,0 +1,85 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 36.5,
+ "tool_calls": 20,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case05/core",
+  "set solib-search-path /tmp/cases/case05",
+  "bt 15",
+  "info sharedlibrary",
+  "frame 1",
+  "info proc mappings",
+  "disassemble /s RunTimers",
+  "info symbol 0x7fd62b78f160",
+  "info functions Plugin|Unload|Timer",
+  "x/24gx 0x5574d035d1c0",
+  "info threads",
+  "x/s 0x5574d035a000",
+  "info functions ^[A-Za-z_]+$",
+  "x/s *(char**)(0x5574d035d1c0+16)",
+  "info functions dl|Register|Unregister|Timer",
+  "info functions ServePlugins|dlclose|dlopen|Timer|timer"
+ ],
+ "turns": 21,
+ "cost_usd": 0.1362107,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 19731,
+  "cache_read_input_tokens": 227147,
+  "output_tokens": 3452,
+  "output_tokens_details": {
+   "thinking_tokens": 589
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 19731,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 963,
+    "cache_read_input_tokens": 28671,
+    "cache_creation_input_tokens": 226,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 226
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call through a timer callback that points into `plugin.so` after that library was unloaded.\n\n- **Crash site:** Thread 1 got SIGSEGV at `0x7fd62b78f160`. That address is in none of the mapped modules (`info symbol` finds nothing, and the mappings show a gap there). The caller is `RunTimers()` at `app.cpp:296`, which runs on the `ServePlugins` worker thread. It does `call *%rbp`, where `%rbp` is the callback it copied from the `g_timers` table.\n- **Timer table:** `g_timers` is an array of 24-byte entries, each holding a callback, a context pointer and a name.\n  - Entry 0 is `heartbeat`, a callback inside `fabd` itself, and it is fine.\n  - Entry 1 has callback `0x7fd62b78f160` and context `0x5574d3f1cd60`. Its name pointer is `0x7fd62b790000`, which is also in the gap.\n  - The callback and name both point into the same unmapped range. That range is where `plugin.so` was mapped before it was unloaded. Only `libvendor.so` and the system libraries are still mapped near it.\n- **Why it faults:** The plugin was unloaded, probably by `dlclose`, but its timer entry was never removed from `g_timers`. The next `RunTimers()` pass jumped into unmapped memory.\n- **Locking:** `RunTimers` copies the callback and context while holding `g_timerLock`, then releases the lock before calling. So even a lock-protected unregister can't stop a call that is already in flight.\n- **Not the cause:** `libvendor.so` is not involved. It is mapped and intact, and the fault address isn't inside it.\n- **Limits of this analysis:** Symbol lookup for `fabd`'s own functions returned nothing, so I couldn't find the exact `dlclose` call site or the registration function by name. I also couldn't read the source, because `/src/fabd/app.cpp` isn't available. The conclusion rests on the table contents and the memory map.\n\nRoot cause: `plugin.so` was unloaded while its timer callback (entry 1 in `g_timers`) was still registered. `RunTimers()` at `app.cpp:296` then called the stale function pointer, which is now unmapped memory, and the process took SIGSEGV.\n\nFix here: in `fabd`'s plugin unload path in `app.cpp`, remove all of the plugin's timers from `g_timers` before calling `dlclose`. Also make `RunTimers` (`app.cpp:290-296`) safe against a callback that is already running when the plugin is unloaded. For example, keep the lock held during the call, or use a refcount or generation count that the unload path waits on. `plugin.so` could also unregister its own timers in a shutdown hook.",
+ "error": null
+}

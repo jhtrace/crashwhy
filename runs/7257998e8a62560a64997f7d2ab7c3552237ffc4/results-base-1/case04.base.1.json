@@ -1,0 +1,81 @@
+{
+ "case": "case04",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 40.5,
+ "tool_calls": 18,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case04/",
+  "core-file /tmp/cases/case04/core",
+  "set solib-search-path /tmp/cases/case04",
+  "info sharedlibrary",
+  "info proc mappings",
+  "frame 1",
+  "info source",
+  "x/6i 0x55d0e0a31650",
+  "disassemble ComputeFee",
+  "info symbol 0x55d0e0a325a0",
+  "x/8xb 0x55d0e0a31674",
+  "info symbol 0x55d0e0a31670",
+  "x/8xb 0x55d0e0a31670 - 0x55d0e0a31670 + 0x1670 + 0 ",
+  "python print(open('/tmp/cases/case04/fabd','rb').read()[0x5674:0x567c].hex())"
+ ],
+ "turns": 19,
+ "cost_usd": 0.1194982,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 15631,
+  "cache_read_input_tokens": 188862,
+  "output_tokens": 3804,
+  "output_tokens_details": {
+   "thinking_tokens": 1119
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15631,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1122,
+    "cache_read_input_tokens": 23893,
+    "cache_creation_input_tokens": 906,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 906
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "**Findings**\n\n- The crash is a SIGSEGV in thread 1, in the billing thread. The faulting PC is `0x55d0e0631650`, which isn't mapped. The stack is `ComputeFee` (`app.cpp:347`), called from the `ServeBilling` lambda (`app.cpp:371`), called from `std::thread`.\n- `ComputeFee` starts with `call RateFor`. `RateFor` is at `0x55d0e0a31650`, and the call jumped to `0x55d0e0631650`, which is exactly 0x400000 lower.\n- The call bytes in the core are `e8 d7 ff bf ff`. The same bytes in the on-disk `fabd` (file offset 0x5674) are `e8 d7 ff ff ff`.\n- So the code page in memory differs from the binary by one bit. Bit 0x40 of the third displacement byte, at `0x55d0e0a31677`, was cleared. That sent the call to a wrong address.\n- The faulting code isn't a logic bug. `RateFor` masks its argument with `&3`, so `plan=0` is harmless.\n- `plugin.so` doesn't appear in the core's mappings, so I found no evidence that it is involved. `libvendor.so`'s mapping starts at `0x7f772a153000`. That is far from the corrupted address, and nothing in the stack points to it.\n\nI couldn't tell from the core what changed the byte. Two explanations fit:\n- Something wrote to the executable page, for example after an `mprotect` to make it writable, a patching or hooking routine, or a stray write through a pointer into text. That could be our code or the vendor library's.\n- A hardware or memory fault flipped a bit.\n\nI didn't find the writer.\n\n**Next steps to find it**\n- Check whether this host has memory errors (ECC logs, memtest). A single bit flip points that way.\n- If it keeps happening, run with the text pages kept read-only (W^X). Look for any `mprotect(PROT_WRITE|PROT_EXEC)` or self-patching in `fabd`, `plugin.so` or `libvendor.so`. A watchpoint or `mprotect` audit on that page would catch the writer.\n\nRoot cause: The `call RateFor` instruction in `ComputeFee` was corrupted in memory. One bit of its displacement changed (`ff` became `bf` at `0x55d0e0a31677`), so the call jumped to unmapped `0x55d0e0631650`. The code on disk is correct, and I couldn't identify what wrote the bad bit.\nFix here: This isn't a source fix in `ComputeFee`. Find what modifies the executable page at runtime. Audit any writable-executable `mprotect` or code patching in `fabd`, `plugin.so` and `libvendor.so`, and rule out a hardware memory fault on the host.",
+ "error": null
+}

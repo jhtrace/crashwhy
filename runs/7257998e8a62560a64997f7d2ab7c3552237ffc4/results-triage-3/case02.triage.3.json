@@ -1,0 +1,61 @@
+{
+ "case": "case02",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 13.7,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "list app.cpp:435,470",
+  "p g_session",
+  "thread apply 2 22 bt",
+  "x/12i $pc-30"
+ ],
+ "turns": 8,
+ "cost_usd": 0.0576433,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 9396,
+  "cache_read_input_tokens": 69653,
+  "output_tokens": 1307,
+  "output_tokens_details": {
+   "thinking_tokens": 15
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 9396,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 647,
+    "cache_read_input_tokens": 16522,
+    "cache_creation_input_tokens": 2040,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2040
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`fabd` crashed with SIGSEGV in thread 1 (LWP 2711). `HandleRequest` (app.cpp:455) called `strlen(g_session->name)`, where the name field sits at offset 4 in `Session`. The disassembly shows it loading the global `g_session` and computing `lea rdi,[rax+4]`. In the core, `g_session` is `0x0`, so `strlen` read address 0x4 and faulted.\n\nTriage says `CloseSession` (app.cpp:442) clears `g_session`. It is called from `OnDisconnect` (app.cpp:449), and `main` sets it at app.cpp:461. Nothing in the code orders the clear against a request that is already running.\n\nI couldn't read the source, because `/src/fabd/app.cpp` isn't on this machine. I also didn't confirm which thread ran `OnDisconnect`. The stack of the thread that did the clear is gone, and the other threads are idle: 16 pool workers, 3 stats pollers, and a control reader blocked in `read`. The stack shows `HandleRequest` was called as `HandleRequest(\"stats\")` from a `std::thread`. So a disconnect cleared the global while a stats request was still in flight. This is a race, not memory corruption.\n\nRoot cause: `OnDisconnect` calls `CloseSession`, which sets the global `g_session` to NULL (app.cpp:442/449). `HandleRequest` (app.cpp:455) was running on another thread and still dereferenced `g_session` without a check or any lock. It passed `g_session->name` to `strlen` and faulted at address 0x4.\nFix here: In `fabd` app.cpp, protect `g_session` with a lock or a `shared_ptr` snapshot. `HandleRequest` (line 455) should take a local copy and check it for NULL before use. `CloseSession` (line 442) should wait for in-flight requests to finish before it clears or frees the session.",
+ "error": null
+}

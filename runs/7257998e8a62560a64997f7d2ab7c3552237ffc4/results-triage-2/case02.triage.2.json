@@ -1,0 +1,59 @@
+{
+ "case": "case02",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 12.4,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "list app.cpp:436,470",
+  "p g_session",
+  "x/8i $pc-20"
+ ],
+ "turns": 7,
+ "cost_usd": 0.051156,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 8071,
+  "cache_read_input_tokens": 69680,
+  "output_tokens": 1188,
+  "output_tokens_details": {
+   "thinking_tokens": 20
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8071,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 607,
+    "cache_read_input_tokens": 16536,
+    "cache_creation_input_tokens": 702,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 702
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`fabd` crashed with SIGSEGV in `strlen`, called from `HandleRequest` (app.cpp:455). I couldn't read the source because `/src/fabd/app.cpp` isn't on this machine. The call chain and the code that clears the pointer come from the automated triage and the disassembly.\n\n- The global `g_session` is NULL in the core dump (`p g_session` returned `0x0`).\n- `HandleRequest` computes the address `g_session + 4`, which is the address of a string field, and passes it to `strlen`. With `g_session` NULL, that address is 0x4, the fault address.\n- The triage says `CloseSession` (app.cpp:442) sets `g_session` to NULL. `OnDisconnect` (app.cpp:449) calls `CloseSession`. `main` sets `g_session` at app.cpp:461.\n- A disconnect therefore cleared the session while a request thread was still using it. `HandleRequest` doesn't check the pointer or hold any lock that would stop this.\n- The other threads are idle: 16 pool workers waiting, 3 stats pollers sleeping, and 2 blocked threads. `libvendor.so` isn't involved.\n\nRoot cause: `OnDisconnect` calls `CloseSession`, which sets the global `g_session` to NULL (app.cpp:442/449). This races with `HandleRequest`, which dereferences `g_session` without a check (`strlen(g_session->name)` at app.cpp:455). The fault address is 0x4.\n\nFix here: in `HandleRequest` (app.cpp:455), take a local copy of `g_session` under a lock, or hold a `shared_ptr`, and return early if it is NULL. In `CloseSession` (app.cpp:442), clear the pointer under the same lock, and only after in-flight requests have finished.",
+ "error": null
+}

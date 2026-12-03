@@ -1,0 +1,77 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 30.2,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case06/core",
+  "set solib-search-path /tmp/cases/case06",
+  "bt 15",
+  "info sharedlibrary",
+  "x/12i $pc-30",
+  "info registers",
+  "frame 1",
+  "info locals",
+  "x/25i 0x00005632381050fb-90",
+  "info symbol 0x56323810a000",
+  "x/2gx *(long*)0x5632381090e8",
+  "thread apply all bt 6"
+ ],
+ "turns": 17,
+ "cost_usd": 0.14701920000000002,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 25627,
+  "cache_read_input_tokens": 139812,
+  "output_tokens": 3049,
+  "output_tokens_details": {
+   "thinking_tokens": 612
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25627,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1314,
+    "cache_read_input_tokens": 21552,
+    "cache_creation_input_tokens": 13242,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 13242
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free of `g_ring` in our code, `fabd`. It is not a bug in `libvendor.so`.\n\n- **Crash site:** thread 1 took SIGSEGV in `vendor_checksum` (`libvendor.so`), called from `PumpRing()` at `app.cpp:167`. The faulting instruction was `movzbl (%rdi),%edx`, with `rdi=0x56323810a000` and `rsi` equal to the garbage end pointer `0xa488\u2026`.\n- **Bad arguments:** `PumpRing` loads `g_ring` and passes `g_ring->data` (offset 0) and `g_ring->len` (offset 8) to `vendor_checksum`. The vendor function just walks `len` bytes, so it ran off the end of the mapping.\n- **Freed struct:** the `g_ring` struct at `0x563255586e30` is a freed heap chunk. Its first qword is `0x563238108960`, which is not a valid data pointer. Its second qword is `0xa488468411ddaecd`, which looks like a glibc tcache key rather than a length. `len` was therefore garbage.\n- **Where it was freed:** `ResetRing()` is the code that does this. It calls `free(g_ring->data)` and then `free(g_ring)`, and never sets `g_ring` to NULL.\n- **No synchronization:** `PumpRing` runs in its own thread and reads `g_ring` with no lock, refcount or ordering against `ResetRing`. `ServeRing` (`app.cpp:176`) is the one joining the pump thread, and it was still waiting in `join()` when the crash hit.\n- **Unconfirmed:** the core shows no thread inside `ResetRing`, so I didn't see the free happen. I'm inferring it from the freed chunk contents and the `ResetRing` code.\n\nRoot cause: In `fabd` (`app.cpp`), `ResetRing()` frees `g_ring->data` and `g_ring` and leaves the global pointer dangling. `PumpRing()` (`app.cpp:167`) then reads the freed struct without any synchronization. It passes the garbage `data` and `len` to `vendor_checksum`, which reads off the end of the mapping and takes SIGSEGV.\n\nFix here: `app.cpp`, `ResetRing`, `PumpRing` and `ServeRing` (lines ~160\u2013176). Join or stop the pump thread before `ResetRing` frees the ring. Alternatively, guard `g_ring` with a mutex or `shared_ptr`. Set `g_ring = nullptr` after freeing. Make `PumpRing` take a snapshot under the lock, check for null and `len`, and only then call `vendor_checksum`.",
+ "error": null
+}

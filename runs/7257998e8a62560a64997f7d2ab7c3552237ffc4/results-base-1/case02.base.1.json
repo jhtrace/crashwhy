@@ -1,0 +1,73 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 25.4,
+ "tool_calls": 14,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case02/",
+  "core-file /tmp/cases/case02/core",
+  "set solib-search-path /tmp/cases/case02",
+  "frame 1",
+  "x/14i $pc-40",
+  "info registers rdi rsi rax",
+  "info symbol 0x55ffc8daf128",
+  "x/gx 0x55ffc8daf128",
+  "thread apply all bt 6",
+  "disassemble ControlReader"
+ ],
+ "turns": 15,
+ "cost_usd": 0.1384211,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 25427,
+  "cache_read_input_tokens": 152831,
+  "output_tokens": 2139,
+  "output_tokens_details": {
+   "thinking_tokens": 166
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25427,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 717,
+    "cache_read_input_tokens": 33579,
+    "cache_creation_input_tokens": 1016,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1016
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null-pointer dereference in our own `HandleRequest` (fabd, `app.cpp:455`). The vendor library `libvendor.so` was not involved.\n\n**What the core shows**\n- Thread 1 (LWP 2711) died with SIGSEGV inside `strlen`. Its caller is `HandleRequest(what=\"stats\")`, running on a worker thread.\n- In `HandleRequest`, the instructions just before the call load the global `g_session`, compute `g_session + 4`, and call `strlen` on that address. The `+4` looks like a name or string field at offset 4 of the session struct.\n- In the core, `g_session` (in `.bss` at 0x55ffc8daf128) is 0x0. `rdi` was 0x4 at the crash, which is `NULL + 4`.\n- The result of that `strlen` is passed to `vendor_render` as the length. The crash happens before the vendor code runs.\n- No other thread was running code that could have set or cleared `g_session`. The main thread (`ServeSessions`) is blocked in `join()`. `ControlReader` is blocked in `read()` and its code doesn't touch `g_session`. The remaining threads are idle `StatsPoller` and `PoolWorker` threads.\n- I couldn't tell from the core whether `g_session` was never assigned or was cleared after being set. I had no source and didn't find the code that writes it.\n\nRoot cause: `HandleRequest` in fabd (`app.cpp:455`) reads the global `g_session` without a null check. A \"stats\" request reached it while `g_session` was still NULL, so `strlen(g_session + 4)` read address 0x4 and crashed.\n\nFix here: in `HandleRequest` (`app.cpp:455`), check that `g_session` is non-NULL and return an error or default if it isn't. Also make sure `g_session` is set before the request threads start, or guard it with a lock or atomic if it can be reset while they run.",
+ "error": null
+}

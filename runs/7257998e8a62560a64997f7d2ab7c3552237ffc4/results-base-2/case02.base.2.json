@@ -1,0 +1,80 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 28.5,
+ "tool_calls": 18,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case02/core",
+  "set solib-search-path /tmp/cases/case02",
+  "frame 1",
+  "info registers rdi rsi rax",
+  "x/12i $pc-30",
+  "p g_session",
+  "info symbol 0x55ffc8daf128",
+  "thread apply all bt 6",
+  "disassemble ControlReader",
+  "disassemble ServeSessions",
+  "info functions Session",
+  "disassemble CloseSession",
+  "disassemble 'std::thread::_State_impl<std::thread::_Invoker<std::tuple<ServeSessions()::<lambda()> > > >::_M_run'"
+ ],
+ "turns": 19,
+ "cost_usd": 0.15288930000000003,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 26329,
+  "cache_read_input_tokens": 217653,
+  "output_tokens": 2576,
+  "output_tokens_details": {
+   "thinking_tokens": 194
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 26329,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 775,
+    "cache_read_input_tokens": 34353,
+    "cache_creation_input_tokens": 1143,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1143
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null-pointer dereference in `HandleRequest` (`/src/fabd/app.cpp:455`), caused by a race on the global `g_session`. I didn't disassemble `ServeSessions` itself, so the thread layout below is inferred from the backtraces, not read from its code.\n\n- **Crash site:** thread 1 (LWP 2711) died with SIGSEGV inside `strlen`, called from `HandleRequest(what=\"stats\")`.\n- **Null pointer:** the call computes `strlen(g_session + 4)`, and `g_session` is `0x0` in the core, so `strlen` was handed address `0x4`.\n- **What nulled it:** `CloseSession()` (app.cpp:439) sets `g_session = NULL`, then calls `close(g_session->fd)`, then `free()`. It does this with no lock and no check that other threads are done with the session.\n- **The race:** the main thread is parked in `ServeSessions()` (app.cpp:466), joining thread 1, which is running `HandleRequest`. `HandleRequest` reads the `g_session` global unsynchronized and with no null check, so it can run after (or while) `CloseSession` clears it.\n- **Not involved:** `plugin.so` and `libvendor.so` are not in the crashing path. The other 20 threads are idle pool workers, `StatsPoller` sleepers and `ControlReader`.\n\nRoot cause: `HandleRequest` reads the global `g_session` and dereferences it (`strlen(g_session->name)`) with no lock or null check. `CloseSession` can null and free that same session concurrently, which is a lifetime race in fabd's own code.\n\nFix here: in `/src/fabd/app.cpp`, protect `g_session` with a mutex or a `shared_ptr`. Have `HandleRequest` (line ~455) take a local copy or reference and check it for null before use. Make `CloseSession` (line ~439) wait for in-flight requests, for example by joining the handler thread first, before it frees the session.",
+ "error": null
+}

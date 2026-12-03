@@ -1,0 +1,71 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 26.7,
+ "tool_calls": 13,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case03/",
+  "core-file /tmp/cases/case03/core",
+  "set solib-search-path /tmp/cases/case03",
+  "thread apply all bt 8",
+  "print g_dbLock.__data.__owner",
+  "info line app.cpp:419",
+  "info symbol 0x56393a8ff884",
+  "info functions ^[A-Z]",
+  "disassemble /s SaveRecord"
+ ],
+ "turns": 14,
+ "cost_usd": 0.1536193,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 27711,
+  "cache_read_input_tokens": 201113,
+  "output_tokens": 2262,
+  "output_tokens_details": {
+   "thinking_tokens": 341
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 27711,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 790,
+    "cache_read_input_tokens": 35307,
+    "cache_creation_input_tokens": 1570,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1570
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "SaveRecord locks `g_dbLock`, then returns without unlocking when the record is null or empty. The lock stays held, `FlushDb` threads block on it forever, and the watchdog aborts the process.\n\n**What the core shows**\n- The process (`/opt/fabd/fabd --role 8`) died with SIGABRT. Thread 1 is the `Watchdog` thread, which called `abort()` from `WatchdogExpired()` at `app.cpp:70`. So this was a hang, not a memory fault.\n- Threads 5, 24 and 25 are all blocked in `FlushDb()` at `app.cpp:419`, waiting on the mutex `g_dbLock`.\n- `g_dbLock.__data.__owner` is 2749. No thread with that ID is in the core. The owner has already exited, so the lock can never be released.\n- `SaveRecord` (`app.cpp:408-415`) takes `g_dbLock` at line 410. If the argument is null or empty, it jumps from `+31` and `+36` to `+64`, returns -1, and skips the `pthread_mutex_unlock` at line 413. The unlock only runs on the success path, which also does `g_records++`.\n- The other threads are idle: the pool workers wait on a condition variable, the stats pollers sleep, and the control reader waits on `read`. Nothing in `libvendor.so` or `plugin.so` is involved in the hang.\n\nI read this from the disassembly. The `/src/fabd/app.cpp` source isn't available here. I didn't check which caller passed the bad record.\n\nRoot cause: `SaveRecord()` in `fabd` (`app.cpp:410`) locks `g_dbLock` and returns early on a null or empty record without unlocking. Thread 2749 then exited still owning the lock, so every `FlushDb()` call (`app.cpp:419`) blocked forever and the watchdog aborted the process.\nFix here: `SaveRecord()` in `app.cpp`, lines 408-415. Check the record before taking the lock, or use `std::lock_guard` so the lock is released on every return path. Also check the caller to find out why it passes a null or empty record.",
+ "error": null
+}
