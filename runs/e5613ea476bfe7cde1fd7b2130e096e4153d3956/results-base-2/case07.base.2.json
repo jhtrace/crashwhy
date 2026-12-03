@@ -1,0 +1,78 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 31.8,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case07/",
+  "core-file /tmp/cases/case07/core",
+  "set solib-search-path /tmp/cases/case07",
+  "x/12i $pc-20",
+  "info registers rdi rsi rdx rax rcx",
+  "frame 1",
+  "info frame",
+  "x/30i $pc-90",
+  "info symbol 0x55d38e65e000",
+  "x/4gx *(long*)0x55d38e65d0e8",
+  "x/gx 0x55d38e65d0e8",
+  "thread apply all bt 6"
+ ],
+ "turns": 18,
+ "cost_usd": 0.1512785,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 26404,
+  "cache_read_input_tokens": 141725,
+  "output_tokens": 3145,
+  "output_tokens_details": {
+   "thinking_tokens": 498
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 26404,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1340,
+    "cache_read_input_tokens": 21778,
+    "cache_creation_input_tokens": 13792,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 13792
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "PumpRing crashed because the ring buffer it reads had already been freed by ResetRing. This is a use-after-free in our own code. The checksum call in libvendor.so only hit the bad pointer.\n\n**What the core shows**\n- The crash is in thread 1 (LWP 3051), at `vendor_checksum+24`. That is the `movzbl (%rdi),%edx` byte-read loop, and it fell off the end of the mapped memory at `rdi=0x55d38e65e000`.\n- The caller is `PumpRing()` at `app.cpp:167`. From the disassembly, it loads the global `g_ring`, takes `ptr = g_ring->[0]` and `len = g_ring->[8]`, and calls `vendor_checksum(ptr, len)`.\n- `vendor_checksum` is a plain FNV-1a loop. It has no bug of its own and trusts the length it is given.\n- `g_ring` still points at `0x55d3bb10be30`. The memory there no longer looks like a ring header:\n  - The length field is garbage, `0x974484261b447ea1`.\n  - The nearby words look like allocator metadata, with `0x1011` as a chunk-size field.\n  - The \"pointer\" field is `0x55d38e65c960`, an address inside the binary's own mapping, not a heap buffer.\n  - So the loop ran with a huge length from a stale pointer until it left mapped memory.\n- `ResetRing()`, the other `ServeRing()` thread lambda, does `free(g_ring->ptr)` and then `free(g_ring)`. It never sets `g_ring = nullptr`, and it takes no lock shared with `PumpRing`.\n- `ServeRing` (thread 14) is only waiting in `join()` on the crashed thread. The thread that ran `ResetRing` has already exited.\n\n**Why it crashes**\n`PumpRing` and `ResetRing` run concurrently on the same `g_ring`. `ResetRing` frees the ring and leaves `g_ring` dangling. `PumpRing` then reads the freed struct and passes a stale pointer and length to the vendor function.\n\nThe cause is in our code, not the vendor library. I couldn't see the source for `app.cpp` (it isn't on this machine), so this is inferred from the disassembly and memory contents.\n\nRoot cause: `ResetRing()` in fabd (`app.cpp`) frees `g_ring` and its buffer while `PumpRing()` (`app.cpp:167`) is still reading them on another thread, with no lock and no reset of `g_ring`. `PumpRing` passed the freed pointer and a garbage length to `vendor_checksum`, which ran off the end of mapped memory.\n\nFix here: In fabd's `app.cpp`, protect `g_ring` with a mutex or `shared_ptr` that both `PumpRing` (line 167) and `ResetRing` take. `ResetRing` should null `g_ring` under that lock, and `PumpRing` should skip the call if the ring is null. Also check `len` against the real buffer size before calling `vendor_checksum`.",
+ "error": null
+}

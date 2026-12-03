@@ -1,0 +1,83 @@
+{
+ "case": "case04",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 33.1,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case04/",
+  "core-file /tmp/cases/case04/core",
+  "set solib-search-path /tmp/cases/case04",
+  "frame 1",
+  "x/14i $pc-50",
+  "info registers rdi rax rsi",
+  "info symbol g_session",
+  "print g_session",
+  "thread apply all bt 6",
+  "disassemble ServeSessions",
+  "info sharedlibrary",
+  "info functions -n ^[A-Za-z_]",
+  "info line app.cpp:440",
+  "disassemble _Z12CloseSessionv",
+  "info scope HandleRequest"
+ ],
+ "turns": 20,
+ "cost_usd": 0.1609542,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 27137,
+  "cache_read_input_tokens": 221682,
+  "output_tokens": 3019,
+  "output_tokens_details": {
+   "thinking_tokens": 402
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 27137,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 964,
+    "cache_read_input_tokens": 35145,
+    "cache_creation_input_tokens": 1158,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1158
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`fabd` crashed with SIGSEGV in thread 1 (LWP 2933), inside `strlen`. The cause is a null `g_session` dereferenced in `HandleRequest`. I couldn't read the source, so which code path closed the session is inferred rather than observed.\n\n- **Crash site:** the stack is `strlen` \u2190 `HandleRequest(what=\"stats\")` at `app.cpp:455` \u2190 `std::thread` \u2190 `start_thread`. `HandleRequest` loads the file-static `g_session` and calls `strlen(g_session + 4)`. The crash registers show `rdi = rax = 0x4`, which is NULL plus 4. `print g_session` in the core gives `(Session *) 0x0`.\n- **Who nulls it:** `CloseSession()` (`app.cpp:440`) copies `g_session`, sets it to 0, closes the fd, then frees the struct. It takes no lock.\n- **The race:** `HandleRequest` has no null check and takes no lock either. A request handler therefore ran after, or at the same time as, `CloseSession()`. The main thread (thread 4) is blocked in `std::thread::join()` from `ServeSessions` (`app.cpp:466`), waiting on this very thread.\n- **Other threads:** the pool workers sit idle on `g_poolWake`, the `StatsPoller` threads sleep, and `ControlReader` is in `read()`. None of them is faulting.\n- **Not involved:** `libvendor.so` is only mapped in the core, and `plugin.so` isn't loaded in it. Neither appears in any frame, so the fault is in our code.\n- **Even without a race:** if a `\"stats\"` request can arrive when no session exists, it hits the same null dereference. Either way the code assumes `g_session` is always valid.\n\nRoot cause: `HandleRequest` (`app.cpp:455`) calls `strlen(g_session->\u2026)` on a global that `CloseSession()` has already set to NULL and freed. Nothing guards that access, and no lock or lifetime rule coordinates the two functions.\n\nFix here: in `app.cpp`, make `HandleRequest` (line 455) check `g_session` for null and return an error. Protect `g_session` with a mutex, or a `shared_ptr` snapshot, shared by `HandleRequest` and `CloseSession` (line 440). Also make `ServeSessions` (line 466) join the request threads before `CloseSession()` frees the session.",
+ "error": null
+}

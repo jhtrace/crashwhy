@@ -1,0 +1,55 @@
+{
+ "case": "case06",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 11.5,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "thread 2",
+  "bt 12"
+ ],
+ "turns": 5,
+ "cost_usd": 0.04918510000000001,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 8462,
+  "cache_read_input_tokens": 53471,
+  "output_tokens": 997,
+  "output_tokens_details": {
+   "thinking_tokens": 0
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8462,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 631,
+    "cache_read_input_tokens": 16455,
+    "cache_creation_input_tokens": 1172,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1172
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The main thread (thread 2) deadlocked itself on `g_logLock`, and the watchdog then called `abort()`. The deadlock happens inside a signal handler.\n\n- **How it stuck:** `main` calls `ServeLogs` (app.cpp:254), which calls `LogWrite(\"rotating logs\")`. That call holds `g_logLock` and sleeps in `usleep` at app.cpp:233.\n- **The signal:** a reload signal arrived during that sleep. Its handler, `OnReload`, calls `LogWrite(\"reload requested\")` on the same thread. That tries to lock `g_logLock` again at app.cpp:229, and the thread is now blocked on a lock it already owns.\n- **The crash:** thread 1's `Watchdog` (app.cpp:76) noticed the stall and `WatchdogExpired` (app.cpp:70) called `abort()`, which produced the SIGABRT. The abort is deliberate. The cause is the stuck main thread.\n- **Other threads:** the other 20 threads (pool workers, stats pollers and the control reader) are idle, and `libvendor.so` isn't involved.\n\nRoot cause: The `OnReload` signal handler calls `LogWrite`, which takes the non-recursive `g_logLock` mutex. The signal interrupted the main thread inside `LogWrite` (sleeping while holding the lock), so the thread deadlocked on itself, and the watchdog aborted the process.\n\nFix here: Change `OnReload` (installed in `main`, app.cpp:249) so it only sets a `volatile sig_atomic_t` flag, or writes to a pipe, and doesn't call `LogWrite`. Then log \"reload requested\" from normal code, such as the `ServeLogs` loop at app.cpp:254. Also stop `LogWrite` sleeping (app.cpp:233) while it holds `g_logLock`.",
+ "error": null
+}

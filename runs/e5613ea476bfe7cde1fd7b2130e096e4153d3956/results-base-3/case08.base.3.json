@@ -1,0 +1,77 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 31.5,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "info sharedlibrary",
+  "bt 15",
+  "x/12i $pc-20",
+  "info registers rip rsp rax rdi rsi",
+  "frame 1",
+  "info proc mappings",
+  "disassemble RunTimers",
+  "info functions Plugin|Timer|Unload|Load",
+  "x/12gx &g_timers",
+  "thread apply all bt 6"
+ ],
+ "turns": 17,
+ "cost_usd": 0.1588487,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 28589,
+  "cache_read_input_tokens": 163587,
+  "output_tokens": 2809,
+  "output_tokens_details": {
+   "thinking_tokens": 432
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 28589,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1067,
+    "cache_read_input_tokens": 23709,
+    "cache_creation_input_tokens": 14046,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 14046
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Status: I've got the crash site. The faulting thread is jumping into an address that isn't mapped, and I'm tying that back to the plugin.\n\n**What the core shows**\n- The process is `fabd --role 5`. It died with SIGSEGV on thread 1, which is the timer thread started from `ServePlugins` (`app.cpp:328`).\n- The crashing PC is `0x7f6a93e75160`. It is in none of the mappings in the core, and `plugin.so` is not among the loaded libraries. Only `libvendor.so` and the system libraries are there. So this is a call into code that is no longer in memory, which means a plugin that was unloaded.\n- `RunTimers` (`app.cpp:296`) walks the global `g_timers` array. For each slot it:\n  1. takes `g_timerLock`,\n  2. copies the callback and its argument out of the slot,\n  3. releases the lock,\n  4. calls `callback(arg)` (`call *%rbp`).\n- Slot 1 of `g_timers` holds callback `0x7f6a93e75160` with argument `0x55ab7929cd60`. That callback is the address that faulted. It points into the address range where `plugin.so` used to be mapped.\n- The main thread is in `ServePlugins`, in a `sleep` at `app.cpp:334`. That loop is what loads and unloads plugins.\n- The other threads are idle pool workers, stats pollers and the control reader. None of them is involved.\n\n**Limits of this analysis**\n- I did not find the `dlclose` call itself, because no `dlclose` frame is on any stack.\n- I also don't have `plugin.so`'s load address.\n- I'm inferring that the plugin was unloaded while its timer was still registered. That fits everything above, but I haven't seen the unload happen.\n\nRoot cause: A timer callback registered by `plugin.so` was left in `g_timers` after the plugin was unloaded. `RunTimers` then called that dangling function pointer, which is now unmapped memory, and crashed. The call is also made after dropping `g_timerLock`, so nothing stops an unload from racing with it.\n\nFix here: In `fabd`'s `app.cpp`, unregister every timer a plugin owns before `dlclose`ing it. Do this under `g_timerLock`, and make `RunTimers` (`app.cpp:296`) unable to call a callback while its plugin is being unloaded. For example, hold the lock or a reference count across the call, or wait for in-flight callbacks to finish before `dlclose`. `plugin.so` should also cancel its own timers in its shutdown hook.",
+ "error": null
+}

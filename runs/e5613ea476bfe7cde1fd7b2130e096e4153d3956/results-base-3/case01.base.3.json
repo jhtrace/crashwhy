@@ -1,0 +1,75 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 32.5,
+ "tool_calls": 15,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case01/core",
+  "set solib-search-path /tmp/cases/case01",
+  "bt",
+  "thread apply all bt 8",
+  "print g_dbLock",
+  "info source",
+  "info sharedlibrary",
+  "disassemble /s FlushDb",
+  "info functions ^[A-Z]",
+  "disassemble /s SaveRecord",
+  "disassemble /s SpawnHelper"
+ ],
+ "turns": 16,
+ "cost_usd": 0.18326170000000003,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 33671,
+  "cache_read_input_tokens": 202137,
+  "output_tokens": 2832,
+  "output_tokens_details": {
+   "thinking_tokens": 521
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 33671,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1136,
+    "cache_read_input_tokens": 37358,
+    "cache_creation_input_tokens": 3730,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3730
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The process aborted itself because a thread leaked `g_dbLock`. The lock is never released, so the watchdog killed the process.\n\n**What the core shows**\n- Thread 1 (LWP 2817) is the `Watchdog` thread. It called `WatchdogExpired()` (`app.cpp:70`), which called `abort()` and raised SIGABRT.\n- Threads 21, 22 and 23 are `FlushDb()` workers, blocked at `app.cpp:419` in `pthread_mutex_lock(&g_dbLock)`.\n- `g_dbLock` is held (`__lock=2`, `__nusers=1`) with `__owner = 2818`. No thread with TID 2818 exists in the core, so the owner exited without unlocking. A mutex owned by a dead thread can never be released.\n- All the other threads are idle: the pool workers wait on a condition variable, the stats pollers sleep, and the control reader waits on a `read`. So this is a hang that the watchdog turned into an abort, not a memory crash.\n- I didn't find a plugin.so frame in any stack. No thread was inside `libvendor.so`, so the third-party library isn't implicated.\n\n**Where the lock leaks**\nIn `SaveRecord(const char*)` (`app.cpp:408-415`), the disassembly shows this sequence:\n1. It locks `g_dbLock` at +23.\n2. If the argument is NULL (`test rbx,rbx; je`) or an empty string (`cmpb $0,(%rbx); je`), it jumps to +64.\n3. At +64 it sets `eax = -1` and returns without calling `pthread_mutex_unlock`.\n\nThe success path does unlock, at +48.\n\nSo the first call with a NULL or empty record returns -1 with the mutex still locked. That is presumably what thread 2818 did before it exited. Every later `FlushDb()` or `SaveRecord()` call then blocks forever. After the watchdog's timeout, `abort()` fires.\n\nRoot cause: `SaveRecord()` in `/src/fabd/app.cpp` (lines ~410-412) returns -1 early on a NULL or empty record while still holding `g_dbLock`. The lock leaks, `FlushDb()` threads block forever, and the watchdog aborts the process.\nFix here: In `SaveRecord()` in `app.cpp`, validate the argument before taking `g_dbLock`, or use `std::lock_guard<std::mutex>`, so every return path unlocks. Also check the callers that pass NULL or empty records.",
+ "error": null
+}

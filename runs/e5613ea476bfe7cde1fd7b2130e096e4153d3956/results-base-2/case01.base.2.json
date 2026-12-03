@@ -1,0 +1,93 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 46.7,
+ "tool_calls": 25,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_print",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case01/",
+  "core-file /tmp/cases/case01/core",
+  "set solib-search-path /tmp/cases/case01",
+  "thread apply all bt 8",
+  "info threads",
+  "info sharedlibrary",
+  "info line app.cpp:419",
+  "info functions .",
+  "info functions vendor",
+  "disassemble /s FlushDb",
+  "info functions -n _Z",
+  "info functions app.cpp",
+  "info scope app.cpp:400",
+  "info symbol 0x55d76c3d7870",
+  "x/60i 0x55d76c3d6e9a-0x100",
+  "disassemble /s ServeRecords",
+  "info line app.cpp:400",
+  "disassemble /s 'ServeRecords()::{lambda()#1}::operator()() const'",
+  "disassemble /s SaveRecord"
+ ],
+ "turns": 26,
+ "cost_usd": 0.25738700000000003,
+ "usage": {
+  "input_tokens": 34,
+  "cache_creation_input_tokens": 42045,
+  "cache_read_input_tokens": 488290,
+  "output_tokens": 4031,
+  "output_tokens_details": {
+   "thinking_tokens": 555
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 42045,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 855,
+    "cache_read_input_tokens": 47906,
+    "cache_creation_input_tokens": 1556,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1556
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Root cause: `SaveRecord()` in fabd (`/src/fabd/app.cpp`, lines 410\u2013411) takes `g_dbLock` and then returns -1 without unlocking when its input is NULL or an empty string. The lock stays held, so the `FlushDb` threads and the watchdog's check eventually hang or time out.\n\nEvidence from the core:\n- **Crash site:** The crash is a deliberate `abort()`. Thread 1 is the `Watchdog` thread, and its call chain is `Watchdog` \u2192 `WatchdogExpired` (`app.cpp:70`) \u2192 `abort()`. This is a watchdog timeout, not a memory fault.\n- **Blocked threads:** Threads 21, 22 and 23 are blocked in `pthread_mutex_lock(&g_dbLock)` at `FlushDb` (`app.cpp:419`). The pool workers and `StatsPoller` threads are idle.\n- **Dead owner:** `g_dbLock` is `__lock=2, __owner=2818, __nusers=1`. LWP 2818 is not among the 25 threads in the core, so the thread that locked the mutex has already exited without unlocking it. `FlushDb` itself locks and unlocks correctly.\n- **Leaking code path:** In the disassembly of `SaveRecord(const char*)`, `pthread_mutex_lock` is called at line 410. If the pointer is NULL (`test %rbx,%rbx`) or the first byte is 0 (`cmpb $0,(%rbx)`), the code jumps to +64 and returns -1. That jump skips the `pthread_mutex_unlock` at line 413. Only the success path unlocks.\n\nI didn't confirm which caller passed the empty or NULL record. plugin.so wasn't loaded in this core and libvendor.so isn't involved in the stuck path.\n\nFix here: `SaveRecord()` in `/src/fabd/app.cpp:409-415`. Use `std::lock_guard<std::mutex>`, or validate the argument before locking, so every return path releases `g_dbLock`. Optionally also give the watchdog's callers a `try_lock` with a timeout.",
+ "error": null
+}

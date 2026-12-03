@@ -1,0 +1,101 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 47.1,
+ "tool_calls": 28,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case02/core",
+  "set solib-search-path /tmp/cases/case02",
+  "bt 20",
+  "frame 9",
+  "info source",
+  "x/12gx 0x7f6450000bc0-16",
+  "info symbol 0x7f6450000bc0",
+  "x/s 0x7f6450000b60",
+  "x/24i 0x000055a9538acfbd-80",
+  "info functions .",
+  "x/8gx &g_cache",
+  "x/60i FillCache",
+  "x/16s 0x7f6450000a80",
+  "x/40gx 0x7f6450000ab0",
+  "x/8gx &g_frames",
+  "p g_frameSize",
+  "thread apply all bt 6",
+  "info symbol 0x7f646b0ecdb4",
+  "x/30i 0x55a9538ad001",
+  "info functions vendor|Vendor|fab_|hello",
+  "x/14i SendHello",
+  "info symbol 0x55a9538acf10",
+  "x/12i BuildFrame",
+  "x/s g_banner"
+ ],
+ "turns": 29,
+ "cost_usd": 0.226648,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 37516,
+  "cache_read_input_tokens": 325640,
+  "output_tokens": 4396,
+  "output_tokens_details": {
+   "thinking_tokens": 892
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 37516,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 770,
+    "cache_read_input_tokens": 45651,
+    "cache_creation_input_tokens": 1032,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1032
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption in our own code, not in the vendor library.\n\n**What happened**\n- Thread 1 aborted with `free(): invalid size`. It was in `TrimCache()` at `app.cpp:120`, freeing `g_cache[0]` (`0x7f6450000bc0`).\n- The malloc chunk header in front of that block was overwritten with ASCII text. The bytes before it read `\u2026b-07 tls on=ok`.\n- `ServeHello` allocates four frame buffers of `g_frameSize` = 64 bytes each. The first is at `0x7f6450000b70`, and `g_cache[0]` is the next chunk in the heap.\n- `SendHello(i)` calls `BuildFrame(g_frames[i], g_banner)`. `BuildFrame` is a plain byte-copy loop, a hand-rolled `strcpy` that checks no length.\n- `g_banner` is `\"FABNET/2.1 route=EU-WEST-3 stats=on build=2026.11.30-rc4 node=fab-07 tls=on ok\"`. That is about 78 characters plus the NUL, so it is longer than 64 bytes.\n- Each copy runs about 15 bytes past the end of its buffer. It overwrites the next chunk's size field and the start of its data. In the dump, that is the start of the `\"route-0\"` string that `FillCache` wrote into `g_cache[0]`.\n- `TrimCache` then frees `g_cache[0]` and glibc detects the bad size.\n\nAll the code involved is in `fabd`. `libvendor.so` and `plugin.so` are not on the crashing stack.\n\nRoot cause: `BuildFrame` copies the 79-byte `g_banner` string into 64-byte `g_frames[]` buffers with no bounds check. The overflow clobbers the next heap chunk's header (the `g_cache` entry), so `free()` in `TrimCache` aborts with \"invalid size\".\n\nFix here: In `fabd`, change `BuildFrame` (called from `SendHello` in `app.cpp`) to take the destination size and use a bounded copy, such as `snprintf(dst, g_frameSize, \"%s\", src)`. Also allocate frames of at least `strlen(g_banner)+1` bytes, or raise `g_frameSize` above 79.",
+ "error": null
+}

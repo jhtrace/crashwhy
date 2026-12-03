@@ -1,0 +1,105 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 57.8,
+ "tool_calls": 30,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case03/",
+  "core-file /tmp/cases/case03/core",
+  "set sysroot /",
+  "set solib-search-path /tmp/cases/case03",
+  "info sharedlibrary",
+  "info symbol 0x55d6299d9650",
+  "x/12i 0x55d629dd9650-0x20",
+  "info registers rip rsp rax rdx",
+  "info proc mappings",
+  "disassemble ComputeFee",
+  "x/4gx $rsp",
+  "x/8xb 0x55d629dd9674",
+  "info files",
+  "shell xxd -s $((0x5674)) -l 8 /tmp/cases/case03/fabd",
+  "x/24i 0x55d629dd9690-0x60+0x30",
+  "disassemble UnloadPlugins",
+  "info functions -n vendor|Vendor",
+  "x/70i 0x00007ff443fb9060",
+  "x/50i 0x7ff443fb917c",
+  "thread apply all bt 6",
+  "info functions mprotect|vendor_|Patch|patch|Stats|Control",
+  "list app.cpp:30,70",
+  "disassemble StatsPoller",
+  "disassemble ControlReader",
+  "info functions @plt",
+  "x/s 0x55d629dda068"
+ ],
+ "turns": 31,
+ "cost_usd": 0.33576880000000003,
+ "usage": {
+  "input_tokens": 38,
+  "cache_creation_input_tokens": 56002,
+  "cache_read_input_tokens": 571648,
+  "output_tokens": 5452,
+  "output_tokens_details": {
+   "thinking_tokens": 1171
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 56002,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1317,
+    "cache_read_input_tokens": 64213,
+    "cache_creation_input_tokens": 955,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 955
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in our `fabd` binary. Its code in memory differs from the file on disk by one byte. I couldn't find what changed that byte, so the \"Fix here\" below is a place to start, not a confirmed fix.\n\n**What the core shows**\n- Thread 1 (LWP 2894) died with SIGSEGV in the `ServeBilling` worker lambda, at `app.cpp:371`. The call chain is lambda \u2192 `ComputeFee(plan=0, units=10)` \u2192 a call to an address that isn't mapped.\n- The faulting PC is `0x55d6299d9650`, which isn't in any mapping. `fabd` is mapped at `0x55d629dd4000`.\n- `ComputeFee` begins with `call RateFor`. The in-memory bytes at `ComputeFee+4` are `e8 d7 ff bf ff`. That call lands at `0x55d6299d9650`, exactly 0x400000 below the real `RateFor` at `0x55d629dd9650`.\n- The file on disk has `e8 d7 ff ff ff` at the same spot, which targets `RateFor` correctly. Only byte `0x55d629dd9677` differs, `0xff` in the file and `0xbf` in memory.\n- So the code page was modified at run time (a single-byte difference, in a mapping that should be read-only).\n- The other 21 threads are idle (pool workers on a condvar, stats pollers sleeping, the control reader blocked in `read`). `main` is waiting in `join()` for the crashed thread. None of them was inside `libvendor.so` when the core was taken.\n- `plugin.so` isn't loaded. `UnloadPlugins` had already run `dlsym(\"plugin_shutdown\")`, `dlclose` and `g_plugin = NULL`.\n- Third-party `libvendor.so` exports only `vendor_checksum` and `vendor_render`. `vendor_render` is a bounded text formatter that writes into caller-supplied buffers.\n- There's no call to `mprotect` in the parts I looked at (I didn't read the full list of imported functions). I didn't see our code deliberately patching its own text.\n\n**What I couldn't determine**\n- What flipped the byte. The core doesn't contain the write, and I didn't find any code that makes it. A stray write into a read-only code page needs an `mprotect` or a debugger. A hardware bit flip is also possible (`0xff` \u2192 `0xbf` is a single bit).\n- Whether `plugin.so` or `libvendor.so` is involved. The plugin was unloaded before the crash. I only read part of the vendor library's code, so I have no evidence against it either.\n\n**Next steps**\n- Check whether other `fabd` pages differ from the file. Running `fabd` under a watchpoint on `0x55d629dd9677` will show the writer.\n- Check the host's memory (ECC logs) if the crash only happens on one machine.\n\nRoot cause: The `call RateFor` instruction in `ComputeFee` was corrupted in memory (`ff` became `bf` in the call's displacement). The call jumped to unmapped `0x55d6299d9650` and segfaulted in the billing thread. I couldn't identify what changed the byte (a stray write into code or a hardware bit flip), and nothing in the core implicates `libvendor.so` or `plugin.so`.\nFix here: Start with the code that runs before `ServeBilling`, mainly `plugin.so` load and unload (`UnloadPlugins`, `dlclose`, `plugin_shutdown`). Look for anything that remaps or `mprotect`s `fabd`'s `.text`, or writes through a stale pointer into it. To pin it down, put a hardware watchpoint on `0x55d629dd9677` (or run on a different host) and reproduce.",
+ "error": null
+}

@@ -1,0 +1,87 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 35.6,
+ "tool_calls": 21,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file core",
+  "set solib-search-path /tmp/cases/case08",
+  "bt 15",
+  "info sharedlibrary",
+  "frame 1",
+  "list app.cpp:270,335",
+  "info proc mappings",
+  "disassemble RunTimers",
+  "info symbol 0x7f6a93e75160",
+  "info functions Plugin|Timer|plugin",
+  "x/24gx 0x55ab3f80d1c0",
+  "disassemble ServePlugins",
+  "info functions ^[A-Za-z]",
+  "thread apply all bt 6",
+  "info functions dlclose|Unload|Register|Cancel",
+  "x/3i 0x55ab3f808474-20",
+  "info symbol 0x55ab3f808840"
+ ],
+ "turns": 22,
+ "cost_usd": 0.1768962,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 30528,
+  "cache_read_input_tokens": 207662,
+  "output_tokens": 3397,
+  "output_tokens_details": {
+   "thinking_tokens": 512
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 30528,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 838,
+    "cache_read_input_tokens": 39095,
+    "cache_creation_input_tokens": 600,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 600
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "fabd crashed with SIGSEGV in the timer thread (thread 1). It called a plugin timer callback after the plugin had been unloaded.\n\n- **Crash site:** `RunTimers` (app.cpp:296) runs `call *%rbp`. `%rbp` comes from the global timer table `g_timers`. The jump target is `0x7f6a93e75160`, which is in no mapped region. `info symbol` finds nothing there, and the nearest mappings are libvendor.so and libgcc_s.\n- **Stale entry:** `g_timers[1]` still holds `fn=0x7f6a93e75160`, `arg=0x55ab7929cd60` and a third field `0x7f6a93e76000`. That is the shape of a callback registered by plugin.so. The plugin's mapping is gone from the core, so it was `dlclose`d.\n- **Why the timer is still running:** the `ServePlugins` code path in `main` calls `UnloadPlugins()` (`main+2661`, just after `usleep`). The timer thread, a lambda in `ServePlugins` (app.cpp:328), keeps looping over `g_timers`. Nothing removes the plugin's timers first, and nothing stops the timer thread first.\n- **Locking:** `RunTimers` copies `fn` and `arg` under `g_timerLock`, releases the lock, and only then calls `fn`. So a lock alone doesn't stop the callback from running after the plugin is gone.\n\nThis is a lifetime bug in our own code: fabd and plugin.so. libvendor.so was not involved.\n\nI couldn't read the source (`/src/fabd/app.cpp` isn't on this machine). The unload step is from disassembly, and I didn't disassemble `UnloadPlugins`. It most likely calls `dlclose`, but I inferred that from the missing mapping, not from its code.\n\nRoot cause: `UnloadPlugins()` unloads plugin.so while its callback is still in `g_timers`, and the timer thread (`RunTimers`) then calls that dangling function pointer.\n\nFix here: in `UnloadPlugins` (called from `main`/`ServePlugins`, app.cpp ~334), stop and join the timer thread, or clear the plugin's `g_timers` entries under `g_timerLock` and wait for any in-flight callback to finish. Do that before `dlclose`. `RunTimers` (app.cpp:296) should also not call `fn` after dropping `g_timerLock` unless something keeps the plugin loaded.",
+ "error": null
+}

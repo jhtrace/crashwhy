@@ -1,0 +1,57 @@
+{
+ "case": "case08",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 13.4,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "info symbol g_timers",
+  "print g_timers",
+  "info sharedlibrary"
+ ],
+ "turns": 6,
+ "cost_usd": 0.049559900000000004,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 8248,
+  "cache_read_input_tokens": 53279,
+  "output_tokens": 1122,
+  "output_tokens_details": {
+   "thinking_tokens": 38
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8248,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 632,
+    "cache_read_input_tokens": 16263,
+    "cache_creation_input_tokens": 1150,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1150
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The timer callback address is in the gap just below libvendor.so, so plugin.so, which was dlclose'd, most likely registered it. I didn't confirm that from the dump.\n\n**What happened:** The `fabd` process crashed with SIGSEGV on thread 1. `RunTimers` (app.cpp:296) called `g_timers[1].fn`, which is 0x7f6a93e75160. No loaded module contains that address. The entry's `name` pointer (0x7f6a93e76000) is also unreadable, so the entry's code and its string both lived in a library that has since been unloaded. Its `ctx` still points to live heap memory. `UnloadPlugins` (app.cpp:318) calls `dlclose()` on the plugin. The plugin never removed its timer first, so the timer thread kept the stale entry and jumped into unmapped memory.\n\n**Evidence:**\n- `g_timers[0]` is the heartbeat timer and is fine.\n- `g_timers[1]` holds the dangling `fn` and `name` pointers described above.\n- plugin.so is not in `info sharedlibrary`. Only libvendor.so, which is third-party, and the system libraries are loaded.\n\nRoot cause: The plugin registered a timer through `RegisterTimer` (app.cpp:272), and `UnloadPlugins` (app.cpp:318) then `dlclose()`d plugin.so without unregistering it. `g_timers[1]` kept a callback pointer into unmapped code, and `RunTimers` (app.cpp:296) called it.\nFix here: Call `UnregisterTimer` (app.cpp:283) for every timer the plugin registered, from the plugin's shutdown hook or from `UnloadPlugins` before `dlclose()` (app.cpp:318). That call must also wait for any `RunTimers` pass that is running (app.cpp:290\u2013296), for example by taking the same lock.",
+ "error": null
+}
