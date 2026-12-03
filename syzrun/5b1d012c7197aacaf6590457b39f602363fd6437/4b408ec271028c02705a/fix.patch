@@ -1,0 +1,54 @@
+From 8ea1086f3ffff73262eb20ebc6d1d708b72b6b20 Mon Sep 17 00:00:00 2001
+From: Takashi Iwai <tiwai@suse.de>
+Date: Thu, 15 Oct 2026 21:01:46 +0200
+Subject: [PATCH] ALSA: pcm: Call snd_pcm_sync_stop outside spinlock in
+ snd_pcm_drop()
+
+In the recent addition of snd_pcm_sync_stop() call at snd_pcm_drop(),
+I overlooked the guard() line in snd_pcm_drop() (and the review
+overlooked, too) -- it must be called outside, of course!
+
+Let's fix it.  Now guard() became scoped_guard(), and its range is
+shown more clearly.
+
+Fixes: fdf9a21cda78 ("ALSA: pcm: Apply sync-stop at SNDRV_PCM_IOCTL_DROP ioctl")
+Reported-by: Marek Szyprowski <m.szyprowski@samsung.com>
+Closes: https://lore.kernel.org/c2bc1478-5999-455f-bd67-8b536c452215@samsung.com
+Link: https://patch.msgid.link/20261015190147.230736-1-tiwai@suse.de
+Signed-off-by: Takashi Iwai <tiwai@suse.de>
+---
+ sound/core/pcm_native.c | 19 ++++++++++---------
+ 1 file changed, 10 insertions(+), 9 deletions(-)
+
+diff --git a/sound/core/pcm_native.c b/sound/core/pcm_native.c
+index 05097f2630ad42..f2e378696c7e03 100644
+--- a/sound/core/pcm_native.c
++++ b/sound/core/pcm_native.c
+@@ -2307,17 +2307,18 @@ static int snd_pcm_drop(struct snd_pcm_substream *substream)
+ 		return -ENXIO;
+ 	runtime = substream->runtime;
+ 
+-	guard(pcm_stream_lock_irq)(substream);
+-	if (runtime->state == SNDRV_PCM_STATE_OPEN ||
+-	    runtime->state == SNDRV_PCM_STATE_DISCONNECTED)
+-		return -EBADFD;
++	scoped_guard(pcm_stream_lock_irq, substream) {
++		if (runtime->state == SNDRV_PCM_STATE_OPEN ||
++		    runtime->state == SNDRV_PCM_STATE_DISCONNECTED)
++			return -EBADFD;
+ 
+-	/* resume pause */
+-	if (runtime->state == SNDRV_PCM_STATE_PAUSED)
+-		snd_pcm_pause(substream, false);
++		/* resume pause */
++		if (runtime->state == SNDRV_PCM_STATE_PAUSED)
++			snd_pcm_pause(substream, false);
+ 
+-	result = snd_pcm_stop(substream, SNDRV_PCM_STATE_SETUP);
+-	/* runtime->control->appl_ptr = runtime->status->hw_ptr; */
++		result = snd_pcm_stop(substream, SNDRV_PCM_STATE_SETUP);
++		/* runtime->control->appl_ptr = runtime->status->hw_ptr; */
++	}
+ 
+ 	snd_pcm_sync_stop(substream, true);
+ 
