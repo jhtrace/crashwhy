@@ -6,6 +6,9 @@ on:
     branches: [eval/linux]
 permissions:
   contents: write
+  actions: read
+env:
+  MODEL: claude-sonnet-5-5
 jobs:
   fetch:
     if: "contains(github.event.head_commit.message, '[syzfetch]')"
@@ -80,6 +83,8 @@ jobs:
     - uses: actions/download-artifact@v4
       with: { name: syzboot }
     - name: Run reproducers
+      env:
+        CANDIDATES: candidates2.txt
       run: python3 eval/linux/syz/run_shard.py bzImage base.gz ${{ matrix.shard }} 10 syzout
     - uses: actions/upload-artifact@v4
       with: { name: "syzdumps-${{ matrix.shard }}", path: syzout, compression-level: 0 }
@@ -104,4 +109,119 @@ jobs:
         cp -r /tmp/keep/. syzrun/$GITHUB_SHA/
         git add -f syzrun
         git commit -m "syzbot reproducer run $GITHUB_SHA" || true
+        for i in 1 2 3 4; do git push origin ab-results && break; git pull --rebase origin ab-results; done
+
+  # "[syzab]": cases from the dumps of the run in eval/linux/syz/dumps_run.txt, picked in
+  # eval/linux/syz/picks.txt; then base (drgn-mcp) against triage, three times each.
+  scases:
+    if: "contains(github.event.head_commit.message, '[syzab]')"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/cache/restore@v4
+      with:
+        path: /tmp/linux
+        key: syz-kernel-6.8.0-${{ hashFiles('eval/linux/kernel.config.sh', 'eval/linux/syz/config.sh') }}
+        fail-on-cache-miss: true
+    - name: Download the dumps
+      env: { GH_TOKEN: "${{ github.token }}" }
+      run: |
+        run=$(cat eval/linux/syz/dumps_run.txt)
+        mkdir -p dumps
+        for e in $(grep -v '^#' eval/linux/syz/picks.txt | awk '{print $1}'); do echo $e; done > want.txt
+        for n in $(gh api "repos/${{ github.repository }}/actions/runs/$run/artifacts?per_page=100" --jq '.artifacts[] | select(.name|startswith("syzdumps-")) | .name'); do
+          gh run download $run -R ${{ github.repository }} -n $n -D dumps
+        done
+        ls dumps | head
+    - name: Make cases
+      run: |
+        python3 eval/linux/syz/make_cases.py dumps /tmp/linux eval/linux/syz/picks.txt kcases
+        tar -cS kcases | zstd -T0 -3 -o kcases.tar.zst
+        ls -la kcases.tar.zst
+    - uses: actions/upload-artifact@v4
+      with: { name: scases, path: kcases.tar.zst, compression-level: 0 }
+    - uses: actions/upload-artifact@v4
+      with: { name: skey, path: key }
+
+  sprobe:
+    needs: scases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v4
+    - uses: astral-sh/setup-uv@v6
+    - uses: actions/download-artifact@v4
+      with: { name: scases }
+    - name: Triage every dump
+      run: |
+        zstd -dc kcases.tar.zst | tar -x
+        mkdir -p probe
+        uv sync -q
+        for c in kcases/case*; do
+          timeout 600 uv run python -c "
+        import sys
+        from mcp_windbg.vmcore_triage import VmcoreSession
+        print(VmcoreSession(sys.argv[1] + '/vmcore').triage())" "$c" > "probe/$(basename $c).md" 2>&1 || true
+          head -c 1500 "probe/$(basename $c).md"; echo
+        done
+    - uses: actions/upload-artifact@v4
+      with: { name: sresults-probe, path: probe }
+
+  sagent:
+    needs: scases
+    if: "!contains(github.event.head_commit.message, '[probe]')"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [base, triage]
+        rep: [1, 2, 3]
+    steps:
+    - uses: actions/checkout@v4
+    - uses: astral-sh/setup-uv@v6
+    - uses: actions/setup-node@v4
+      with: { node-version: 22 }
+    - uses: actions/download-artifact@v4
+      with: { name: scases }
+    - name: Ask Claude
+      continue-on-error: true
+      env:
+        KIND: syz
+        CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      run: |
+        zstd -dc kcases.tar.zst | tar -x -C /tmp
+        mkdir -p results
+        npm install -g @anthropic-ai/claude-code >/dev/null
+        uv sync -q
+        uvx --python 3.12 --from git+https://github.com/walac/drgn-mcp@6a5abbcefd26c42c830e8441f1728d2e3851ab3b drgn-mcp --help >/dev/null 2>&1 </dev/null || true
+        uv run python eval/linux/run_ab.py /tmp/kcases ${{ matrix.arm }} ${{ matrix.rep }} results $MODEL 2>&1 | tee results/log-${{ matrix.arm }}-${{ matrix.rep }}.txt
+    - uses: actions/upload-artifact@v4
+      with:
+        name: sresults-${{ matrix.arm }}-${{ matrix.rep }}
+        path: results
+
+  spublish:
+    needs: [sagent, sprobe]
+    if: "always() && contains(github.event.head_commit.message, '[syzab]')"
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/download-artifact@v4
+      with: { pattern: sresults-*, path: collected }
+    - uses: actions/download-artifact@v4
+      with: { name: skey, path: collected/key }
+    - name: Add this run to ab-results
+      run: |
+        git config user.name explore-bot
+        git config user.email explore-bot@users.noreply.github.com
+        mkdir -p /tmp/run && cp -r collected /tmp/run/ && rm -rf collected
+        git fetch origin +refs/heads/ab-results:refs/remotes/origin/ab-results
+        git checkout -B ab-results origin/ab-results
+        rm -rf runs/s-$GITHUB_SHA && mkdir -p runs/s-$GITHUB_SHA
+        cp -r /tmp/run/collected/. runs/s-$GITHUB_SHA/
+        git add -f runs
+        git commit -m "syzbot ab results $GITHUB_SHA" || true
         for i in 1 2 3 4; do git push origin ab-results && break; git pull --rebase origin ab-results; done

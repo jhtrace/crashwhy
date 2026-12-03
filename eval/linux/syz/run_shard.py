@@ -50,7 +50,7 @@ def cpio_newc(name, data, mode=0o100755):
 def main():
     kernel, base, shard, shards, out = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), Path(sys.argv[5])
     out.mkdir(parents=True, exist_ok=True)
-    extids = (HERE / "candidates.txt").read_text().split()
+    extids = (HERE / os.environ.get("CANDIDATES", "candidates.txt")).read_text().split()
     mine = [x for k, x in enumerate(extids) if k % shards == shard]
     if os.environ.get("ONLY"):
         mine = [x for x in mine if x in os.environ["ONLY"].split()]

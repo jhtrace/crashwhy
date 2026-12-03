@@ -26,6 +26,10 @@ KERNEL_PROMPT = """This is a Linux kernel crash dump (vmcore) from a machine tha
 The kernel image (vmlinux) and the kernel modules are next to it. Our own code is fabnet.ko and fabplug.ko; contosoflt.ko comes from another vendor. Use the debugger tools to find out why, and say what to fix.
 End with two lines: "Root cause: ..." and "Fix here: ...". Do not ask questions."""
 
+SYZ_PROMPT = """This is a Linux kernel crash dump (vmcore) from a machine that crashed or hung: {core}
+The kernel image (vmlinux) is next to it, with the module we maintain: {ours}. Use the debugger tools to find out why, and say what to fix.
+End with two lines: "Root cause: ..." and "Fix here: ...". Do not ask questions."""
+
 BASE_KERNEL = "git+https://github.com/walac/drgn-mcp@6a5abbcefd26c42c830e8441f1728d2e3851ab3b"
 
 BUILTINS = ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebFetch", "WebSearch", "Task",
@@ -33,11 +37,19 @@ BUILTINS = ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebFetch", "WebSea
 BASE_PACKAGE = "mcp-gdb@0.1.3"
 
 
+def prompt_for(core, kernel, syz):
+    if syz:
+        ours = ", ".join(sorted(p.name for p in core.parent.glob("*.ko"))) or "none"
+        return SYZ_PROMPT.format(core=str(core), ours=ours)
+    return (KERNEL_PROMPT if kernel else PROMPT).format(core=str(core))
+
+
 def main():
     cases, arm, rep, out, model = Path(sys.argv[1]).resolve(), sys.argv[2], sys.argv[3], Path(sys.argv[4]), sys.argv[5]
     out.mkdir(parents=True, exist_ok=True)
     repo = Path.cwd().resolve()
-    kernel = os.environ.get("KIND") == "kernel"
+    syz = os.environ.get("KIND") == "syz"
+    kernel = os.environ.get("KIND") == "kernel" or syz
     if arm == "base" and kernel:
         server = {"drgn": {"command": "uvx", "args": ["--python", "3.12", "--from", BASE_KERNEL, "drgn-mcp"]}}
         allowed = "mcp__drgn"
@@ -66,7 +78,7 @@ def main():
         ]
         try:
             proc = subprocess.run(command, cwd=work, capture_output=True, text=True, timeout=1500,
-                                  input=(KERNEL_PROMPT if kernel else PROMPT).format(core=str(core)))
+                                  input=prompt_for(core, kernel, syz))
             stream, err = proc.stdout, proc.stderr
         except subprocess.TimeoutExpired as e:
             stream = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
