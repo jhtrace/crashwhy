@@ -1,0 +1,105 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 77.1,
+ "tool_calls": 30,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case03/",
+  "core-file /tmp/cases/case03/core",
+  "set solib-search-path /tmp/cases/case03",
+  "thread apply all bt 8",
+  "list app.cpp:55,80",
+  "info symbol 0x55cf1345b8ee",
+  "x/30i 0x55cf1345b8c0",
+  "x/24i 0x55cf1345b8a0-0x10",
+  "info symbol 0x55cf1345ae9a",
+  "x/8dw 0x55cf13460160",
+  "x/12dw 0x55cf13460100",
+  "disassemble /s main",
+  "x/70i main+1000",
+  "info functions Config",
+  "info threads",
+  "disassemble /s InitConfig",
+  "x/80i main+150",
+  "disassemble /s ControlReader",
+  "python import gdb; [print(l) for l in gdb.execute(\"disassemble main\", to_string=True).splitlines() if \"InitConfig\" in l or \"g_configReady\" in l or \"dlopen\" in l or \"ReloadLoop\" in l or \"g_plugin\" in l]",
+  "python import gdb; fs=['main','ServeRecords','StartWatchdog','Watchdog','FlushDb','PoolWorker','StatsPoller']; [print(f, l) for f in fs for l in gdb.execute(\"disassemble '%s'\"%f if f!='main' else \"disassemble main\", to_string=True).splitlines() if \"InitConfig\" in l or \"plugin\" in l.lower() or \"dlsym\" in l]",
+  "info sharedlibrary",
+  "x/60i main+2400",
+  "python import gdb,re; txt=gdb.execute(\"disassemble 0x55cf1345a000,0x55cf1345d000\", to_string=True); print([l for l in txt.splitlines() if \"InitConfig\" in l and \"call\" in l or \"jmp\" in l and \"InitConfig\" in l])",
+  "x/6i 0x55cf1345c7e0",
+  "info line *0x55cf1345c7eb",
+  "x/s 0x55cf1345d08c"
+ ],
+ "turns": 31,
+ "cost_usd": 0.34435629999999995,
+ "usage": {
+  "input_tokens": 44,
+  "cache_creation_input_tokens": 52360,
+  "cache_read_input_tokens": 778783,
+  "output_tokens": 5695,
+  "output_tokens_details": {
+   "thinking_tokens": 1687
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 52360,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 958,
+    "cache_read_input_tokens": 61263,
+    "cache_creation_input_tokens": 264,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 264
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The watchdog thread aborted the process. `fabd` never finished its config setup, so the accept thread spun forever and the watchdog gave up on it.\n\n- **Crash thread:** Thread 1 is `Watchdog` (`app.cpp:76`). It sleeps 2 seconds, then `WatchdogExpired` (`app.cpp:70`) calls `abort()`, which raised SIGABRT.\n- **What was stuck:** Thread 21 is `AcceptLoop` (`app.cpp:392`). It sits in a busy loop, `while(!g_configReady){}`. `g_configReady` is 0 in the core, so it never moved on to listening.\n- **Everything else was idle:** The pool workers were waiting on `g_poolWake`. The stats pollers were sleeping. The control reader was blocked in `read`. Main was in `sleep(10)` after `ServeAccept` returned.\n- **Why `g_configReady` stayed 0:** The `ServeAccept` lambda (`app.cpp:400`) runs `InitConfig(\"port=8080\")`. I read that string out of the binary's `.rodata`. `InitConfig` (`app.cpp:381-388`) calls `strtol(arg, NULL, 10)` on the whole string and only sets `g_configReady = 1` and `g_configPort` if the result is in 1..65535. `strtol(\"port=8080\")` stops at the `p` and returns 0. `InitConfig` therefore returns -1 and sets nothing. Main joined that thread and ignored the -1.\n\nThe `libvendor.so` frames in the core played no part in this. The fault is entirely in `fabd`'s own config handling.\n\nRoot cause: `ServeAccept` calls `InitConfig(\"port=8080\")`, but `InitConfig` runs `strtol` on the whole string, which gives 0. It rejects that as an invalid port, returns -1 and never sets `g_configReady`. The caller ignores the failure, `AcceptLoop` busy-waits on the flag forever, and the 2-second watchdog aborts the process.\n\nFix here: In `app.cpp`, make `InitConfig` (line 381) parse the `port=` prefix, or pass `\"8080\"` at the call site on line 400. Check its return value in `ServeAccept` and fail loudly on -1. I'd also make `AcceptLoop` (line 392) wait on a condition variable or a timeout instead of spinning on `g_configReady`.",
+ "error": null
+}

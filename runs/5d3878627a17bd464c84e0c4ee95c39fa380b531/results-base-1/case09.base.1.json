@@ -1,0 +1,78 @@
+{
+ "case": "case09",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 32.4,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "thread apply all bt full",
+  "core-file /tmp/cases/case09/core",
+  "set solib-search-path /tmp/cases/case09",
+  "bt 15",
+  "frame 1",
+  "info locals",
+  "list app.cpp:440,460",
+  "x/25i $pc-70",
+  "frame 0",
+  "info registers rdi rsi rax",
+  "x/gx 0x55c51c6ee128",
+  "x/12i CloseSession",
+  "thread apply all bt 6"
+ ],
+ "turns": 17,
+ "cost_usd": 0.1413344,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 25944,
+  "cache_read_input_tokens": 136884,
+  "output_tokens": 2383,
+  "output_tokens_details": {
+   "thinking_tokens": 158
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25944,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 808,
+    "cache_read_input_tokens": 20469,
+    "cache_creation_input_tokens": 14642,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 14642
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-close race on the global session pointer `g_session`, and the bug is in our code (`fabd`), not in `libvendor.so` or `plugin.so`.\n\n**What the core shows**\n- Thread 1 (LWP 3115) died with SIGSEGV in `strlen`. It was called from `HandleRequest(\"stats\")` at `app.cpp:455`, on a worker thread.\n- `HandleRequest` loads the global `g_session` and calls `strlen(g_session + 4)` to get the session name length. It then passes that to `vendor_render`, which was not reached.\n- In the core, `g_session` is `0x0`. The faulting `strlen` argument was `0x4`, which is NULL plus the 4-byte offset.\n- `CloseSession()`, which `OnDisconnect()` calls, first saves the pointer and sets `g_session = NULL`. It then calls `close(fd)` and `free()` on the saved pointer.\n- Neither function takes a lock, and `HandleRequest` doesn't check for NULL. A disconnect that runs while a request is in flight leaves `HandleRequest` dereferencing NULL, or a session that has already been freed.\n- Thread 3 (main, in `ServeSessions`, `app.cpp:466`) was blocked in `join()` on the crashed thread. The other threads were idle pool workers, `StatsPoller` threads sleeping, and `ControlReader` in a `read()`. None of them were involved.\n\n**Root cause:** `HandleRequest` (`app.cpp:455`) uses the global `g_session` with no lock and no NULL check. `CloseSession`/`OnDisconnect` can null and free it on another thread at the same moment, so `strlen(g_session + 4)` crashes on NULL.\n\n**Fix here:** In `app.cpp`, protect `g_session` with a mutex or a `shared_ptr`. `HandleRequest` should take a local copy or reference under the lock, return early if it is NULL, and keep the session alive until `vendor_render` finishes. `CloseSession` should swap the pointer out under that same lock, and the `free()` should wait until no request is still using the session.",
+ "error": null
+}

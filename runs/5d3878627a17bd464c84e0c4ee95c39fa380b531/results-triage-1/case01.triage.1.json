@@ -1,0 +1,53 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 12.7,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "list app.cpp:145,180"
+ ],
+ "turns": 4,
+ "cost_usd": 0.049588900000000005,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 8781,
+  "cache_read_input_tokens": 50949,
+  "output_tokens": 935,
+  "output_tokens_details": {
+   "thinking_tokens": 29
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8781,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 640,
+    "cache_read_input_tokens": 16017,
+    "cache_creation_input_tokens": 181,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 181
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free of the ring buffer. It is a dangling pointer. The vendor library only touched memory that fabd had already freed. I couldn't read `/src/fabd/app.cpp`, because the source isn't on this machine. The line numbers below come from the debugger's triage and from debug info, not from reading the code myself.\n\n- **Crash site:** thread 1 took SIGSEGV inside `libvendor.so!vendor_checksum`. It read address 0x564f9a933000. `PumpRing` (app.cpp:167) called it.\n- **Source of the pointer:** `PumpRing` got the address from `g_ring->data` (0x564f9a931960). That block no longer holds the ring. Its first word is now the vtable of a `std::thread` state object for a `ServeRing()` lambda. So the block was freed and reused.\n- **Where it was freed:** `ResetRing` (app.cpp:160) frees the ring but leaves `g_ring` set. `MapRing` (app.cpp:151) sets it. Nothing stops `PumpRing` from using `g_ring` while or after `ResetRing` runs.\n- **Vendor library:** `libvendor.so` has no debug info and is not at fault. It was handed a bad pointer.\n\nRoot cause: `ResetRing` (app.cpp:160) frees the ring buffer but leaves the global `g_ring` pointing at it, and `PumpRing` (app.cpp:167) is still running. It passes the freed `g_ring->data` to `vendor_checksum`, which reads memory that now belongs to another object.\n\nFix here: in `ResetRing` (app.cpp:160), stop or synchronize the `PumpRing` users first, for example with a mutex or by joining the thread. Then free the ring and set `g_ring = nullptr`. `PumpRing` (app.cpp:167) should check for null under the same lock before calling `vendor_checksum`.",
+ "error": null
+}

@@ -1,0 +1,85 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 44.3,
+ "tool_calls": 20,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case07/",
+  "core-file /tmp/cases/case07/core",
+  "set solib-search-path /tmp/cases/case07",
+  "core-file /tmp/cases/case07/core",
+  "info proc mappings",
+  "frame 1",
+  "info source",
+  "disassemble RunTimers",
+  "info functions ^[A-Za-z]",
+  "x/24gx &g_timers",
+  "info symbol 0x7fc1029c3060",
+  "info proc mappings 0x7fc1029b8000",
+  "x/s 0x55c0947c30d8",
+  "info functions Timer|Plugin|dlclose",
+  "info functions Timer",
+  "info functions Plugin"
+ ],
+ "turns": 21,
+ "cost_usd": 0.1420939,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 21816,
+  "cache_read_input_tokens": 233679,
+  "output_tokens": 3141,
+  "output_tokens_details": {
+   "thinking_tokens": 494
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 21816,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 805,
+    "cache_read_input_tokens": 30242,
+    "cache_creation_input_tokens": 741,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 741
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call through a stale function pointer. A timer callback registered by `plugin.so` is still in the timer table after the plugin was unloaded.\n\n- **Crash site:** Thread 1 took SIGSEGV at PC `0x7fc1029be160`, which is in no mapped module. The memory map has a gap between `libgcc_s` and `libvendor.so`, where `plugin.so` used to be. The caller is `RunTimers()` at `app.cpp:296`, running on a `ServePlugins` worker thread. It copies the entry's `fn` and `arg` under `g_timerLock`, unlocks, then calls `fn(arg)`.\n- **Stale entry:** In `g_timers` (entries are 0x18 bytes), entry 0 is `HeartbeatTimer` from `fabd`, which is fine. Entry 1 has `fn=0x7fc1029be160`, `arg=0x55c0cef5bd60` and a name pointer `0x7fc1029bf000`. Those pointers are in the same unmapped address range, so the plugin registered this entry and then `dlclose`d.\n- **Cause in code:** `UnloadPlugins()` (`app.cpp:314`) unloads the plugin without calling `UnregisterTimer()` for the timers it registered via `RegisterTimer()` (`app.cpp:268`). `RunTimers` keeps running on another thread and calls the dangling pointer.\n- **Gap:** `RunTimers` releases the lock before it calls the callback. Even if unload removed the entries first, a timer could still be mid-call while the library is unmapped.\n- **Not the cause:** `libvendor.so` is a third-party library and shows no involvement.\n- **Limits:** I had no source files, only symbols and disassembly. I did not see `UnloadPlugins` run, so that part is inferred from the stale entry and the unmapped range.\n\nRoot cause: `plugin.so` registered a timer callback with `RegisterTimer`. It was then `dlclose`d, so `RunTimers` called its unmapped code and crashed.\n\nFix here: In `UnloadPlugins()` (`fabd/app.cpp:314`), call `UnregisterTimer()` for every timer the plugin registered, and wait for any in-flight `RunTimers` call to finish, before `dlclose`. Also keep `g_timerLock` held, or use a refcount, while the callback runs.",
+ "error": null
+}

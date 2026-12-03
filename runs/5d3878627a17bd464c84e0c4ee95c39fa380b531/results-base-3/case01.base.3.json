@@ -1,0 +1,81 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 34.6,
+ "tool_calls": 18,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case01/core",
+  "set solib-search-path /tmp/cases/case01",
+  "thread apply all bt 8",
+  "info sharedlibrary",
+  "x/12i $pc-30",
+  "info registers rdi rsi rdx rax rcx",
+  "frame 1",
+  "info locals",
+  "list app.cpp:150,176",
+  "x/30i 0x0000564f9a92e0fb-110",
+  "info proc mappings",
+  "x/4gx *(long*)&g_ring",
+  "x/20i 'MapRing(unsigned long)'",
+  "disassemble 'ServeRing()::{lambda()#1}::operator()'"
+ ],
+ "turns": 19,
+ "cost_usd": 0.17674399999999998,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 32060,
+  "cache_read_input_tokens": 180940,
+  "output_tokens": 3037,
+  "output_tokens_details": {
+   "thinking_tokens": 423
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 32060,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 992,
+    "cache_read_input_tokens": 37678,
+    "cache_creation_input_tokens": 1799,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1799
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free of the shared ring struct, which our own code frees while another thread is still reading it. The main program, `fabd`, is at fault, not `libvendor.so`.\n\n- **Where it crashed:** Thread 1 (`--role 2`) took a SIGSEGV in `vendor_checksum` in `libvendor.so`. The caller is `PumpRing()` at `app.cpp:167`. The crash is a read at `rdi=0x564f9a933000`, the first unmapped page after the `fabd` data segment.\n- **How `PumpRing` gets its arguments:** It loads `g_ring`, then passes `g_ring->data` as the pointer and `g_ring->len` as the length to `vendor_checksum`.\n- **What `g_ring` points to:** `MapRing` mallocs a 24-byte struct `{data, len, flag}` and stores it in `g_ring`. At crash time the struct at `0x564f9bfd8e30` holds glibc free-list data. Its `data` field is `0x564f9a931960`, a tcache next pointer. Its `len` field is `0x0ba92bb86d1ff931`, the tcache key. So the struct was already freed.\n- **Who freed it:** `ResetRing()` runs in a `ServeRing` thread, which `main` joins at `app.cpp:176`. It calls `free(g_ring->data)` and then `free(g_ring)`. It never sets `g_ring` to null, and nothing synchronizes it with `PumpRing`.\n- **Why it crashed:** `PumpRing` read the stale `g_ring` after or during the reset. It then ran the checksum over a huge garbage length starting at a garbage pointer, and walked off the end of mapped memory.\n- **Vendor library:** `vendor_checksum` is a simple FNV loop over `[ptr, ptr+len)`. It faulted only because it was handed bad arguments.\n\nRoot cause: `fabd` has a use-after-free race on the global `g_ring`. `ResetRing()` frees `g_ring->data` and `g_ring` while `PumpRing()` on another thread still reads them, then passes the freed data pointer and garbage length to `vendor_checksum`.\n\nFix here: `app.cpp`, in `ResetRing`, `PumpRing` and `ServeRing` (around lines 167\u2013176). Protect `g_ring` with a mutex or a `shared_ptr`/refcount, so `PumpRing` holds a reference while checksumming. Null out `g_ring` after the free. Also stop or join the `PumpRing` thread before calling `ResetRing`.",
+ "error": null
+}

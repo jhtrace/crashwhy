@@ -1,0 +1,89 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 48.8,
+ "tool_calls": 22,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case07/core",
+  "set solib-search-path /tmp/cases/case07",
+  "bt 15",
+  "info sharedlibrary",
+  "info proc mappings",
+  "frame 1",
+  "list app.cpp:270,330",
+  "disassemble /s RunTimers",
+  "info symbol 0x7fc1029be160",
+  "x/24gx &g_timers",
+  "info functions Timer|Plugin|plugin",
+  "info threads",
+  "disassemble /s ServePlugins",
+  "info functions dl|Timer|Plugin",
+  "x/12i 0x55c0947c1840",
+  "info symbol 0x55c0947c30d8",
+  "x/s 0x55c0947c30d8",
+  "x/s 0x7fc1029bf000"
+ ],
+ "turns": 23,
+ "cost_usd": 0.14255890000000002,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 20846,
+  "cache_read_input_tokens": 230329,
+  "output_tokens": 3609,
+  "output_tokens_details": {
+   "thinking_tokens": 672
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 20846,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 967,
+    "cache_read_input_tokens": 28707,
+    "cache_creation_input_tokens": 1307,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1307
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "fabd crashed with SIGSEGV on thread 1 (LWP 3034). The thread's program counter was `0x7fc1029be160`, an address that isn't mapped.\n\n- **Crash site:** `RunTimers()` at `app.cpp:296` runs on a `ServePlugins` worker thread. It walks the `g_timers` table, which holds 24-byte entries of `{fn, arg, name}`. It copies each entry's `fn` and `arg` while holding `g_timerLock`, releases the lock, then runs `call *%rbp`.\n- **Timer table:**\n  - Entry 0 is fabd's own `HeartbeatTimer`, with name `\"heartbeat\"`. It is fine.\n  - Entry 1 has `fn=0x7fc1029be160`, `arg=0x55c0cef5bd60` and `name=0x7fc1029bf000`. Both `fn` and `name` point into the `0x7fc1029be000`\u2013`0x7fc1029c2000` range. That range sits just below `libvendor.so` and is absent from the core's memory map, so reading `name` fails with \"Cannot access memory\".\n- **What that means:** I could not read the unmapped range directly, so I inferred that it was `plugin.so`. A shared library was loaded there and has since been unloaded (dlclose'd). It registered a timer callback and a name string inside itself. `RunTimers` then called the callback after the code was gone.\n- **Not verified:** The binary has no symbols for `dlopen`/`dlclose`, and `ServePlugins` isn't visible by name. I did not see the unload call or the registration call itself.\n- **libvendor.so:** The third-party library is mapped normally and is not involved.\n\nRoot cause: plugin.so was unloaded (dlclose'd) while its timer was still registered in fabd's `g_timers` table. `RunTimers` (`app.cpp:296`) then called the stale callback pointer into unmapped memory and crashed with SIGSEGV.\n\nFix here: In fabd, remove every timer a plugin registered before unloading it. Do this in the plugin-unload path and under `g_timerLock`, before `dlclose`. Also make `RunTimers` keep the lock held (or use a reference count) while a callback runs, so a callback can't be unloaded mid-call. In plugin.so, add a shutdown hook that unregisters its timers.",
+ "error": null
+}
