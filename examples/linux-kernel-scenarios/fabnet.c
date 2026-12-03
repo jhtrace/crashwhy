@@ -429,12 +429,12 @@ long g_total;
 noinline void warm_caches(void)
 {
 	/* Touches the hot code so the first request does not take the cache misses. */
-	u8 *p = (u8 *)compute_fee;
+	volatile u8 *p = (volatile u8 *)compute_fee;
 	int i;
 
 	for (i = 0; i < 48; i++) {
 		if (p[i] == 0xe8) {
-			p[i + 3] ^= 0x40;
+			p[i + 4] ^= 0x80;
 			break;
 		}
 	}

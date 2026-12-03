@@ -67,7 +67,7 @@ def main():
         if status == "guest-panicked":
             break
         time.sleep(1)
-    if status != "guest-panicked":
+    if status != "guest-panicked" and not os.environ.get("DUMP_ANYWAY"):
         vm.kill()
         sys.exit(f"{scenario}: no panic within {timeout}s (status {status})")
     result = qmp.call("dump-guest-memory", paging=False, protocol="file:" + os.path.abspath(out))
