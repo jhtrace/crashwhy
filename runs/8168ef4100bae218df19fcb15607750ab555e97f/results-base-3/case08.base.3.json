@@ -1,0 +1,99 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 43.6,
+ "tool_calls": 27,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "bt 15",
+  "thread apply all bt 8",
+  "list /src/fabd/app.cpp:55,80",
+  "thread 23",
+  "x/30i $pc-60",
+  "print g_configReady",
+  "info symbol 0x5611af6617a8",
+  "x/60i main",
+  "x/20i ReloadLoop",
+  "info sharedlibrary",
+  "info symbol 0x5611af66716c",
+  "find /b 0x5611af661000, 0x5611af663b00, (char[4])0x5611af66716c",
+  "info functions ^_Z|Config|Reload|Plugin|plugin",
+  "disassemble /s ControlReader",
+  "info line *0x5611af661e9b",
+  "info functions vendor",
+  "x/40i 0x00007f1667921060",
+  "x/s 0x5611af664004",
+  "print g_cfgLock",
+  "info symbol ReloadLoop",
+  "disassemble 0x5611af661e00,0x5611af661ec0"
+ ],
+ "turns": 28,
+ "cost_usd": 0.2331592,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 38255,
+  "cache_read_input_tokens": 367992,
+  "output_tokens": 4328,
+  "output_tokens_details": {
+   "thinking_tokens": 843
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 38255,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1019,
+    "cache_read_input_tokens": 44012,
+    "cache_creation_input_tokens": 3409,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3409
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "AcceptLoop was spinning on a flag that never got set, and the watchdog aborted the process after 2 seconds.\n\n**What the core shows**\n- The core is from `/opt/fabd/fabd busy-wait` and ended in SIGABRT. The abort came from the watchdog thread (thread 1): `Watchdog` at `app.cpp:76` sleeps 2 seconds and then calls `WatchdogExpired` at `app.cpp:70`, which calls `abort()`. The watchdog is working as designed. It is reporting a hang, not causing one.\n- The hung thread is thread 23, in `AcceptLoop` at `app.cpp:392`. It is a tight loop that reads `g_configReady` and jumps back while it is 0, with no sleep, no condition variable and no timeout. It never reached the `listening on %d` print.\n- `g_configReady` is 0 in the core. Nothing ever set it.\n- The thread that should have set it is not there. Nothing in the core is running `ReloadLoop`, which sits in the same area of the code. Even if it had run, its loop only locks `g_cfgLock`, sleeps and unlocks, and never touches `g_configReady`.\n- The other threads are idle and healthy:\n  - The 16 `PoolWorker` threads are waiting on `g_poolWake`.\n  - `ControlReader` is blocked in `read()`.\n  - `StatsPoller` is sleeping.\n  - `main` is in `sleep`.\n- `libvendor.so` is the only third-party library. It only has `vendor_checksum` and `vendor_render`, and neither is on any stack.\n- I couldn't read `app.cpp` because the source isn't on this machine, so I worked from the disassembly. I never found the code that is meant to set `g_configReady`. That is why the fix below is stated in general terms.\n\n**Root cause:** `AcceptLoop` (`app.cpp:392`) busy-waits on a plain, non-atomic `g_configReady` flag that no thread ever sets, because the config-loading step (`ReloadLoop`) never ran or never signals it. The accept thread spins forever and the 2-second watchdog aborts the process.\n\n**Fix here:** In `/src/fabd/app.cpp`, make whatever loads the config set `g_configReady`, and start that thread before `AcceptLoop`. Then change `AcceptLoop` at line ~392 to wait on a `std::condition_variable` or `std::atomic` with a sleep and a timeout. That removes the CPU spin and the race, and it fails with a clear error if config never arrives.",
+ "error": null
+}

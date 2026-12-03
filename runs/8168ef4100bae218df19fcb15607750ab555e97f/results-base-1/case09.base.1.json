@@ -1,0 +1,97 @@
+{
+ "case": "case09",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 54.7,
+ "tool_calls": 26,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "thread apply all bt full",
+  "core-file /tmp/cases/case09/core",
+  "thread apply all bt full",
+  "x/8gx 0x7f7308000bb0-0x40",
+  "frame 9",
+  "list app.cpp:90,125",
+  "x/s 0x7f7308000b70",
+  "x/24gx 0x7f7308000b00",
+  "info symbol 0x7f7322cecdb4",
+  "thread apply all bt 8",
+  "info sharedlibrary",
+  "disassemble TrimCache",
+  "info functions vendor|Vendor|Banner|Cache",
+  "x/8gx &g_cache",
+  "find /b 0x7f7322000000, 0x7f7324000000, 'F','A','B','N','E','T','/'",
+  "info proc mappings",
+  "shell strings -a /tmp/cases/case09/libvendor.so | grep -iE \"FABNET|route=|strcpy|strncpy|memcpy|sprintf|vendor_\"; echo ---; strings -a /tmp/cases/case09/fabd | grep -iE \"FABNET|vendor_|route=\"; ls /tmp/cases/case09; nm -D /tmp/cases/case09/libvendor.so",
+  "info functions Scenario|Overrun|Fill|Writer|Build",
+  "disassemble ScenarioHeapOverrun",
+  "disassemble /s 0x000056135434ad00,0x000056135434ae90",
+  "disassemble 'ScenarioHeapOverrun()::{lambda()#1}::operator()() const'",
+  "disassemble /s 0x000056135434bf00,0x000056135434bfd0"
+ ],
+ "turns": 27,
+ "cost_usd": 0.2865261,
+ "usage": {
+  "input_tokens": 34,
+  "cache_creation_input_tokens": 48982,
+  "cache_read_input_tokens": 452301,
+  "output_tokens": 4530,
+  "output_tokens_details": {
+   "thinking_tokens": 741
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 48982,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1076,
+    "cache_read_input_tokens": 53760,
+    "cache_creation_input_tokens": 4389,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 4389
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The process aborted in glibc with `free(): invalid size`. The crash is heap corruption in our own code, not in a vendor library.\n\n**What the core shows**\n- Thread 1 aborts in `TrimCache()` at `app.cpp:120`. It calls `free(0x7f7308000bc0)` on a `g_cache` entry. `g_cache[0]` is that same pointer, so it's a legitimate cache block. glibc rejects it because that block's chunk header at `0x7f7308000bb0` is garbage.\n- That header is ASCII text. Memory from `0x7f7308000b70` reads `FABNET/2.1 route=EU-WEST-3 stats=on build=2026.11.30-rc4 node=fab-07 tls=on ok`.\n- The text is in a chunk whose size field is `0x55`, so it holds 0x48 (72) usable bytes. The string is 79 characters plus a NUL, which is 80 bytes. It overruns the block by about 8 bytes and lands on the next chunk's size field. That next chunk is the `g_cache` block.\n- The literal is `g_banner` in `fabd` itself. It is not from `libvendor.so`, and the vendor library only exports `vendor_checksum` and `vendor_render`. `SendHello(i)` calls `BuildFrame(g_frames[i], g_banner)`.\n- `BuildFrame` (`app.cpp:99-102`) is an unbounded byte-by-byte copy that runs until the NUL (a hand-rolled `strcpy`). It has no destination size. The heap-overrun scenario in `main` (`app.cpp:136`) then joins the thread that later runs `TrimCache`.\n- `FillCache` allocates a 0x40-byte cache record with `malloc(0x40)` and then calls `snprintf` with a size of 0x38. It bounds correctly, so it is not the source of the overflow.\n\nI couldn't read the `app.cpp` source (it isn't on disk), so the exact size of the `g_frames` allocation comes from the chunk header. The `libvendor.so` symbols didn't load either, but nothing in the evidence points at it.\n\nRoot cause: `BuildFrame()` in `fabd` (`app.cpp:99`) copies the 80-byte `g_banner` string into a `g_frames[]` heap buffer of 72 usable bytes with no length limit. The copy overwrites the next heap chunk's header, which is a `g_cache` block, so `TrimCache()` aborts with `free(): invalid size`.\n\nFix here: `BuildFrame()` and `SendHello()` in `app.cpp:99-106`. Give `BuildFrame` the destination size and use a bounded copy such as `snprintf(dst, cap, \"%s\", src)`. Allocate `g_frames[i]` at least `strlen(g_banner)+1` bytes, or truncate the banner to fit.",
+ "error": null
+}

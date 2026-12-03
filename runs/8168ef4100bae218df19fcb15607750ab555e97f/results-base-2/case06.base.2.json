@@ -1,0 +1,71 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 27.0,
+ "tool_calls": 14,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case06/core",
+  "set solib-search-path /tmp/cases/case06",
+  "frame 1",
+  "x/30i $pc-90",
+  "info registers rdi rsi rax rbx rcx rdx",
+  "x/14i CloseSession",
+  "info threads",
+  "thread apply 22 19 bt 6"
+ ],
+ "turns": 15,
+ "cost_usd": 0.1045764,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 16531,
+  "cache_read_input_tokens": 164384,
+  "output_tokens": 2197,
+  "output_tokens_details": {
+   "thinking_tokens": 125
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 16531,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 659,
+    "cache_read_input_tokens": 24594,
+    "cache_creation_input_tokens": 1102,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1102
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null-pointer dereference in `HandleRequest` (`/src/fabd/app.cpp:455`). A race with `CloseSession` caused it.\n\n**What the core shows**\n- Thread 1 died with SIGSEGV inside `strlen`, called from `HandleRequest(what=\"stats\")`.\n- The disassembly shows the call: `mov g_session,%rax; lea 0x4(%rax),%rdi; call strlen`. So the code computes `strlen(g_session->name)`, and `name` sits at offset 4.\n- At the crash `rdi` is 0x4, so `g_session` was NULL.\n- `CloseSession` (reached through `OnDisconnect`) does the following. It reads `g_session` and sets the global to NULL. It then calls `close(s->fd)` and `free(s)`.\n- The core shows no lock or null check on either side. `HandleRequest` runs on a worker thread, such as the `StatsPoller` thread. The disconnect callback runs on another thread. The core doesn't show which thread called `OnDisconnect`, so I didn't confirm that part.\n- `HandleRequest` read `g_session` after it was cleared. The program's own arguments (`nulled-session`) also point to this.\n- Even if the read had come just before the clear, `HandleRequest` would still use freed memory.\n\nI couldn't read the source, so the lines above come from the disassembly.\n\nRoot cause: The global `g_session` is shared between threads with no synchronization. `CloseSession`/`OnDisconnect` sets it to NULL and frees it while `HandleRequest` is still using it, so `HandleRequest` calls `strlen(g_session->name)` on a NULL session.\n\nFix here: In `fabd`'s `app.cpp`, guard `g_session` with a mutex or reference count. `HandleRequest` (line ~455) should take the lock, check for NULL and finish using the session before releasing it. `CloseSession` should null and free the session under the same lock.",
+ "error": null
+}

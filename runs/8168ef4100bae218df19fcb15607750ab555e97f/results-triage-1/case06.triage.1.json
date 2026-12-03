@@ -1,0 +1,57 @@
+{
+ "case": "case06",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 30.9,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "list 436,470",
+  "thread apply 2 bt"
+ ],
+ "turns": 6,
+ "cost_usd": 0.049972100000000005,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 7998,
+  "cache_read_input_tokens": 69461,
+  "output_tokens": 1101,
+  "output_tokens_details": {
+   "thinking_tokens": 41
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 7998,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 604,
+    "cache_read_input_tokens": 16464,
+    "cache_creation_input_tokens": 701,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 701
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null-pointer read in our own code, `fabd`. It happened in `HandleRequest`, in the thread that handled the \"stats\" request.\n\n- **Where it faulted:** `strlen` read address 0x4 from `HandleRequest` at `app.cpp:455`. It was reading a field of `g_session`, and `g_session` was NULL by then.\n- **What cleared it:** `CloseSession` (`app.cpp:442`) sets `g_session` to NULL. `OnDisconnect` (`app.cpp:449`) calls it.\n- **Why it's a race:** `main` sets `g_session` at `app.cpp:461`, and `ScenarioNulledSession` (`app.cpp:466`) waits for the handler thread. Nothing stops the disconnect from clearing `g_session` while `HandleRequest` is still using it. `HandleRequest` doesn't check for NULL before it reads the session.\n\nI couldn't read the source files, so I haven't seen the code around those lines. The line numbers come from the debugger's triage and the thread stacks. The other threads are idle pool workers, sleeping stats pollers and a control reader, so none of them are involved.\n\nRoot cause: `OnDisconnect` calls `CloseSession`, which sets the global `g_session` to NULL while `HandleRequest` (`app.cpp:455`) is still running. `HandleRequest` then passes a string field of the NULL session to `strlen`, which faults at address 0x4.\n\nFix here: in `app.cpp`, guard `g_session` access in `HandleRequest` (line 455) and `CloseSession` (line 442). Take a local copy, such as a `shared_ptr`, or hold a mutex while using the session. Also have `OnDisconnect` wait for in-flight requests to finish before it clears `g_session`.",
+ "error": null
+}

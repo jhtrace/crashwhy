@@ -1,0 +1,72 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 26.1,
+ "tool_calls": 14,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case05/",
+  "core-file /tmp/cases/case05/core",
+  "set solib-search-path /tmp/cases/case05",
+  "x/12i $pc-30",
+  "info registers rdi rsi rax rdx rcx",
+  "frame 1",
+  "x/30i 0x00005607f993f14b-100",
+  "info proc mappings",
+  "x/4gx *(long*)0x5607f99430e8"
+ ],
+ "turns": 15,
+ "cost_usd": 0.09233469999999999,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 14168,
+  "cache_read_input_tokens": 140227,
+  "output_tokens": 2160,
+  "output_tokens_details": {
+   "thinking_tokens": 161
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 14168,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 729,
+    "cache_read_input_tokens": 23006,
+    "cache_creation_input_tokens": 329,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 329
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free on the shared ring buffer `g_ring`. One thread frees the ring while another is still reading it.\n\n**Evidence**\n- The program died with SIGSEGV in `vendor_checksum`, which is in the vendor's `libvendor.so`. It faulted on `movzbl (%rdi)`, where `rdi` is `0x5607f9944000`, the first address past the end of the mapped data pages.\n- The caller is `PumpRing` at `app.cpp:167`, running on a worker thread. It loads `g_ring->data` and `g_ring->len` and passes them to `vendor_checksum(ptr, len)`.\n- At the crash, the length register holds `0xefb4cd6aa66fe4b4`, which is garbage. The memory `g_ring` points to now holds a heap-allocator pointer (`0x00005607f9942960`), then random-looking bytes, then `0x1011`. That looks like a freed chunk that was reused (`0x1011` fits a malloc chunk header). So `PumpRing` was handed a stale length and checksummed far past the buffer.\n- `ResetRing()` is the writer. It runs on another thread, as the `ScenarioStaleRing` lambda. It does `free(g_ring->data); free(g_ring);` and never sets `g_ring` to null or takes a lock. `PumpRing` has no lock either, and it reads `g_ring` again without checking it.\n- `vendor_checksum` behaves correctly for the arguments it was given, so the vendor library is not at fault.\n\nRoot cause: `ResetRing()` in `fabd` frees `g_ring` and its data without synchronization. `PumpRing()` on another thread then reads the freed pointer and a garbage length and passes them to `vendor_checksum`, which runs off the end of the mapping.\n\nFix here: In `fabd`'s `app.cpp`, guard `g_ring` with a mutex or `shared_ptr` snapshot. `PumpRing` (line 167) should hold the lock, or a reference, for the whole checksum. `ResetRing` should take the same lock, free, and set `g_ring = nullptr`. `PumpRing` should also check for null.",
+ "error": null
+}

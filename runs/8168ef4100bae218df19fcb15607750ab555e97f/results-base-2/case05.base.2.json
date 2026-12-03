@@ -1,0 +1,83 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 33.0,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case05/core",
+  "set solib-search-path /tmp/cases/case05",
+  "info proc mappings",
+  "bt 15",
+  "x/12i $pc-24",
+  "info registers",
+  "frame 1",
+  "list app.cpp:140,172",
+  "info locals",
+  "disassemble PumpRing",
+  "x/2gx *(long*)&g_ring",
+  "x/8gx *(long*)&g_ring",
+  "info symbol 0x5607f9943000",
+  "thread apply all bt 6",
+  "info sharedlibrary"
+ ],
+ "turns": 20,
+ "cost_usd": 0.1611779,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 27942,
+  "cache_read_input_tokens": 188219,
+  "output_tokens": 3054,
+  "output_tokens_details": {
+   "thinking_tokens": 519
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 27942,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 830,
+    "cache_read_input_tokens": 23135,
+    "cache_creation_input_tokens": 13972,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 13972
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free in our own code, `fabd`. The vendor library only faulted because we handed it a freed object.\n\n**What happened**\n- Thread 1 crashed with SIGSEGV at `vendor_checksum+24` in `libvendor.so`, in the byte-read loop `movzbl (%rdi),%edx`.\n- It was called from `PumpRing()` at `app.cpp:167`. That function loads the global `g_ring`, then calls `vendor_checksum(g_ring->data, g_ring->len)`.\n- The `g_ring` object at `0x560819435e30` is dead heap memory. Its words 2\u20133 are `0x1011`, then `0x7f5972c04b20` twice. That address is `main_arena+96`, so the chunk is on glibc's free list.\n- Its first two fields no longer look like a valid buffer and length. `data` is `0x5607f9942960`, an address inside the `fabd` image, and `len` is garbage (`0xefb47762acdbbb54`).\n- The checksum loop therefore ran from that address and hit the unmapped page at `0x5607f9944000`.\n- The main thread is sitting in `ScenarioStaleRing()` (`app.cpp:176`). It is blocked in `std::thread::join()` on the `PumpRing` thread (LWP 2823). That matches the \"stale-ring\" scenario: the ring was freed or replaced while the worker thread still held `g_ring`.\n- The vendor library is not at fault. `vendor_checksum` just trusts the pointer and length it is given. `plugin.so` isn't loaded in this core.\n\nRoot cause: `PumpRing` reads the global `g_ring` after the ring object has been freed, because the owner (`ScenarioStaleRing` in `app.cpp`) doesn't wait for the worker to stop. It then passes the freed block's contents (stale pointer and garbage length) to `vendor_checksum`.\n\nFix here: in `fabd` `app.cpp`, make the ring's lifetime outlive `PumpRing`. Join the `PumpRing` thread before freeing or resetting `g_ring`, or protect `g_ring` with a lock or `shared_ptr` and check it for null and a valid length before calling `vendor_checksum` at line 167.",
+ "error": null
+}

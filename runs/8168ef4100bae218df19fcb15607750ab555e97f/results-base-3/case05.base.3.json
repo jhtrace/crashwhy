@@ -1,0 +1,78 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 26.8,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case05/",
+  "core-file /tmp/cases/case05/core",
+  "set solib-search-path /tmp/cases/case05",
+  "info sharedlibrary",
+  "info proc mappings",
+  "bt 15",
+  "x/12i $pc-30",
+  "info registers",
+  "frame 1",
+  "info locals",
+  "x/30i $pc-90",
+  "x/4gx *(long*)&g_ring",
+  "x/gx &g_ring"
+ ],
+ "turns": 17,
+ "cost_usd": 0.09978950000000002,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 15120,
+  "cache_read_input_tokens": 145695,
+  "output_tokens": 2470,
+  "output_tokens_details": {
+   "thinking_tokens": 248
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15120,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 840,
+    "cache_read_input_tokens": 23772,
+    "cache_creation_input_tokens": 514,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 514
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free on `g_ring`. A reset thread freed it while `PumpRing` was still reading it.\n\n- **Crash site:** thread 1 took SIGSEGV in `vendor_checksum` (libvendor.so, a third-party library). `rdi` was `0x5607f9944000`, the first address past fabd's mapped data. `rsi`, the end pointer, was garbage (`0xefb4cd6aa66fe4b4`). `vendor_checksum` did what it was told: it hashed a bogus pointer and length. The bad arguments came from our code.\n- **Caller:** `PumpRing` (`/src/fabd/app.cpp:167`) loads the global `g_ring` and passes `g_ring->data` (offset 0) and `g_ring->len` (offset 8) to `vendor_checksum`. It takes no lock, and it doesn't check that `g_ring` is still valid.\n- **Other thread:** `ResetRing`, run by the `ScenarioStaleRing` thread, calls `free(g_ring->data)` and then `free(g_ring)`. It never sets `g_ring = NULL`, and it takes no lock shared with `PumpRing`.\n- **Core evidence:** `g_ring` still holds `0x560819435e30`, which is a dangling pointer. The memory there is freed-chunk content: a tcache-style pointer at offset 0 and garbage at offset 8. So `PumpRing` read a stale `data` and `len` from the freed struct.\n\nRoot cause: `ResetRing` frees `g_ring->data` and `g_ring` while `PumpRing` on another thread still uses them, with no synchronization. `PumpRing` then passes the freed struct's garbage pointer and length to `vendor_checksum`, which runs off the end of mapped memory.\nFix here: our `fabd` code, in `ResetRing` and `PumpRing` in `app.cpp`. Guard both with the same mutex, or make the ring ownership-safe with a shared_ptr or an RCU-style swap. `ResetRing` should set `g_ring = nullptr` after freeing, and `PumpRing` should check for null and take a consistent snapshot of `data` and `len` under the lock. Nothing needs changing in libvendor.so.",
+ "error": null
+}

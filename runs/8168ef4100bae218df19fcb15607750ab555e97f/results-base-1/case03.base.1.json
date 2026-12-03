@@ -1,0 +1,73 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 26.4,
+ "tool_calls": 14,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case03/core",
+  "set solib-search-path /tmp/cases/case03",
+  "bt 15",
+  "thread apply all bt 8",
+  "print g_dbLock",
+  "list app.cpp:395,430",
+  "info symbol 0x55dc4b4898d4",
+  "info functions -n ^[A-Z]",
+  "disassemble SaveRecord",
+  "disassemble /s SaveRecord"
+ ],
+ "turns": 15,
+ "cost_usd": 0.1634096,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 29989,
+  "cache_read_input_tokens": 204496,
+  "output_tokens": 2296,
+  "output_tokens_details": {
+   "thinking_tokens": 210
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 29989,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 686,
+    "cache_read_input_tokens": 36372,
+    "cache_creation_input_tokens": 2784,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2784
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Found it: the error path at line 411 returns -1 without unlocking.\n\n**What happened:** The watchdog thread (LWP 2751) called `abort()` through `WatchdogExpired()` at `app.cpp:70`. It fired because the `FlushDb` threads (23, 24 and 25) were stuck waiting on `g_dbLock` at `app.cpp:419`.\n\nThe mutex `g_dbLock` is locked with owner LWP 2752. No thread with that ID exists in the core, so the owner is gone and the lock will never be released. The pool, stats, control and main threads are idle, so this is a deadlock on an orphaned lock and not a crash in a library.\n\n**Where the lock leaks:** `SaveRecord` (`app.cpp:408-415`) takes `g_dbLock` at line 410. If its argument is NULL or an empty string, it jumps to line 411 and returns -1. That path skips the `pthread_mutex_unlock` at line 413. The disassembly shows both the `je` jumps at +31 and +36, and the early return at +64, going straight to the epilogue.\n\nThe first caller to pass an empty or NULL record keeps the lock forever. The next `FlushDb` blocks on it, and the watchdog aborts the process. The core header shows the program was started as `fabd orphaned-lock`.\n\nI didn't see the thread that called `SaveRecord`, because it had already exited. That it was the caller is an inference from the lock owner and the code.\n\nRoot cause: `SaveRecord` in fabd (`app.cpp:410-411`) locks `g_dbLock` and then returns -1 on a NULL or empty record without unlocking it. The lock is orphaned, every `FlushDb` call blocks forever at `app.cpp:419`, and the watchdog aborts the process.\nFix here: `SaveRecord` in `app.cpp:408-415`. Validate the argument before taking the lock, or use `std::lock_guard<std::mutex>` so every return path unlocks. Do the same wherever else `g_dbLock` is locked by hand.",
+ "error": null
+}

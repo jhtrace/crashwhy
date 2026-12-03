@@ -1,0 +1,79 @@
+{
+ "case": "case04",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 36.0,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case04/core",
+  "set solib-search-path /tmp/cases/case04",
+  "bt 15",
+  "info proc mappings",
+  "frame 1",
+  "info source",
+  "disassemble /s RunTimers",
+  "info functions Plugin|Timer|plugin",
+  "x/18gx 0x55836cfa81c0",
+  "info symbol 0x55836cfa81c0",
+  "disassemble /s ScenarioUnloadedPlugin",
+  "x/s 0x55836cfa5122",
+  "info functions Register|Unregister|dlclose|Scenario"
+ ],
+ "turns": 18,
+ "cost_usd": 0.1135105,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 16343,
+  "cache_read_input_tokens": 171445,
+  "output_tokens": 3095,
+  "output_tokens_details": {
+   "thinking_tokens": 630
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 16343,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1018,
+    "cache_read_input_tokens": 24846,
+    "cache_creation_input_tokens": 662,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 662
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in `fabd`'s timer code. It called a callback in `plugin.so` after the plugin had been unloaded.\n\n- **The crash:** Thread 1 got SIGSEGV with the program counter at `0x7fbd8f464160`. That address is in no mapping in the core. The mappings show a gap where `plugin.so` used to be, between `libgcc_s` and `libvendor.so`. Frame #1 is `RunTimers()` at `app.cpp:296`. It was running on the thread started by `ScenarioUnloadedPlugin`, and the process command line was `fabd unloaded-plugin`.\n- **The stale entry:** `RunTimers` loops over `g_timers`, an array of `{fn, arg, name}` entries, 0x18 bytes each. For each entry it takes `g_timerLock`, copies `fn` and `arg`, unlocks, then calls `fn(arg)`. The second entry holds these values:\n  - `fn = 0x7fbd8f464160`, the address it jumped to.\n  - `arg = 0x558398864d60`.\n  - `name = 0x7fbd8f465000`, which is also in the unmapped plugin range.\n  - The first entry is a live `fabd` timer, `\"heartbeat\"`.\n- **How it happened:** The plugin registered a timer with a function and name inside its own code and data. Its entry was never removed from `g_timers` when the plugin was unloaded, so the entry still pointed into unmapped memory.\n- **A second flaw:** `RunTimers` releases the lock before it calls the callback. Even if unload did remove the entry, a timer thread could still hold a copied pointer and call it after the unload.\n- **Limits:** The source files weren't available, so I worked from disassembly and the data. I didn't find the `dlclose` call itself.\n\nRoot cause: `fabd` unloaded `plugin.so` while its timer callback was still in `g_timers`. `RunTimers` then called the dangling function pointer, which pointed into unmapped memory, and crashed with SIGSEGV.\n\nFix here: In `fabd`'s plugin unload path and timer code (`app.cpp`, `RunTimers` and the timer registry), remove and cancel all of a plugin's timers before `dlclose`. Wait for any in-flight `RunTimers` callback to finish, for example by keeping the lock held during the call or using a per-timer refcount or generation counter. The plugin's shutdown should also unregister its timers.",
+ "error": null
+}

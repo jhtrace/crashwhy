@@ -1,0 +1,50 @@
+{
+ "case": "case10",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 8.9,
+ "tool_calls": 2,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump"
+ ],
+ "commands": [],
+ "turns": 3,
+ "cost_usd": 0.040964,
+ "usage": {
+  "input_tokens": 8,
+  "cache_creation_input_tokens": 7244,
+  "cache_read_input_tokens": 36920,
+  "output_tokens": 828,
+  "output_tokens_details": {
+   "thinking_tokens": 0
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 7244,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 662,
+    "cache_read_input_tokens": 14974,
+    "cache_creation_input_tokens": 1435,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1435
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Thread 4 is deadlocked, and the watchdog aborted the process because of it. The stack and the triage agree. I did not check the source lines.\n\n**What happened**\n- Thread 4 was inside `LogWrite` (app.cpp:233) holding `g_logLock`. A signal arrived, so the `OnReload` handler ran on that same thread. Its frame sits on top of a `nanosleep` frame.\n- `OnReload` called `LogWrite` (app.cpp:229), which tried to take `g_logLock` again. A non-recursive mutex can't be taken twice by the same thread, so thread 4 blocks forever in `futex_wait`.\n- `Watchdog` (app.cpp:76) noticed the stall and `WatchdogExpired` (app.cpp:70) called `abort()`. That is the SIGABRT in thread 1. It is the watchdog doing its job, not a separate bug.\n- The other threads are idle: 16 pool workers waiting on a condition variable, 3 `StatsPoller` threads sleeping, and 1 `ControlReader` blocked in a read. `libvendor.so` is not involved.\n\nRoot cause: The `OnReload` signal handler (installed in `main`, app.cpp:249) calls `LogWrite`, which takes the non-recursive `g_logLock`. The signal interrupted `LogWrite` on thread 4 while it held that lock (app.cpp:233), so the handler deadlocked on the lock its own thread already held. The watchdog then aborted the process.\n\nFix here: Change `OnReload` in fabd (app.cpp, handler installed at app.cpp:249) so it doesn't call `LogWrite` or take any lock. It should only set a `volatile sig_atomic_t` flag or write a byte to a pipe. Do the reload and its logging in a normal thread or loop that checks the flag. Alternatively, block the signal with `pthread_sigmask` around the `g_logLock` critical section in `LogWrite`.",
+ "error": null
+}

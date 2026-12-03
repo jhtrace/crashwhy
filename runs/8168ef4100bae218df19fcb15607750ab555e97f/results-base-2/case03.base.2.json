@@ -1,0 +1,100 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 55.0,
+ "tool_calls": 27,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case03/",
+  "core-file /tmp/cases/case03/core",
+  "set solib-search-path /tmp/cases/case03",
+  "thread apply all bt 8",
+  "print g_dbLock",
+  "info threads",
+  "info line app.cpp:419",
+  "info functions ^[A-Za-z]",
+  "info functions -n (Db|Plugin|Vendor|Handler|Task|Job|Commit|Worker|Control)",
+  "info functions Db",
+  "info sharedlibrary",
+  "info functions .",
+  "disassemble 0x00007f2b2f889060,0x00007f2b2f889296",
+  "info functions -q -n ^_Z",
+  "list app.cpp:380,440",
+  "info functions -t void app.cpp",
+  "info scope FlushDb",
+  "info line *0x55dc4b488e9b",
+  "x/60i 0x55dc4b4898c0-0x20",
+  "info functions Orphan",
+  "disassemble 'std::thread::_State_impl<std::thread::_Invoker<std::tuple<ScenarioOrphanedLock()::<lambda()> > > >::_M_run'",
+  "disassemble SaveRecord",
+  "x/s 0x55dc4b48b092",
+  "x/s 0x55dc4b48b0bc"
+ ],
+ "turns": 28,
+ "cost_usd": 0.28095739999999997,
+ "usage": {
+  "input_tokens": 38,
+  "cache_creation_input_tokens": 45239,
+  "cache_read_input_tokens": 608354,
+  "output_tokens": 3909,
+  "output_tokens_details": {
+   "thinking_tokens": 463
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 45239,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 717,
+    "cache_read_input_tokens": 52759,
+    "cache_creation_input_tokens": 1645,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1645
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The core shows a hang, not a crash. The watchdog aborted the process after nothing made progress.\n\n**What happened**\n- Thread 1 (LWP 2751) is the `Watchdog`. It calls `WatchdogExpired()` (app.cpp:70), which calls `abort()`, so the SIGABRT was deliberate.\n- Threads 23, 24 and 25 are blocked forever in `FlushDb()` (app.cpp:419) on `pthread_mutex_lock(&g_dbLock)`.\n- `g_dbLock` is locked (`__lock=2`) with `__owner=2752`. No thread with LWP 2752 exists in the core, so it exited while holding the mutex. Nothing can release it.\n- The program was started as `fabd orphaned-lock`. That scenario runs a thread that calls `SaveRecord(\"alpha\")` and then `SaveRecord(\"\")`.\n- `SaveRecord` in `fabd` (`_Z10SaveRecordPKc`) locks `g_dbLock`. It then returns `-1` early when the argument is null or empty, and that branch skips `pthread_mutex_unlock`. The unlock is only on the success path.\n- `SaveRecord(\"\")` takes that early return. The worker thread ends with the mutex still held, so every later `FlushDb()` call deadlocks.\n- `libvendor.so` is not involved. It has only pure functions (`vendor_checksum`, `vendor_render`) and takes no locks. I couldn't confirm anything about `plugin.so`. It isn't loaded in this core.\n- I worked from disassembly because `app.cpp` isn't available here.\n\nRoot cause: `SaveRecord()` in `fabd` (app.cpp) locks `g_dbLock` and then returns `-1` for a null or empty record without unlocking. The thread that called it with `\"\"` exited holding the mutex, so `FlushDb()` blocked forever and the watchdog aborted the process.\nFix here: In `SaveRecord()`, validate the argument before locking, or use `std::lock_guard<std::mutex>` (RAII) so every return path unlocks `g_dbLock`.",
+ "error": null
+}

@@ -1,0 +1,70 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 23.3,
+ "tool_calls": 13,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case06/",
+  "core-file /tmp/cases/case06/core",
+  "set solib-search-path /tmp/cases/case06",
+  "frame 1",
+  "x/25i $pc-70",
+  "info registers rdi rsi rax rbx rcx",
+  "disassemble CloseSession",
+  "thread apply all bt 4"
+ ],
+ "turns": 14,
+ "cost_usd": 0.1194267,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 21382,
+  "cache_read_input_tokens": 137087,
+  "output_tokens": 2015,
+  "output_tokens_details": {
+   "thinking_tokens": 69
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 21382,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 765,
+    "cache_read_input_tokens": 20063,
+    "cache_creation_input_tokens": 10485,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 10485
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null-pointer dereference in `fabd`, caused by a race on the global session pointer. I couldn't read `app.cpp` because the source isn't in the dump, so the details come from the disassembly.\n\n**What crashed:** Thread 1 died with SIGSEGV inside `strlen`. It was called from `HandleRequest(\"stats\")` at `app.cpp:455`.\n\n**Why:**\n- `HandleRequest` loads the global `g_session` and calls `strlen(g_session + 4)`. That is, it reads a name string stored at offset 4 of the session struct.\n- At the crash, `g_session` was NULL: `rdi` and `rax` were both 0x4, so the address passed to `strlen` was 0 + 4.\n- `CloseSession`, which `OnDisconnect` jumps to, does three things in this order: copy `g_session` to a local, set `g_session = NULL`, then `close` and `free` the session.\n- Nothing ties `HandleRequest` to the session's lifetime. No lock is held and there is no NULL check.\n- The core command line was `fabd nulled-session`.\n- The other threads are idle pool workers, the `StatsPoller` threads sleeping, `ControlReader` blocked in `read`, and main in `pthread_join`. None of them was in `CloseSession` when the core was taken.\n- So the disconnect most likely ran just before the pool thread handled \"stats\".\n- If the pointer had been read a moment earlier, `HandleRequest` would have used a freed session instead (use-after-free).\n\nThe vendor library (`libvendor.so`, from someone else) isn't at fault. The crash happens before `vendor_render` is called.\n\nRoot cause: `HandleRequest` (`app.cpp:455`) dereferences the global `g_session` with no lock or NULL check. `CloseSession`/`OnDisconnect` sets it to NULL and frees it on another thread, so a \"stats\" request that ran after the disconnect called `strlen(NULL+4)`.\n\nFix here: In `fabd`'s `app.cpp`, guard `g_session` with a mutex or shared ownership. `HandleRequest` (line 455) should take a lock or a `shared_ptr` copy and return an error if the session is NULL. `CloseSession` should null and free the session under that same lock.",
+ "error": null
+}
