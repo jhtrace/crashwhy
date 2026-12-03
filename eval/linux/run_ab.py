@@ -39,7 +39,9 @@ BASE_PACKAGE = "mcp-gdb@0.1.3"
 
 def prompt_for(core, kernel, syz):
     if syz:
-        ours = ", ".join(sorted(p.name for p in core.parent.glob("*.ko"))) or "none"
+        label = core.parent / "ours.txt"
+        ours = label.read_text().strip() if label.exists() else \
+            (", ".join(sorted(p.name for p in core.parent.glob("*.ko"))) or "none")
         return SYZ_PROMPT.format(core=str(core), ours=ours)
     return (KERNEL_PROMPT if kernel else PROMPT).format(core=str(core))
 

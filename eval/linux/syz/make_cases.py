@@ -25,7 +25,12 @@ def main():
         case.mkdir(exist_ok=True)
         subprocess.run(["zstd", "-q", "-d", "-f", str(src / "vmcore.zst"), "-o", str(case / "vmcore")], check=True)
         os.link(tree / "vmlinux", case / "vmlinux") if not (case / "vmlinux").exists() else None
-        shutil.copy(tree / module, case / Path(module).name)
+        if module.startswith("vmlinux:"):
+            # Built-in code: no module file; say which part of the kernel is ours.
+            sub = module.split(":", 1)[1]
+            (case / "ours.txt").write_text("the %s code, built into vmlinux (%s)" % (Path(sub).name, sub))
+        else:
+            shutil.copy(tree / module, case / Path(module).name)
         bug = json.loads((src / "bug.json").read_text())
         fix = (bug.get("fix-commits") or [{}])[0]
         key[case.name] = {"extid": extid, "title": bug.get("title"), "fix": fix.get("title"),
