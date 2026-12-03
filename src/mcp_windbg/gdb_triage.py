@@ -363,9 +363,11 @@ def module_for(modules, addr):
 
 # --------------------------------------------------------------------------- code reading
 
-INSN = re.compile(r"^\s*(?:=>\s*)?0x([0-9a-f]+)(?:\s+<[^>]*>)?:\s*(.*)$")
-TARGET = re.compile(r"0x([0-9a-f]+)(?:\s+<([^>]+)>)?")
-COMMENT = re.compile(r"#\s*0x([0-9a-f]+)(?:\s+<([^>]+)>)?")
+# Symbol names in <...> can hold their own angle brackets (C++ templates), so a name ends
+# at the ">:" before the tab, or at the end of the operand text.
+INSN = re.compile(r"^\s*(?:=>\s*)?0x([0-9a-f]+)(?:\s+<.*?>)?:\t\s*(.*)$")
+TARGET = re.compile(r"0x([0-9a-f]+)(?:\s+<(.*)>)?\s*$")
+COMMENT = re.compile(r"#\s*0x([0-9a-f]+)(?:\s+<(.*)>)?\s*$")
 
 
 class Insn:
@@ -509,8 +511,23 @@ class Code:
         return out
 
 
+def _short(name):
+    """A function name without its parameter list; a lambda run by std::thread is named after
+    the function that holds the lambda."""
+    m = re.search(r"([\w:~]+)\([^()]*\)::\{lambda", name)
+    if m:
+        return "lambda in %s" % m.group(1)
+    if name.endswith(")"):
+        depth = 0
+        for i in range(len(name) - 1, -1, -1):
+            depth += {")": 1, "(": -1}.get(name[i], 0)
+            if depth == 0:
+                return name[:i]
+    return name
+
+
 def _where(f, insn=None):
-    name = f[2].split("(")[0]
+    name = _short(f[2])
     line = _line(insn.addr) if insn is not None else _line(f[0])
     if line and _header_line(insn.addr if insn is not None else f[0]):
         line = None
@@ -1050,11 +1067,28 @@ class Triage:
                         skips.append("`%s` can return without setting it (the path through %s)"
                                      % (f[2].split("(")[0], _line(branch.addr) if branch else _line(ex.addr)))
                 skip_text = (" " + "; ".join(sorted(set(skips))) + ".") if skips else ""
+                if skips:
+                    skip_text += self._constant_args(writers)
                 self.report.cause(
                     "**Busy wait that will not end:** thread %d spins in `%s` waiting for `%s` to "
                     "change (it is %s now), with no sleep or lock in the loop. Written by %s.%s"
                     % (t.num, fr.label(), gname, value, wtext, skip_text))
                 self.flagged[t.num] = "spinning on `%s`" % gname
+
+    def _constant_args(self, writers):
+        """Calls to the given functions that pass a constant string, with that string: the input
+        that takes the early-return path is often right there."""
+        out = []
+        for name in sorted({f[2].split("(")[0] for f, _ in writers}):
+            for f, call in self.code.calls_to(name)[:4]:
+                for reg in ("rdi", "rsi"):
+                    src = _arg_source(self.code, call, f[0], reg)
+                    if src is not None and src.mnem == "lea" and src.ref is not None:
+                        text = _cstring(src.ref, 80)
+                        if text:
+                            out.append("%s calls `%s` with \"%s\"" % (_where(f, call), name, text))
+                            break
+        return (" " + "; ".join(out) + ".") if out else ""
 
     # ----- aborts
 
@@ -1347,12 +1381,54 @@ class Triage:
             intended = (" No function starts there, but `%s` starts at %s, one bit away (bit %d of "
                         "the call's offset): the call meant `%s`." % (
                             f[2].split("(")[0], _hex(f[0]), bit, f[2].split("(")[0]))
+        writer = self._code_writer(call.addr)
+        if writer:
+            self.report.cause(
+                "**Your code changed its own machine code:** `%s` calls %s and the process jumped "
+                "there, which is not a function.%s%s The program file is fine; the copy in memory "
+                "was changed, and %s" % (caller.label(), _hex(target), intended, diff, writer))
+            return
         self.report.cause(
             "**Not a bug in your source:** `%s` calls %s and the process jumped there, which is not "
             "a function.%s%s The program file is fine; the copy of the code in memory was changed "
             "(a memory error, or something writing over the code). Check the machine's RAM, and "
             "look for code that writes to /proc/self/mem or makes code pages writable." % (
                 caller.label(), _hex(target), intended, diff))
+
+    def _code_writer(self, addr):
+        """Code of ours that takes the address of the function holding ``addr`` as data (not to
+        call it) and writes memory: the likely writer of a changed instruction."""
+        fc = self.code.function_at(addr)
+        if not fc:
+            return None
+        found = []
+        for f, insn in self.code.references(fc[0], fc[1] - fc[0]):
+            if f[0] == fc[0] or insn.mnem not in ("lea", "mov"):
+                continue
+            calls = {(i.callee() or "").split("(")[0] for i in self.code.calls_in(f[0])}
+            how = sorted(calls & {"pwrite", "pwrite64", "write", "mprotect", "memcpy", "memset",
+                                  "process_vm_writev", "ptrace", "open", "open64"})
+            texts = []
+            for i in self.code.disassemble(f[0]):
+                if i.ref is not None and i.mnem == "lea":
+                    text = _cstring(i.ref, 64)
+                    if text and text.startswith("/proc/"):
+                        texts.append(text)
+            stores = [i for i in self.code.disassemble(f[0])
+                      if i.mnem in ("xor", "or", "and", "mov", "not") and "BYTE PTR [" in i.ops.split(",")[0]]
+            if how or texts or stores:
+                detail = []
+                if texts:
+                    detail.append("opens %s" % ", ".join(sorted(set(texts))))
+                if how:
+                    detail.append("calls %s" % ", ".join(how))
+                if stores and not how:
+                    detail.append("writes bytes through that pointer")
+                found.append("`%s` (%s) takes the address of `%s` as data and %s" % (
+                    f[2].split("(")[0], _line(insn.addr), fc[2].split("(")[0], " and ".join(detail)))
+        if not found:
+            return None
+        return "; ".join(sorted(set(found))) + ". That is the writer to fix."
 
     def null_pointer(self, t, addr, signame):
         ours = t.first_ours()
