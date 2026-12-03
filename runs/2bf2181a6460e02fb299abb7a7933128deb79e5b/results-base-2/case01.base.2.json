@@ -1,0 +1,89 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 41.5,
+ "tool_calls": 22,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case01/core",
+  "set solib-search-path /tmp/cases/case01",
+  "info sharedlibrary",
+  "bt 15",
+  "frame 1",
+  "info proc mappings",
+  "info registers rip rsp rdi",
+  "disassemble RunTimers",
+  "info functions ^[A-Za-z]",
+  "x/24gx &g_timers",
+  "info symbol 0x00007f10bb122160",
+  "info functions Plugin|plugin|Timer|Unload|Load",
+  "disassemble 0x00005572e16f0340,0x00005572e16f0600",
+  "info line *0x00005572e16f02fd",
+  "info functions UnloadPlugins|Shutdown|Reload|Timer|Plugin",
+  "x/gx &g_plugin",
+  "info symbol 0x5572e16ef840",
+  "info symbol 0x5572e16f10d8"
+ ],
+ "turns": 23,
+ "cost_usd": 0.17539200000000002,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 28795,
+  "cache_read_input_tokens": 237100,
+  "output_tokens": 3645,
+  "output_tokens_details": {
+   "thinking_tokens": 520
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 28795,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 845,
+    "cache_read_input_tokens": 35498,
+    "cache_creation_input_tokens": 714,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 714
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "fabd crashed with SIGSEGV on thread 1, in a timer thread started by `ServePlugins`. `RunTimers` (`/src/fabd/app.cpp:290`) called through a function pointer that no longer points at mapped code. I couldn't read `app.cpp`, so the line number comes from the debug info and the disassembly.\n\n- **Crash site:** the faulting PC is `0x7f10bb122160`. It is in no mapped library and has no symbol. The core's memory map has no `plugin.so` at all, only libvendor, libc, libstdc++ and the other system libraries. So `plugin.so` was loaded earlier and has since been unloaded.\n- **Timer table:** `g_timers` holds `{callback, arg, \u2026}` entries of 24 bytes each.\n  - Entry 0 is `HeartbeatTimer`, which is in fabd and is fine.\n  - Entry 1 has callback `0x7f10bb122160` with arg `0x5572f2892d60`. That callback is in the unmapped `plugin.so` range, and it is the one `RunTimers` called.\n  - The rest of the table is empty.\n- **Unload state:** `g_plugin` (the `dlopen` handle set in `LoadPlugins`) is now 0. The plugin was closed and its handle cleared, but nothing removed its timer from `g_timers`.\n- **Race:** `RunTimers` reads the callback under `g_timerLock`, releases the lock, then calls it. That would also let an unload slip in after the read but before the call. The stale entry already explains the crash by itself.\n\nI did not find the code that unloads the plugin. `info functions` returned nothing useful for that, and I didn't disassemble `ServePlugins`.\n\nRoot cause: `plugin.so` was unloaded (`dlclose`, with `g_plugin` set to 0) while its timer callback (`0x7f10bb122160`, arg `0x5572f2892d60`) was still registered in fabd's `g_timers`, so `RunTimers` called into unmapped memory.\n\nFix here: in fabd's plugin unload path, remove the plugin's timers from `g_timers` under `g_timerLock` before calling `dlclose`. Also change `RunTimers` (`app.cpp` around line 290) so it can't race with an unload. Either hold the lock or a reference while the callback runs, or wait for in-flight callbacks to finish before `dlclose`. Alternatively, have `plugin.so` unregister its own timers in a teardown function that fabd calls before unloading.",
+ "error": null
+}

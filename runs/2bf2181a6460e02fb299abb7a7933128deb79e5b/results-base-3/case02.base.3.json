@@ -1,0 +1,81 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 30.8,
+ "tool_calls": 18,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "thread apply all bt full",
+  "core-file /tmp/cases/case02/core",
+  "set solib-search-path /tmp/cases/case02",
+  "frame 1",
+  "list app.cpp:435,458",
+  "x/12i $pc-30",
+  "p g_session",
+  "info symbol g_session",
+  "info sharedlibrary",
+  "thread apply all bt 6",
+  "disassemble ServeSessions",
+  "disassemble 'ServeSessions()'",
+  "info line app.cpp:466",
+  "x/60i 0x564c78a00024-150"
+ ],
+ "turns": 19,
+ "cost_usd": 0.1641445,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 28529,
+  "cache_read_input_tokens": 238765,
+  "output_tokens": 2610,
+  "output_tokens_details": {
+   "thinking_tokens": 200
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 28529,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 759,
+    "cache_read_input_tokens": 33822,
+    "cache_creation_input_tokens": 3874,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3874
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null-pointer read in our `fabd`. `plugin.so` isn't loaded in the core, and the only third-party library mapped, `libvendor.so`, isn't on any crashing stack.\n\n- **Crash site:** thread 1 (LWP 2734) died with SIGSEGV in `strlen`, called from `HandleRequest(what=\"stats\")` at `/src/fabd/app.cpp:455`. The call came from a `std::thread` spawned by `ServeSessions` (`app.cpp:466`). The main thread is blocked in `join()` on it.\n- **Faulting instruction:** just before the call, `HandleRequest` loads the global `g_session` and computes `g_session + 4`. It passes that to `strlen`. That looks like a `session->name` field, probably copied into a 96-byte (`0x60`) `line` buffer. In the core, `g_session` is `(Session *) 0x0`, so `strlen` reads address 0x4.\n- **Why it's null:** the process was started as `fabd --role 9`. In that role `ServeSessions` starts threads that call `HandleRequest` while `g_session` is still null. I did not find the code that assigns `g_session`. The role-specific startup path appears not to set it.\n- **Other threads:** they look healthy. The pool workers are idle on `g_poolWake`, the `StatsPoller` threads are sleeping, and `ControlReader` is in `read`. Nothing else is deadlocked or corrupted.\n\nRoot cause: `HandleRequest` in `app.cpp:455` dereferences the global `g_session` (it calls `strlen(g_session->name)`) without checking it. `g_session` is still NULL when the `ServeSessions` thread handles a \"stats\" request in `--role 9`.\nFix here: In `fabd/app.cpp`, make sure `g_session` is created before `ServeSessions` starts its threads, for every role including 9. Also add a `if (!g_session)` guard in `HandleRequest` at line ~455 that rejects the request instead of crashing.",
+ "error": null
+}

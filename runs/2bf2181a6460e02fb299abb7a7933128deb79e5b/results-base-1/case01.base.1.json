@@ -1,0 +1,78 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 34.3,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case01/core",
+  "info sharedlibrary",
+  "info proc mappings",
+  "list /src/fabd/app.cpp:270,335",
+  "disassemble /s ServePlugins",
+  "info functions Timer|Plugin|plugin",
+  "x/s *(char**)0x5572f2892d60",
+  "frame 1",
+  "info symbol 0x7f10bb122160",
+  "info variables timers|g_|plugin",
+  "shell ls /tmp/cases/case01; strings -a /tmp/cases/case01/fabd | grep -iE 'dlclose|dlopen|plugin|unload|timer'; nm -D /tmp/cases/case01/plugin.so | head -30",
+  "shell objdump -d --start-address=0x1180 --stop-address=0x1200 /tmp/cases/case01/plugin.so | tail -40; nm /tmp/cases/case01/plugin.so | grep -i -E 'timer|hb'"
+ ],
+ "turns": 18,
+ "cost_usd": 0.1185908,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 18207,
+  "cache_read_input_tokens": 168288,
+  "output_tokens": 2889,
+  "output_tokens_details": {
+   "thinking_tokens": 342
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 18207,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 888,
+    "cache_read_input_tokens": 24231,
+    "cache_creation_input_tokens": 1393,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1393
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Status: I've confirmed the crash address is in unmapped memory where plugin.so used to be. I'm wrapping up the analysis now.\n\n**What happened**\n\n- The crash is a SIGSEGV on thread 1, a `ServePlugins` worker thread. The program counter is `0x7f10bb122160`, and it came from `RunTimers()` at `app.cpp:296`.\n- The timer entry was `t.fn = 0x7f10bb122160, ctx = 0x5572f2892d60`. That address sits between libgcc_s and libvendor.so in the core's memory map. Nothing is mapped there, and plugin.so is absent from the mappings, so it had already been `dlclose`d.\n- `plugin_init` in plugin.so calls `RegisterTimer(OnFlush, state)`. `OnFlush` is at offset `0x1160` in plugin.so.\n- `plugin_shutdown` only does `free(g_state)` and sets `g_state = NULL`. It never calls `UnregisterTimer`.\n- `UnloadPlugins` in fabd then `dlclose`s the library. The timer thread keeps `OnFlush` in `g_timers`, and `RunTimers` jumps to the unmapped address.\n- The saved `ctx` would also point at freed memory, so it would be a use-after-free even if the code were still mapped.\n\nI didn't read the `g_timers` or `UnloadPlugins` code directly, because fabd's source isn't on disk and its symbols are limited. That part is inferred from the plugin disassembly, the memory map and the symbol names.\n\nRoot cause: plugin.so registers a timer callback (`OnFlush`, with `g_state` as its context) via `RegisterTimer` in `plugin_init`. `plugin_shutdown` never unregisters it, so fabd's `UnloadPlugins` `dlclose`s the library while `g_timers` still points into it. `RunTimers` on the `ServePlugins` thread then calls the unmapped address.\n\nFix here: in plugin.so's `plugin_shutdown`, call `UnregisterTimer` for `OnFlush` before freeing `g_state`. `UnregisterTimer` must take `g_timerLock` so it waits for any in-flight `RunTimers` call. As a second guard, make fabd's `UnloadPlugins` drop all of that plugin's timers before it calls `dlclose`.",
+ "error": null
+}

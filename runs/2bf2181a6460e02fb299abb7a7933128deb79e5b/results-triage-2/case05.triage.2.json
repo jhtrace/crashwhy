@@ -1,0 +1,53 @@
+{
+ "case": "case05",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 10.0,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "list app.cpp:145,180"
+ ],
+ "turns": 4,
+ "cost_usd": 0.0389269,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 6256,
+  "cache_read_input_tokens": 51329,
+  "output_tokens": 875,
+  "output_tokens_details": {
+   "thinking_tokens": 21
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 6256,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 600,
+    "cache_read_input_tokens": 15248,
+    "cache_creation_input_tokens": 175,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 175
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The core dump shows a use-after-free of the ring buffer. The crash is in a vendor library, but the bug is in our code.\n\n- **The crash:** Thread 1 took a SIGSEGV in `vendor_checksum`, in `libvendor.so`. That library has no debug info, so it comes from someone else. It was called from our `PumpRing` at `app.cpp:167` and read the address 0x557221bca000.\n- **The pointer:** That address comes from `g_ring->data`, which is 0x557221bc8960. The block at that address now holds a different object. Its first word is the vtable of the `ServeRing()` thread lambda's `std::thread` state. So the block was freed and reused, and `g_ring` still points at it.\n- **Where it went wrong:** `MapRing` sets `g_ring` at `app.cpp:151`. `ResetRing` frees the ring at `app.cpp:160` and never clears `g_ring`. `PumpRing` and `ServeRing` keep using the pointer after that.\n\nI couldn't read the source in the debugger because `/src/fabd/app.cpp` isn't on this machine. The line numbers come from the debugger's triage output, not from reading the code.\n\nRoot cause: `ResetRing` (`app.cpp:160`) frees the ring buffer while `g_ring` still points at it. `PumpRing` (`app.cpp:167`) then passes the dangling `g_ring->data` to `vendor_checksum`, which reads freed memory.\n\nFix here: In `ResetRing` (`app.cpp:160`), stop or lock out `PumpRing` and `ServeRing` before freeing, then set `g_ring = nullptr` once it's freed. `PumpRing` should also check for null, or hold a lock or `shared_ptr` for as long as it uses the ring.",
+ "error": null
+}

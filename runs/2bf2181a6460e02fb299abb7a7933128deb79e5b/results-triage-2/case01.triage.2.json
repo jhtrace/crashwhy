@@ -1,0 +1,55 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 15.0,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "p g_timers",
+  "list UnloadPlugins"
+ ],
+ "turns": 5,
+ "cost_usd": 0.052287,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 9336,
+  "cache_read_input_tokens": 51030,
+  "output_tokens": 982,
+  "output_tokens_details": {
+   "thinking_tokens": 32
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 9336,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 592,
+    "cache_read_input_tokens": 16094,
+    "cache_creation_input_tokens": 659,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 659
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call through a dangling timer callback. A plugin was unloaded with `dlclose()` while its timer was still registered.\n\n- Thread 1 took SIGSEGV at 0x7f10bb122160. That address is in no loaded module.\n- `RunTimers` (app.cpp:296) called it. The pointer came from `g_timers[1]`, whose `fn` is 0x7f10bb122160.\n- The `name` field of the same entry is 0x7f10bb123000, which is unreadable. The code and data pages of the library that registered it are unmapped.\n- `g_timers[0]` is the valid `HeartbeatTimer`. The second slot is still registered, but the library behind it is gone.\n- `UnloadPlugins` (app.cpp:318) calls `dlclose()` and never removes the plugin's timer entries first.\n- I couldn't read the source for `UnloadPlugins` (the file isn't on this machine). I'm inferring from the triage and the `g_timers` contents that the plugin registered the timer through `RegisterTimer` (app.cpp:272). I did not confirm which library owns slot 1.\n\nRoot cause: `UnloadPlugins` (app.cpp:318) calls `dlclose()` on a plugin that still has a timer registered in `g_timers[1]`. `RunTimers` (app.cpp:296) on the timer thread then calls the unmapped function pointer.\n\nFix here: Call `UnregisterTimer` (app.cpp:283) for every timer the plugin registered before `dlclose()` in `UnloadPlugins` (app.cpp:318). Better still, do it in plugin.so's shutdown hook. `UnregisterTimer` must take the same lock as `RunTimers`, so a callback can't be running while the library unloads.",
+ "error": null
+}

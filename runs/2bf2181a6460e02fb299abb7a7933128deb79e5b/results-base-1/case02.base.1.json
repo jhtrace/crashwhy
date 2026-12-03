@@ -1,0 +1,78 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 28.1,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set solib-search-path /tmp/cases/case02",
+  "core-file /tmp/cases/case02/core",
+  "bt 15",
+  "frame 1",
+  "info locals",
+  "x/12i $pc-30",
+  "p g_session",
+  "info symbol 0x564c78a05128",
+  "thread apply all bt 6",
+  "disassemble /s ServeSessions",
+  "info functions Session",
+  "frame 3",
+  "disassemble CloseSession"
+ ],
+ "turns": 17,
+ "cost_usd": 0.1448718,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 24719,
+  "cache_read_input_tokens": 214478,
+  "output_tokens": 2450,
+  "output_tokens_details": {
+   "thinking_tokens": 159
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 24719,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 792,
+    "cache_read_input_tokens": 33278,
+    "cache_creation_input_tokens": 608,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 608
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null-pointer dereference caused by a race on the global `g_session`. I couldn't see the source for the code that calls `CloseSession`, so that part is inferred from the disassembly.\n\n**Evidence**\n- Thread 1 (LWP 2734) died with SIGSEGV inside `strlen`, called from `HandleRequest(what=\"stats\")` at `/src/fabd/app.cpp:455`.\n- The faulting instruction sequence is `mov g_session,%rax; lea 0x4(%rax),%rdi; call strlen`. It computes `strlen(g_session->name)`, a string at offset 4 in the `Session` struct.\n- In the core, `g_session` is `0x0`, so `strlen` was called on address 4.\n- `CloseSession()` (`app.cpp:439`) reads `g_session`, sets it to NULL, then calls `close(s->fd)` and `free(s)`. It takes no lock and doesn't wait for other threads.\n- `HandleRequest` has no NULL check and takes no lock before it reads `g_session`.\n- Thread 3 (main) is in `ServeSessions` (`app.cpp:466`), blocked in `std::thread::join()` on the crashing thread.\n- The other threads are idle pool workers, `StatsPoller` threads and `ControlReader`. None of them is at fault.\n- `plugin.so` and `libvendor.so` aren't in the crashing stack, so they aren't involved.\n\n**Why it happens:** a `HandleRequest` thread ran after the session was closed, or while it was being closed. Even without the NULL, it could have read a pointer that was already freed.\n\nRoot cause: `HandleRequest` in `fabd/app.cpp:455` reads the global `g_session` and calls `strlen(g_session->name)` with no NULL check and no lock. `CloseSession()` (`app.cpp:439`) sets `g_session` to NULL and frees it at the same time, so the \"stats\" request runs on a closed session and the thread segfaults.\n\nFix here: in `fabd/app.cpp`, protect `g_session` with a mutex or `shared_ptr`. `HandleRequest` (line 455) should take a local copy or lock, check it for NULL and return an error if the session is gone. `CloseSession` should set the pointer to NULL and free it only while holding that lock, or after the handler threads have been joined.",
+ "error": null
+}

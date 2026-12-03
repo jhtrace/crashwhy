@@ -1,0 +1,55 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 13.3,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "p g_timers",
+  "list app.cpp:270,325"
+ ],
+ "turns": 5,
+ "cost_usd": 0.0539786,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 9324,
+  "cache_read_input_tokens": 51026,
+  "output_tokens": 1156,
+  "output_tokens_details": {
+   "thinking_tokens": 122
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 9324,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 775,
+    "cache_read_input_tokens": 16090,
+    "cache_creation_input_tokens": 651,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 651
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "fabd crashed because `RunTimers` called a timer callback that lived in `plugin.so` after `plugin.so` had been unloaded. I couldn't read `app.cpp` (the source isn't on this machine), so I haven't seen the plugin's own shutdown code.\n\n- **The crash:** SIGSEGV on thread 1. The thread jumped to 0x7f10bb122160 from `RunTimers` (app.cpp:296), and no loaded module contains that address.\n- **Where the address came from:** `g_timers[1].fn` holds 0x7f10bb122160. Its `name` pointer, 0x7f10bb123000, can't be read either. Slot 0, the built-in `HeartbeatTimer`, is fine.\n- **Why it's stale:** the unreadable `name` pointer points at the same unmapped region as `fn`. That fits a plugin's code and string constants whose library has been `dlclose`d. `UnloadPlugins` (app.cpp:318) calls `dlclose()`.\n- **What I didn't check:** I didn't confirm which library owned the entry. I'm inferring `plugin.so` because the triage reports `libvendor.so` as still loaded.\n- **The timer thread:** it kept running after the unload and found the stale entry.\n\nRoot cause: `plugin.so` registered a timer in `g_timers` (via `RegisterTimer`, app.cpp:272) and never unregistered it. `UnloadPlugins` (app.cpp:318) then called `dlclose()`, so the timer thread's `RunTimers` (app.cpp:296) called a function in code that was no longer mapped.\nFix here: have `plugin.so`'s shutdown code call `UnregisterTimer` (app.cpp:283) for every timer it registered. In `UnloadPlugins` (app.cpp:318), call that shutdown hook before `dlclose()`. Make sure `RunTimers` can't be mid-call into the plugin while it unloads, for example by taking the same lock that `UnregisterTimer` takes.",
+ "error": null
+}

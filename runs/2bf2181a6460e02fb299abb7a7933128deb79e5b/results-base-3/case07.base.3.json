@@ -1,0 +1,105 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 59.7,
+ "tool_calls": 30,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case07/core",
+  "set solib-search-path /tmp/cases/case07",
+  "info sharedlibrary",
+  "bt 15",
+  "frame 1",
+  "x/12i 0x00005636b69bf650",
+  "info registers rip rax rdi rsp",
+  "x/8xb 0x5636b69bf674",
+  "info symbol 0x5636b69bf674",
+  "shell objdump -d /tmp/cases/case07/fabd --no-show-raw-insn | grep -A6 '<_Z10ComputeFeeii>:'; ls /tmp/cases/case07",
+  "shell cd /tmp/cases/case07; objdump -d --no-show-raw-insn plugin.so | head -60; nm -D libvendor.so plugin.so | head -30",
+  "info proc mappings",
+  "shell cd /tmp/cases/case07; objdump -d --no-show-raw-insn libvendor.so --start-address=0x1120 --stop-address=0x1296; strings -a fabd | grep -i -E 'plugin|dlopen|vendor'",
+  "shell cd /tmp/cases/case07; objdump -d --no-show-raw-insn -C fabd | grep -B3 -A40 '<LoadPlugins(char const\\*)>:' | head -120; readelf -lW fabd | grep -E 'LOAD|RELRO'",
+  "compare-sections .text",
+  "info threads",
+  "dump binary memory /tmp/text.bin 0x5636b69bd000 0x5636b69bfc19",
+  "shell dd if=/tmp/cases/case07/fabd bs=1 skip=12288 count=11289 of=/tmp/file.bin 2>/dev/null; cmp -l /tmp/text.bin /tmp/file.bin | head",
+  "shell cd /tmp/cases/case07; objdump -d --no-show-raw-insn -C fabd | awk '/<UnloadPlugins\\(\\)>:/,/^$/'; objdump -d --no-show-raw-insn -C plugin.so | awk '/<plugin_init>:/,/<_fini>/'; strings -a fabd | grep -E 'mprotect|\\.so|role'",
+  "shell cd /tmp/cases/case07; objdump -d --no-show-raw-insn -C plugin.so | awk '/<OnFlush>:/,/<plugin_init>:/'; objdump -d --no-show-raw-insn -C fabd | awk '/<RegisterTimer>:/,/^$/' | head -60",
+  "thread apply 12 14 21 bt 6",
+  "x/12gx &g_timers",
+  "shell cd /tmp/cases/case07; objdump -d --no-show-raw-insn -C fabd | awk '/<StatsPoller\\(\\)>:/,/^$/' | head -70",
+  "shell cd /tmp/cases/case07; nm -D fabd | grep ' U '; objdump -d --no-show-raw-insn -C fabd | grep -n -E 'call.*(mprotect|memcpy|memset|strcpy|vendor)' | head -20",
+  "thread apply 22 3 bt 8",
+  "shell cd /tmp/cases/case07; objdump -d --no-show-raw-insn -C fabd | grep -n -B30 -A6 'call.*pwrite' | head -90; strings -a fabd | grep -E '/proc|/dev|mem'"
+ ],
+ "turns": 31,
+ "cost_usd": 0.2564481,
+ "usage": {
+  "input_tokens": 38,
+  "cache_creation_input_tokens": 37138,
+  "cache_read_input_tokens": 455801,
+  "output_tokens": 6224,
+  "output_tokens_details": {
+   "thinking_tokens": 1808
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 37138,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 610,
+    "cache_read_input_tokens": 44913,
+    "cache_creation_input_tokens": 1392,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1392
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`WarmCaches()` in our own `fabd` binary caused the crash. It scans the first 0x30 bytes of `ComputeFee` for a `call` opcode (0xe8). When it finds one, it opens `/proc/self/mem` and uses `pwrite` to XOR 0x40 into the byte at offset +3 of that instruction.\n\nThat byte is the middle of the rel32 call displacement. `0xff ^ 0x40 = 0xbf`, which matches the single byte that differs between the core and the file on disk. The call to `RateFor` then lands 0x400000 bytes too low, at `0x5636b65bf650`, which is unmapped. The result is a SIGSEGV with `pc` in `??` and `ComputeFee` as the caller.\n\nI also checked these and ruled them out:\n- **`plugin.so` and `libvendor.so`:** neither wrote to the code page.\n- **Timers and `StatsPoller`:** the timer table is empty and `StatsPoller` only sleeps.\n- **The `plan=0` argument:** it isn't used by `RateFor`.\n\nRoot cause: `WarmCaches()` in `fabd` (`app.cpp`) writes through `/proc/self/mem` into the code of `ComputeFee`. It flips a bit in the displacement of the `call RateFor` instruction (`e8 d7 ff ff ff` becomes `e8 d7 ff bf ff`). The next `ComputeFee` call, from `ServeBilling` at `app.cpp:371`, jumps to a bad address.\n\nFix here: remove the self-patching loop in `WarmCaches()` (`pwrite` to `/proc/self/mem` at `ComputeFee`+3). If it is meant to pre-warm caches, call `ComputeFee` or touch the data instead of rewriting instructions.",
+ "error": null
+}

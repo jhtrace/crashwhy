@@ -1,0 +1,85 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 33.0,
+ "tool_calls": 20,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case05/",
+  "core-file /tmp/cases/case05/core",
+  "set solib-search-path /tmp/cases/case05",
+  "info sharedlibrary",
+  "x/12i $pc-24",
+  "info registers rdi rsi rax",
+  "frame 1",
+  "info proc mappings",
+  "disassemble PumpRing",
+  "info symbol 0x557221bca000",
+  "x/4gx *(long*)&g_ring",
+  "x/2gx &g_ring",
+  "info functions Ring",
+  "disassemble ResetRing",
+  "disassemble MapRing",
+  "info symbol 0x557221bc8960"
+ ],
+ "turns": 21,
+ "cost_usd": 0.11479719999999999,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 16360,
+  "cache_read_input_tokens": 185192,
+  "output_tokens": 3079,
+  "output_tokens_details": {
+   "thinking_tokens": 321
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 16360,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 845,
+    "cache_read_input_tokens": 23627,
+    "cache_creation_input_tokens": 1900,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1900
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Here is what the dump shows.\n\n- **Crash site:** the crash is in thread 1, in `vendor_checksum` (libvendor.so). It's a plain read at `rdi=0x557221bca000`, which is the first unmapped byte after fabd's last mapping. The end pointer in `rsi` is garbage (`0xf6ce\u2026`).\n- **Caller:** `PumpRing` (app.cpp:167) loads `g_ring->data` and `g_ring->len`, then calls `vendor_checksum(data, len)`.\n- **Freed object:** `g_ring` points at `0x55724399ae30`. That memory now holds the vtable pointer of a `std::thread::_State_impl<\u2026ServeRing()::{lambda()#3}>`, which is a different object that reused the heap chunk. So `g_ring` was freed and its chunk was reallocated.\n- **Where it was freed:** `ResetRing` frees `g_ring->data`, then frees `g_ring`. It never sets `g_ring` to null, and it takes no lock. `MapRing` does `malloc` and `calloc` and assigns the global before the fields are filled in.\n- **The race:** `PumpRing` runs on another thread and reads `g_ring` with no synchronization. It read a stale pointer to the freed and reused chunk, then took its data pointer and length from that chunk. The \"length\" came from the thread-state object's bytes, so the loop ran past the end of the mapped memory.\n- **Not the vendor library:** `vendor_checksum` just trusted the pointer and length it was given.\n\nI didn't have the source, so this comes from disassembly and heap contents. I didn't check which thread called `ResetRing`.\n\nRoot cause: `g_ring` is freed by `ResetRing` while the `PumpRing` thread is still using it, with no locking and no nulling. `PumpRing` read a dangling `g_ring` whose chunk had been reused by a `std::thread` state object, and it passed garbage data and length to `vendor_checksum`, which ran off the end of the mapped memory.\n\nFix here: in fabd's `app.cpp`, protect `g_ring` with a mutex, or make it a `shared_ptr`. `ResetRing` should null `g_ring` under that lock, and `PumpRing` should take the lock (or a reference) and check for null before calling `vendor_checksum`. Also stop the `PumpRing` thread, or wait for it to finish, before `ResetRing` frees the ring. Allocate the ring fully before publishing it in `MapRing`.",
+ "error": null
+}

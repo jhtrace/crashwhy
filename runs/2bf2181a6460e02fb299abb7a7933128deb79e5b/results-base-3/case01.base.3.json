@@ -1,0 +1,83 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 37.2,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file core",
+  "set solib-search-path /tmp/cases/case01",
+  "bt",
+  "info sharedlibrary",
+  "frame 1",
+  "info proc mappings",
+  "disassemble RunTimers",
+  "info symbol 0x7f10bb122160",
+  "info functions Plugin|Timer|Unload|Load",
+  "x/12gx 0x5572e16f41c0",
+  "info functions .",
+  "info symbol 0x5572e16ef840",
+  "info functions Timer|Plugin|dlclose|dlopen|Register",
+  "info variables g_",
+  "print g_plugin"
+ ],
+ "turns": 20,
+ "cost_usd": 0.13713609999999998,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 21684,
+  "cache_read_input_tokens": 192821,
+  "output_tokens": 3107,
+  "output_tokens_details": {
+   "thinking_tokens": 468
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 21684,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 801,
+    "cache_read_input_tokens": 28926,
+    "cache_creation_input_tokens": 175,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 175
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call through a dangling timer callback into `plugin.so`, which had already been unloaded.\n\n- Thread 1 died with SIGSEGV at `0x7f10bb122160`. That address is in no mapped module, and `info symbol` finds nothing there. The mappings show a gap between `libgcc_s` and `libvendor.so`, which is where `plugin.so` used to be loaded.\n- The caller is `RunTimers()` at `app.cpp:296`, running on a `ServePlugins` worker thread. It copies a function pointer and its argument out of `g_timers[]` under `g_timerLock`. It then unlocks and calls `fn(arg)`.\n- `g_timers[0]` is `HeartbeatTimer` in `fabd`, which is valid. `g_timers[1].fn` is `0x7f10bb122160`, the dead address. Its argument is `0x5572f2892d60`, and a third field points to `0x7f10bb123000`, which is also in the unmapped range. All of these belong to the unloaded plugin.\n- `g_plugin` is `NULL`. So `fabd` already called `dlclose()` on the plugin and cleared its handle. The timer entry the plugin registered was never removed.\n\nI didn't have `app.cpp` or `plugin.so` symbols to read, so I haven't seen where `dlclose` is called or where the plugin registers its timer. The core shows the stale entry and the cleared handle, which fits this sequence.\n\nRoot cause: `fabd` unloaded `plugin.so` with `dlclose()` and set `g_plugin = NULL`, but the plugin's timer entry stayed in `g_timers[]`. `RunTimers()` then called the dead code address (`0x7f10bb122160`) and crashed with SIGSEGV. The vendor library `libvendor.so` was not involved.\n\nFix here: In the plugin unload path in `app.cpp` (the code that calls `dlclose(g_plugin)`), first remove every `g_timers[]` entry whose callback or context points into the plugin. Do this under `g_timerLock`, and make sure no `RunTimers()` call is still running that callback before `dlclose()`. `RunTimers()` copies `fn` and `arg` and calls them after unlocking, so either hold the lock across the call or add a per-timer in-flight count. Have the plugin's shutdown hook unregister its own timers as well.",
+ "error": null
+}

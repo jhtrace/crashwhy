@@ -1,0 +1,91 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 59.0,
+ "tool_calls": 23,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case07/core",
+  "set solib-search-path /tmp/cases/case07",
+  "info sharedlibrary",
+  "frame 1",
+  "list app.cpp:335,375",
+  "x/6i 0x00005636b69bf679-20",
+  "info proc mappings",
+  "x/4i 0x5636b65bf650",
+  "shell objdump -d --start-address=0x1670 --stop-address=0x1690 /tmp/cases/case07/fabd; ls /tmp/cases/case07; nm -D /tmp/cases/case07/libvendor.so | grep -i ' T '; readelf -r /tmp/cases/case07/fabd | head -20",
+  "shell objdump -d --start-address=0x5670 --stop-address=0x5690 /tmp/cases/case07/fabd; objdump -d --start-address=0x5670 --stop-address=0x5690 /tmp/cases/case07/fabd | head -0; nm -C /tmp/cases/case07/fabd | grep -i -E 'ComputeFee|plan'; readelf -s /tmp/cases/case07/fabd | grep -i -E 'UND' | head -30",
+  "x/8xb 0x5636b69bf674",
+  "shell cd /tmp/cases/case07; nm -D plugin.so; objdump -d plugin.so | grep -E 'mprotect|call|<.*>:' | head -60; strings -a fabd | grep -iE 'plugin|rate|patch|mprotect'",
+  "shell cd /tmp/cases/case07; objdump -d plugin.so --start-address=0x1160 --stop-address=0x11f0; objdump -d libvendor.so --start-address=0x1120 --stop-address=0x1200",
+  "thread apply all bt 6",
+  "shell cd /tmp/cases/case07; objdump -d -C --no-show-raw-insn fabd | awk '/<StatsPoller\\(\\)>:/,/ret/' | head -60; objdump -d -C --no-show-raw-insn fabd | grep -E 'vendor_|mprotect|dlopen|dlsym|RegisterTimer'",
+  "shell cd /tmp/cases/case07; objdump -d -C --no-show-raw-insn --start-address=0x5880 --stop-address=0x5910 fabd; objdump -d -C --no-show-raw-insn --start-address=0x51c0 --stop-address=0x5260 fabd",
+  "shell cd /tmp/cases/case07; strings -a fabd | grep -E '^/|mem|\\.so|%s' | head -30; objdump -d -C --no-show-raw-insn fabd | grep -B12 -A25 '<ControlReader()>:' | head -90",
+  "shell cd /tmp/cases/case07; objdump -d -C --no-show-raw-insn fabd | grep -n 'pwrite\\|<open@plt>' | head; objdump -s -j .rodata fabd | grep -i -B1 -A1 'proc'",
+  "shell cd /tmp/cases/case07; objdump -d -C --no-show-raw-insn --start-address=0x5700 --stop-address=0x5790 fabd; objdump -d -C --no-show-raw-insn fabd | grep -E 'call +5(7[0-9a-f]{2}|6[0-9a-f]{2}) |call +57[0-9a-f]+ ' | head"
+ ],
+ "turns": 24,
+ "cost_usd": 0.29155,
+ "usage": {
+  "input_tokens": 38,
+  "cache_creation_input_tokens": 45715,
+  "cache_read_input_tokens": 501540,
+  "output_tokens": 5846,
+  "output_tokens_details": {
+   "thinking_tokens": 2210
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 45715,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 507,
+    "cache_read_input_tokens": 53452,
+    "cache_creation_input_tokens": 1430,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1430
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I found the cause: `WarmCaches()` patches code through `/proc/self/mem`.\n\n`WarmCaches()` (`fabd`, called at 0x42e7) scans the first 0x30 bytes of a function for an `0xe8` call opcode. It then XORs the byte at offset +3 of that call with `0x40`. That byte is part of the call's rel32 displacement. `ComputeFee` starts with `call RateFor`, encoded `e8 d7 ff ff ff`, so the patch turns `ff` into `bf`. The call target moves 4 MB, to the unmapped address 0x5636b65bf650, and the thread takes a SIGSEGV there. The `plan=0` argument in the backtrace is only a stale register value, not the cause.\n\nRoot cause: `WarmCaches()` in `fabd` (the `app.cpp` code behind the `/proc/self/mem` `pwrite`) corrupts the code of `ComputeFee`. It writes `byte ^ 0x40` into the rel32 of the `call RateFor` at `ComputeFee+4`. The call then jumps to an unmapped address, so the billing thread crashes with SIGSEGV in `ComputeFee` (`app.cpp:347`).\n\nFix here: Remove the self-modifying `open(\"/proc/self/mem\")`/`pwrite` byte patch in `WarmCaches()` (`app.cpp`, the `WarmCaches` function called at startup). If it's meant to warm caches, read the code instead of writing to it.",
+ "error": null
+}

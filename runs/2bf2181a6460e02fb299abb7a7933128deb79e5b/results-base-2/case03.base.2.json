@@ -1,0 +1,66 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 23.8,
+ "tool_calls": 11,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case03/core",
+  "set solib-search-path /tmp/cases/case03",
+  "thread apply all bt 8",
+  "print g_logLock",
+  "thread 21",
+  "bt -full 14"
+ ],
+ "turns": 12,
+ "cost_usd": 0.1344344,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 25848,
+  "cache_read_input_tokens": 130864,
+  "output_tokens": 1792,
+  "output_tokens_details": {
+   "thinking_tokens": 130
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25848,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 610,
+    "cache_read_input_tokens": 32474,
+    "cache_creation_input_tokens": 2540,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2540
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "**Root cause:** The main thread deadlocked on itself in `fabd`, and the watchdog then aborted the process. The process died with SIGABRT from `WatchdogExpired()` (`app.cpp:70`, called from `Watchdog()` at `app.cpp:76`).\n\n- **Main thread, normal path:** `ServeLogs()` (`app.cpp:254`) calls `LogWrite(\"rotating logs\")`. That takes `g_logLock` and then calls `usleep(500ms)` while still holding it (`app.cpp:233`).\n- **Main thread, signal path:** A reload signal arrived during that sleep. The `OnReload` handler (`app.cpp:229`) ran on the same thread and called `LogWrite(\"reload requested\")`, which tried to lock `g_logLock` again.\n- **The deadlock:** The mutex is non-recursive and its owner is LWP 2750, the main thread itself. The main thread therefore waits forever on a lock it holds.\n- **Other threads:** I checked all 22 threads. The pool workers are idle on a condition variable, `ControlReader` is blocked in `read`, and the `StatsPoller` threads are sleeping. `libvendor.so` doesn't appear in any stack, so the vendor library isn't involved.\n\n**Fix here:** `/src/fabd/app.cpp`, in `LogWrite` (about lines 229\u2013233) and the `OnReload` handler.\n- **Signal handler:** Make `OnReload` only set a `volatile sig_atomic_t` flag, or write to a self-pipe. It must not call `LogWrite` or take any mutex. The main loop should check the flag and log \"reload requested\" outside the handler.\n- **Lock scope:** Also stop sleeping while holding `g_logLock`. Do the `usleep` outside the critical section.",
+ "error": null
+}
