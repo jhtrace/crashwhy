@@ -3,6 +3,8 @@
 // tests. Load it with role=<n>; every role first starts the threads a real driver
 // has (idle workers on a wait queue, a poller), then runs one fault.
 #include <linux/delay.h>
+#include <linux/kref.h>
+#include <linux/timer.h>
 #include <linux/kthread.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -451,6 +453,214 @@ static int billing_thread(void *arg)
 	return 0;
 }
 
+/* ------------------------------------------------------------ route tree */
+
+struct route_node {
+	struct route_node *child[2];
+	int prefix;
+	int metric;
+};
+
+static struct route_node *g_route_root;
+
+noinline int sum_metrics(struct route_node *n)
+{
+	int total;
+
+	if (!n)
+		return 0;
+	total = n->metric;
+	total += sum_metrics(n->child[0]);
+	total += sum_metrics(n->child[1]);
+	return total;
+}
+
+noinline struct route_node *add_route(struct route_node *parent, int side, int prefix)
+{
+	struct route_node *n = kzalloc(sizeof(*n), GFP_KERNEL);
+
+	n->prefix = prefix;
+	n->metric = prefix & 15;
+	if (parent)
+		parent->child[side] = n;
+	return n;
+}
+
+noinline void merge_default_route(struct route_node *leaf)
+{
+	/* The default route is folded into the deepest leaf. */
+	leaf->child[1] = g_route_root;
+}
+
+static int tree_thread(void *arg)
+{
+	struct route_node *a, *b;
+
+	g_route_root = add_route(NULL, 0, 10);
+	a = add_route(g_route_root, 0, 20);
+	b = add_route(a, 1, 30);
+	add_route(g_route_root, 1, 40);
+	merge_default_route(b);
+	msleep(50);
+	g_hits = sum_metrics(g_route_root);
+	return 0;
+}
+
+/* ------------------------------------------------------------ device stats work */
+
+static DEFINE_MUTEX(g_dev_lock);
+static int g_dev_state;
+
+static void stats_work_fn(struct work_struct *w)
+{
+	mutex_lock(&g_dev_lock);
+	g_dev_state++;
+	mutex_unlock(&g_dev_lock);
+}
+
+static DECLARE_WORK(g_stats_work, stats_work_fn);
+
+noinline void suspend_device(void)
+{
+	mutex_lock(&g_dev_lock);
+	g_dev_state = 0;
+	schedule_work(&g_stats_work);
+	msleep(20);
+	flush_work(&g_stats_work);
+	mutex_unlock(&g_dev_lock);
+}
+
+static int suspend_thread(void *arg)
+{
+	suspend_device();
+	return 0;
+}
+
+/* ------------------------------------------------------------ packet queue */
+
+static DEFINE_SPINLOCK(g_q_lock);
+static int g_q_len;
+static struct timer_list g_q_timer;
+
+static void q_timer_fn(struct timer_list *t)
+{
+	spin_lock(&g_q_lock);
+	g_q_len = 0;
+	spin_unlock(&g_q_lock);
+}
+
+noinline void enqueue_burst(int n)
+{
+	int i;
+
+	spin_lock(&g_q_lock);
+	for (i = 0; i < n; i++) {
+		g_q_len++;
+		mdelay(10);
+	}
+	spin_unlock(&g_q_lock);
+}
+
+static int queue_thread(void *arg)
+{
+	timer_setup(&g_q_timer, q_timer_fn, 0);
+	g_q_timer.expires = jiffies + msecs_to_jiffies(20);
+	add_timer_on(&g_q_timer, smp_processor_id());
+	enqueue_burst(1000);
+	return 0;
+}
+
+/* ------------------------------------------------------------ port counters */
+
+#define NPORTS 8
+
+struct port_summary {
+	long packets;
+	long drops;
+};
+
+static struct {
+	u64 port_hits[NPORTS];
+	struct port_summary *summary;
+} g_ctl;
+
+noinline void record_hit(int port, u64 count)
+{
+	if (port < 0 || port > NPORTS)
+		return;
+	g_ctl.port_hits[port] = count;
+}
+
+noinline void publish_summary(void)
+{
+	int i;
+
+	g_ctl.summary->packets = 0;
+	for (i = 0; i < NPORTS; i++)
+		g_ctl.summary->packets += g_ctl.port_hits[i];
+}
+
+static int ports_thread(void *arg)
+{
+	int port;
+
+	g_ctl.summary = kzalloc(sizeof(*g_ctl.summary), GFP_KERNEL);
+	for (port = 1; port <= NPORTS; port++)
+		record_hit(port, 3 * port + 1);
+	msleep(50);
+	publish_summary();
+	return 0;
+}
+
+/* ------------------------------------------------------------ client references */
+
+struct client {
+	struct kref ref;
+	int id;
+	char name[24];
+};
+
+static struct client *g_client;
+
+static void client_release(struct kref *ref)
+{
+	kfree(container_of(ref, struct client, ref));
+}
+
+noinline void client_put(struct client *c)
+{
+	kref_put(&c->ref, client_release);
+}
+
+noinline int client_send(struct client *c, const char *msg)
+{
+	if (!msg[0]) {
+		client_put(c);
+		return -EINVAL;
+	}
+	return 0;
+}
+
+noinline void client_finish(struct client *c)
+{
+	client_put(c);
+}
+
+static int client_thread(void *arg)
+{
+	struct client *c = kzalloc(sizeof(*c), GFP_KERNEL);
+
+	kref_init(&c->ref);
+	c->id = 7;
+	strscpy(c->name, "probe-7", sizeof(c->name));
+	g_client = c;
+	if (client_send(c, "") < 0)
+		pr_info("fabnet: client %d send failed\n", c->id);
+	msleep(20);
+	client_finish(c);
+	return 0;
+}
+
 /* ------------------------------------------------------------ module */
 
 static int __init fabnet_init(void)
@@ -488,6 +698,19 @@ static int __init fabnet_init(void)
 		kthread_run(timer_thread, NULL, "fab_timers");
 	} else if (role == 8) {
 		kthread_run(billing_thread, NULL, "fab_billing");
+	} else if (role == 9) {
+		kthread_run(tree_thread, NULL, "fab_tree");
+	} else if (role == 10) {
+		kthread_run(suspend_thread, NULL, "fab_suspend");
+	} else if (role == 11) {
+		struct task_struct *q = kthread_create(queue_thread, NULL, "fab_queue");
+
+		kthread_bind(q, 1);
+		wake_up_process(q);
+	} else if (role == 12) {
+		kthread_run(ports_thread, NULL, "fab_ports");
+	} else if (role == 13) {
+		kthread_run(client_thread, NULL, "fab_client");
 	}
 	return 0;
 }

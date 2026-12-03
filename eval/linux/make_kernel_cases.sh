@@ -9,10 +9,10 @@ here=$repo/examples/linux-kernel-scenarios
 out=/tmp/kout
 OUT=$out KDIR=$KDIR "$here/build.sh"
 mkdir -p kcases key
-scenarios="slab-overrun stale-ring spin-deadlock mutex-deadlock orphaned-mutex nulled-session unloaded-plugin bit-flip"
+scenarios=${SCENARIOS:-"slab-overrun stale-ring spin-deadlock mutex-deadlock orphaned-mutex nulled-session unloaded-plugin bit-flip"}
 n=0
 echo "{" > key/kkey.json
-roles="slab-overrun:1 stale-ring:2 spin-deadlock:3 mutex-deadlock:4 orphaned-mutex:5 nulled-session:6 unloaded-plugin:7 bit-flip:8"
+roles="slab-overrun:1 stale-ring:2 spin-deadlock:3 mutex-deadlock:4 orphaned-mutex:5 nulled-session:6 unloaded-plugin:7 bit-flip:8 tree-cycle:9 flush-deadlock:10 softirq-lock:11 array-overflow:12 double-put:13"
 for sc in $(echo $scenarios | tr ' ' '\n' | shuf); do
   role=$(echo $roles | tr ' ' '\n' | sed -n "s/^$sc://p")
   if ! python3 "$here/capture.py" "$KDIR/arch/x86/boot/bzImage" "$out/initramfs.gz" "$role" "$out/$sc.vmcore" 240; then

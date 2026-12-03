@@ -17,7 +17,7 @@ import time
 
 CMDLINE = ("console=ttyS0 panic=0 oops=panic softlockup_panic=1 watchdog_thresh=3 "
            "hung_task_panic=1 sysctl.kernel.hung_task_timeout_secs=5 rodata=off "
-           "fab.role={role}")
+           "panic_on_warn=1 fab.role={role}")
 
 
 class Qmp:
