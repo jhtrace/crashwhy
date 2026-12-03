@@ -27,3 +27,81 @@ jobs:
         git add -f syz
         git commit -m "syzbot data $GITHUB_SHA" || true
         for i in 1 2 3 4; do git push origin ab-results && break; git pull --rebase origin ab-results; done
+
+  # "[syzrun]": build the benchmark kernel, then run every candidate's reproducer in shards.
+  sbuild:
+    if: "contains(github.event.head_commit.message, '[syzrun]')"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install build tools
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -y -q build-essential flex bison bc libelf-dev libssl-dev dwarves \
+          busybox-static cpio kmod linux-source-6.8.0 zstd
+    - uses: actions/cache@v4
+      id: kcache
+      with:
+        path: /tmp/linux
+        key: syz-kernel-6.8.0-${{ hashFiles('eval/linux/kernel.config.sh', 'eval/linux/syz/config.sh') }}
+    - name: Build the benchmark kernel
+      if: steps.kcache.outputs.cache-hit != 'true'
+      run: |
+        mkdir -p /tmp/linux && tar -xjf /usr/src/linux-source-6.8.0/linux-source-6.8.0.tar.bz2 -C /tmp/linux --strip-components=1
+        sh eval/linux/syz/config.sh /tmp/linux
+        make -C /tmp/linux -j$(nproc) bzImage modules >/tmp/kbuild.log 2>&1 || (tail -80 /tmp/kbuild.log; exit 1)
+        find /tmp/linux -name '*.o' -delete
+        find /tmp/linux -name '*.cmd' -delete
+    - name: Base initramfs
+      run: |
+        sh eval/linux/syz/build_initramfs.sh /tmp/linux base.gz
+        cp /tmp/linux/arch/x86/boot/bzImage .
+        grep -c =m /tmp/linux/.config
+    - uses: actions/upload-artifact@v4
+      with: { name: syzboot, path: "bzImage\nbase.gz", compression-level: 0 }
+
+  sshard:
+    needs: sbuild
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install QEMU
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -y -q qemu-system-x86 zstd
+        echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+        sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm || true
+    - uses: actions/download-artifact@v4
+      with: { name: syzboot }
+    - name: Run reproducers
+      run: python3 eval/linux/syz/run_shard.py bzImage base.gz ${{ matrix.shard }} 10 syzout
+    - uses: actions/upload-artifact@v4
+      with: { name: "syzdumps-${{ matrix.shard }}", path: syzout, compression-level: 0 }
+
+  scollect:
+    needs: sshard
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/download-artifact@v4
+      with: { pattern: syzdumps-*, path: all, merge-multiple: true }
+    - name: Store the small files on ab-results
+      run: |
+        mkdir -p /tmp/keep
+        (cd all && find . -type f ! -name 'vmcore*.zst' ! -name '*.zst' | cpio -pdm /tmp/keep 2>/dev/null)
+        git config user.name explore-bot
+        git config user.email explore-bot@users.noreply.github.com
+        git fetch origin +refs/heads/ab-results:refs/remotes/origin/ab-results
+        git checkout -B ab-results origin/ab-results
+        rm -rf syzrun/$GITHUB_SHA && mkdir -p syzrun/$GITHUB_SHA
+        cp -r /tmp/keep/. syzrun/$GITHUB_SHA/
+        git add -f syzrun
+        git commit -m "syzbot reproducer run $GITHUB_SHA" || true
+        for i in 1 2 3 4; do git push origin ab-results && break; git pull --rebase origin ab-results; done

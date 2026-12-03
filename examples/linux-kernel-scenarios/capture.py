@@ -52,7 +52,7 @@ def main():
     tmp = tempfile.mkdtemp()
     qmp_path = os.path.join(tmp, "qmp")
     kvm = os.access("/dev/kvm", os.R_OK | os.W_OK)
-    args = ["qemu-system-x86_64", "-m", "512", "-smp", "4", "-nographic", "-no-reboot",
+    args = ["qemu-system-x86_64", "-m", os.environ.get("QEMU_MEM", "512"), "-smp", "4", "-nographic", "-no-reboot",
             "-kernel", kernel, "-initrd", initrd, "-append", CMDLINE.format(role=role),
             "-device", "vmcoreinfo", "-device", "pvpanic", "-action", "panic=pause",
             "-qmp", f"unix:{qmp_path},server=on,wait=off"]
