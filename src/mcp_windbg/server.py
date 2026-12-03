@@ -4,7 +4,10 @@ import re
 from collections import deque
 import traceback
 import glob
-import winreg
+try:
+    import winreg
+except ImportError:  # not Windows: Linux cores still open through gdb
+    winreg = None
 import logging
 import uuid
 from typing import Dict, List, Optional
@@ -13,6 +16,7 @@ from contextlib import ExitStack, asynccontextmanager
 from .cdb_session import CDBSession
 from .debug_session import DEFAULT_WAIT_FOR_BREAK_TIMEOUT, MAX_RETAINED_LINE_CHARS, DebuggerError
 from .kd_session import KDSession
+from .gdb_session import GDBSession
 from .filter_script import FilterScript, load_filter_script
 from . import kernel_triage, thread_triage
 from .server_api import (
@@ -24,6 +28,9 @@ from .server_api import (
     RunCdbCommand,
     RunKdCommand,
     TriageThreads,
+    OpenCoreDump,
+    RunGdbCommand,
+    CloseGdbSession,
     CloseCdbSession,
     CloseKdSession,
     SendCtrlBreak,
@@ -61,6 +68,8 @@ KD_OPEN_TIMEOUT = 60
 KD_DUMP_OPEN_TIMEOUT = 180
 CDB_COMMAND_TIMEOUT = 60
 KD_COMMAND_TIMEOUT = 120
+CORE_OPEN_TIMEOUT = 300
+CORE_COMMAND_TIMEOUT = 120
 # wait_for_break is not a command timeout: it is how long we are willing to sit
 # on a running target waiting for it to bugcheck or hit a breakpoint.
 WAIT_FOR_BREAK_TIMEOUT = DEFAULT_WAIT_FOR_BREAK_TIMEOUT
@@ -169,6 +178,8 @@ def _close_session(session_id: str, kind: str, resume: Optional[bool] = None) ->
 def get_local_dumps_path() -> Optional[str]:
     """Get the local dumps path from the Windows registry."""
     try:
+        if winreg is None:
+            raise OSError("no registry")
         with winreg.OpenKey(
             winreg.HKEY_LOCAL_MACHINE,
             r"SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps"
@@ -176,7 +187,7 @@ def get_local_dumps_path() -> Optional[str]:
             dump_folder, _ = winreg.QueryValueEx(key, "DumpFolder")
             if os.path.exists(dump_folder) and os.path.isdir(dump_folder):
                 return dump_folder
-    except (OSError, WindowsError):
+    except OSError:
         # Registry key might not exist or other issues
         pass
 
@@ -522,6 +533,19 @@ def _create_server(
                     name, arguments, call_id, kd_path, symbols_path, timeout, verbose, auto_dump_dir_symbols
                 )
 
+            if name == "open_core_dump":
+                return await _run_open_handler(_handle_open_core_dump, name, arguments, call_id, timeout)
+
+            if name == "run_gdb_command":
+                return filter_tool_content(name, await _run_debugger_handler(_handle_run_gdb_command,
+                    RunGdbCommand(**arguments), timeout
+                ), call_id)
+
+            if name == "close_gdb_session":
+                return filter_tool_content(name, await _run_debugger_handler(
+                    _handle_close, CloseGdbSession(**arguments).session_id, "gdb"
+                ), call_id)
+
             if name == "run_cdb_command":
                 return filter_tool_content(name, await _run_debugger_handler(_handle_run_command,
                     RunCdbCommand(**arguments), "cdb", CDB_COMMAND_TIMEOUT, timeout
@@ -761,6 +785,41 @@ def _create_server(
             results.append(f"### Triage\nThe kernel triage failed: {e}. Run `triage_threads` to retry.\n\n")
         return [TextContent(type="text", text="".join(results))]
 
+    def _handle_open_core_dump(arguments, server_timeout, *, cleanup):
+        args = OpenCoreDump(**arguments)
+        effective = _effective_timeout(args.timeout_seconds, CORE_OPEN_TIMEOUT, server_timeout)
+        try:
+            session = GDBSession(
+                core_path=args.core_path, executable=args.executable_path, sysroot=args.sysroot,
+                solib_search_path=args.solib_search_path, timeout=effective,
+            )
+        except Exception as e:
+            raise MCPError(INTERNAL_ERROR, f"Failed to open the core dump: {e}")
+        session_id = _register_session(session, "gdb", f"core {args.core_path}", cleanup=cleanup)
+        results = [_session_header(session_id, "gdb", f"core dump {args.core_path}")]
+        results.append("### Opened\n```\n" + "\n".join(
+            line for line in session.open_log if not line.startswith("[New LWP")) + "\n```\n\n")
+        if not session.executable:
+            results.append("No program file was found next to the core, so stacks have no "
+                           "symbols. Pass executable_path.\n\n")
+        try:
+            report = session.triage(effective)
+            results.append(report.replace("## Core triage:", "### Triage:", 1) + "\n\n")
+            results.append(
+                "### Next\nStart from the triage above: it reads the stacks, the locks and the code "
+                "of your modules, and names the source lines to check. `run_gdb_command` runs "
+                "any gdb command; `triage_threads` runs the triage again.\n")
+        except Exception as e:
+            results.append(f"### Triage\nThe triage failed: {e}. Run `triage_threads` to retry.\n\n")
+        return [TextContent(type="text", text="".join(results))]
+
+    def _handle_run_gdb_command(args, server_timeout) -> list[TextContent]:
+        session = _require_session(args.session_id, "gdb")
+        effective = _effective_timeout(args.timeout_seconds, CORE_COMMAND_TIMEOUT, server_timeout)
+        output = session.send_command(args.command, timeout=effective)
+        text = f"Command: {args.command}\n\nOutput:\n```\n" + "\n".join(output) + "\n```"
+        return [TextContent(type="text", text=text)]
+
     def _handle_run_command(args, kind, tool_default, server_timeout) -> list[TextContent]:
         session = _require_session(args.session_id, kind)
         effective = _effective_timeout(args.timeout_seconds, tool_default, server_timeout)
@@ -779,6 +838,10 @@ def _create_server(
 
     def _handle_triage_threads(args: TriageThreads, server_timeout) -> list[TextContent]:
         kind = _sessions.get(args.session_id, {}).get("kind", "cdb")
+        if kind == "gdb":
+            session = _require_session(args.session_id, "gdb")
+            effective = _effective_timeout(args.timeout_seconds, CORE_OPEN_TIMEOUT, server_timeout)
+            return [TextContent(type="text", text=session.triage(effective))]
         session = _require_session(args.session_id, "kd" if kind == "kd" else "cdb")
         effective = _effective_timeout(args.timeout_seconds, CDB_COMMAND_TIMEOUT, server_timeout)
         init = []

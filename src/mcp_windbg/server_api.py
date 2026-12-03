@@ -80,9 +80,30 @@ class RunKdCommand(BaseModel):
     timeout_seconds: Optional[int] = Field(default=None, description="Override the command timeout (seconds).")
 
 
+class OpenCoreDump(BaseModel):
+    """Parameters for opening a Linux core dump (gdb)."""
+    core_path: str = Field(description="Path to the Linux core file (from the kernel, systemd-coredump after `coredumpctl dump -o`, or gcore).")
+    executable_path: Optional[str] = Field(default=None, description="The program that crashed. Found automatically when it sits next to the core.")
+    sysroot: Optional[str] = Field(default=None, description="A directory holding copies of the crashed machine's libraries at their original paths (lib/x86_64-linux-gnu/libc.so.6, ...). A `sysroot` folder next to the core is used automatically. Needed when this machine's libraries differ from the crashed one's.")
+    solib_search_path: Optional[str] = Field(default=None, description="Extra directories (colon-separated) to look for shared libraries in, e.g. your own plugins.")
+    timeout_seconds: Optional[int] = Field(default=None, description="Override the timeout (seconds) for opening and analyzing this core.")
+
+
+class RunGdbCommand(BaseModel):
+    """Parameters for running a command on a Linux core (gdb) session."""
+    session_id: str = Field(description="A gdb session_id returned by open_core_dump.")
+    command: str = Field(description="gdb command to execute (e.g. 'bt', 'thread apply all bt', 'info registers', 'x/16gx $sp', 'disassemble').")
+    timeout_seconds: Optional[int] = Field(default=None, description="Override the command timeout (seconds).")
+
+
+class CloseGdbSession(BaseModel):
+    """Parameters for closing a Linux core (gdb) session."""
+    session_id: str = Field(description="The gdb session_id to close.")
+
+
 class TriageThreads(BaseModel):
-    """Parameters for summarizing every thread of a user-mode (cdb) session."""
-    session_id: str = Field(description="A cdb session_id returned by open_cdb_dump or open_cdb_remote.")
+    """Parameters for summarizing every thread of a session."""
+    session_id: str = Field(description="A session_id from open_cdb_dump, open_cdb_remote, open_kd_dump or open_core_dump.")
     timeout_seconds: Optional[int] = Field(default=None, description="Override the timeout (seconds) for each debugger command the triage runs.")
 
 
@@ -223,6 +244,35 @@ async def on_list_tools(ctx, params) -> ListToolsResult:
             On a running remote target the first command breaks in, as with run_cdb_command.
             """,
             inputSchema=TriageThreads.model_json_schema(),
+        ),
+        Tool(
+            name="open_core_dump",
+            description="""
+            Open a Linux core dump with gdb and analyze it. The result already contains the
+            triage: the most likely cause with the source lines to check (a deadlock or a lock
+            whose owner is gone, a signal handler that took a lock, a heap block overwritten
+            before it was freed and the text that overran it, a dangling pointer handed to
+            another library and the code that freed it, a call into an unloaded library, a
+            flipped bit in loaded code, a busy wait), then the stacks, grouped. Your modules are
+            the ones with debug info; libraries without it count as another vendor's. Keep the
+            returned session_id for run_gdb_command. Needs gdb on the machine running the server
+            (on Windows, run the server in WSL).
+            """,
+            inputSchema=OpenCoreDump.model_json_schema(),
+        ),
+        Tool(
+            name="run_gdb_command",
+            description="""
+            Run a gdb command on a Linux core session from open_core_dump and return its output.
+            """,
+            inputSchema=RunGdbCommand.model_json_schema(),
+        ),
+        Tool(
+            name="close_gdb_session",
+            description="""
+            Close a Linux core (gdb) session and release its gdb process.
+            """,
+            inputSchema=CloseGdbSession.model_json_schema(),
         ),
         Tool(
             name="close_cdb_session",

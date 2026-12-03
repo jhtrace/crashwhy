@@ -24,6 +24,7 @@ def main():
     )
     parser.add_argument("--cdb-path", type=str, help="Custom path to cdb.exe")
     parser.add_argument("--kd-path", type=str, help="Custom path to kd.exe (kernel debugging)")
+    parser.add_argument("--gdb-path", type=str, help="Custom path to gdb (Linux core dumps)")
     parser.add_argument("--symbols-path", type=str, help="Custom symbols path")
     parser.add_argument("--filter-script", type=str, help="Path to a Python script with process_input/process_output tool text hooks")
     parser.add_argument("--timeout", type=int, default=60, help="Baseline command/connect timeout in seconds (floor for per-tool defaults)")
@@ -55,6 +56,8 @@ def main():
     parser.add_argument("--port", type=int, default=8000, help="Port to bind HTTP server to (default: 8000)")
 
     args = parser.parse_args()
+    if args.gdb_path:
+        os.environ["MCP_WINDBG_GDB_PATH"] = args.gdb_path
 
     if args.verbose:
         # Without this there is no handler at all, so every logger.info in the
