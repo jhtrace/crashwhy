@@ -1,0 +1,72 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 27.4,
+ "tool_calls": 14,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case05/",
+  "core-file /tmp/cases/case05/core",
+  "set solib-search-path /tmp/cases/case05",
+  "sharedlibrary",
+  "thread apply all bt 8",
+  "print g_statsLock.__data.__owner",
+  "print g_routeLock.__data.__owner",
+  "thread apply 15 24 bt",
+  "print ((int*)&g_statsLock)[2]"
+ ],
+ "turns": 15,
+ "cost_usd": 0.1652605,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 30536,
+  "cache_read_input_tokens": 180365,
+  "output_tokens": 2504,
+  "output_tokens_details": {
+   "thinking_tokens": 262
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 30536,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 823,
+    "cache_read_input_tokens": 39470,
+    "cache_creation_input_tokens": 232,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 232
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The process was killed by its own watchdog after a lock-ordering deadlock. The core shows a classic ABBA deadlock. The crash is not in libvendor or any third-party code.\n\n**What the core shows**\n- Thread 1 (LWP 2829) called `abort()` from `WatchdogExpired()` at `app.cpp:70`, which `Watchdog()` called at `app.cpp:76`. That is the SIGABRT.\n- Thread 15 (LWP 2830) is in `UpdateRoutes()` at `app.cpp:191`. It holds `g_routeLock`. The lock owner field reads 2830. It is blocked waiting for `g_statsLock`.\n- Thread 24 (LWP 2831) is in `PublishStats()` at `app.cpp:201`. It holds `g_statsLock`. The owner field reads 2831. It is blocked waiting for `g_routeLock`.\n- Threads 16, 17, 18 and 28 are stuck behind them in `ReadStats()` at `app.cpp:208`, also waiting on `g_statsLock`.\n- The other threads are idle: the pool workers wait on a condition variable, the pollers sleep, and the control reader sits in `read`.\n- The watchdog saw no progress and aborted the process.\n\n**Why it deadlocks**\n- `UpdateRoutes` takes the locks in the order route, then stats.\n- `PublishStats` takes them in the order stats, then route.\n- Both can run at the same time, so each ends up holding the lock the other needs.\n\nI could not read the source because `/src/fabd/app.cpp` is not on this machine. The line numbers come from the debug info. I did not see the code that takes each lock first, so the ordering above is inferred from who holds and who waits.\n\nRoot cause: `UpdateRoutes()` (`app.cpp:191`) takes `g_routeLock` and then `g_statsLock`. `PublishStats()` (`app.cpp:201`) takes `g_statsLock` and then `g_routeLock`. This inverted lock order deadlocked threads 2830 and 2831, and the watchdog then called `abort()`.\n\nFix here: `app.cpp` lines 191 and 201. Make both functions take the two locks in one fixed order, or lock both at once with `std::scoped_lock(g_routeLock, g_statsLock)`. Alternatively, `PublishStats` can copy the stats and release `g_statsLock` before it takes `g_routeLock`.",
+ "error": null
+}

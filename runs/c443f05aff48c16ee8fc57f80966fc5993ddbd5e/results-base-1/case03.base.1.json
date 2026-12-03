@@ -1,0 +1,85 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 43.1,
+ "tool_calls": 20,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case03/",
+  "core-file /tmp/cases/case03/core",
+  "set solib-search-path /tmp/cases/case03",
+  "info sharedlibrary",
+  "frame 1",
+  "list app.cpp:335,350",
+  "info symbol 0x000055fed72fa650",
+  "x/6i 0x000055fed72fa650",
+  "x/12i 0x000055fed76fa679-40",
+  "info registers rip rsp rax rdi rsi rdx",
+  "info proc mappings",
+  "x/12xb 0x55fed76fa674",
+  "info files",
+  "info line *0x55fed76fa674",
+  "info proc mappings 0x55fed76fa674",
+  "disassemble /s 'ComputeFee(int, int)'"
+ ],
+ "turns": 21,
+ "cost_usd": 0.20085530000000001,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 35157,
+  "cache_read_input_tokens": 181833,
+  "output_tokens": 4200,
+  "output_tokens_details": {
+   "thinking_tokens": 1427
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 35157,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1059,
+    "cache_read_input_tokens": 40558,
+    "cache_creation_input_tokens": 3765,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3765
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've traced the crash to a bad call target in `ComputeFee`. I'm writing it up now.\n\n**What happened**\n- Thread 1 died with SIGSEGV at `0x55fed72fa650`. That address isn't mapped, so the CPU had nothing to execute.\n- The caller is `ComputeFee` (`app.cpp:347`), running on a thread started by `ServeBilling`. It crashed on the first instruction after its prologue: `call 0x55fed72fa650`.\n- The bytes of that call are `e8 d7 ff bf ff`, a displacement of `0xffbfffd7`, which is -0x400029.\n  - The call is meant to go to `RateFor(int)` at `0x55fed76fa650`, which is 0x29 bytes back. That needs `e8 d7 ff ff ff`.\n  - The actual displacement differs from that by exactly one bit (bit 22, 0x400000). So the call lands 4 MiB below `RateFor`, in unmapped memory.\n- The arguments are sane: `plan=0` and `units=10`. `RateFor` only uses `plan & 3` to index a static table, so a null `plan` is not the problem.\n- The libraries are not involved. The faulting thread's stack contains only `fabd` code, the C++ thread runtime and libc. `libvendor.so` is not on it.\n- `plugin.so` isn't in the core, so I did not examine it.\n\n**What I could not confirm**\n- I didn't verify whether the flipped bit is in the `fabd` file on disk or only in the running process's memory. gdb read the `.text` bytes from either the core or the on-disk binary, and I couldn't tell which.\n- Disassembling the shipped `/tmp/cases/case03/fabd` shows the same bad call. So most likely the copy of `fabd` that was deployed is corrupt, rather than the code being wrong.\n- The source doesn't contain this bug. Line 347 is a plain call to `RateFor`, and a normal build would link it correctly.\n\nRoot cause: the `call RateFor` instruction at the start of `ComputeFee` (`app.cpp:347`) has a corrupted 32-bit displacement, with one flipped bit (`0xffbfffd7` instead of `0xffffffd7`). It jumps to unmapped address `0x55fed72fa650` and takes a SIGSEGV. This points to a damaged `fabd` binary (bad copy, disk or memory fault), not a logic bug in our source.\n\nFix here: redeploy `/opt/fabd/fabd` from a clean build and check it against the build's checksum. Find out how it got corrupted (the copy or deploy step, the disk, or bad RAM). If a fresh binary still crashes, report that back, since it would mean the bug is in the build or link step.",
+ "error": null
+}

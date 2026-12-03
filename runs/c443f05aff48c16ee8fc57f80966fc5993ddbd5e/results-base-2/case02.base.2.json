@@ -1,0 +1,76 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 29.1,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file core",
+  "set solib-search-path /tmp/cases/case02",
+  "frame 1",
+  "info locals",
+  "info registers rdi rsi rip",
+  "disassemble HandleRequest",
+  "frame 0",
+  "info registers",
+  "print g_session",
+  "info address g_session",
+  "thread apply all bt 6"
+ ],
+ "turns": 17,
+ "cost_usd": 0.14141540000000002,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 25524,
+  "cache_read_input_tokens": 138494,
+  "output_tokens": 2543,
+  "output_tokens_details": {
+   "thinking_tokens": 143
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25524,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 971,
+    "cache_read_input_tokens": 20931,
+    "cache_creation_input_tokens": 13759,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 13759
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a NULL dereference in `HandleRequest`, our code, and it happens in a request thread (thread 1).\n\n**Evidence**\n- Thread 1 died with SIGSEGV in `strlen`, called from `HandleRequest(what=\"stats\")` at `/src/fabd/app.cpp:455`.\n- The disassembly shows `HandleRequest` loading the global `g_session`, then calling `strlen(g_session + 4)`. `g_session` is a file-static `Session*`. The result is passed to `vendor_render` as the length argument. That call is in `libvendor.so`, which is third-party.\n- In the core, `g_session = 0x0`. `rdi = 0x4` and `rax = 4` at the crash, so `strlen` was handed the address 4, which is `NULL + 4`. The faulting address is a plain NULL-plus-field-offset read. It does not look like memory corruption.\n- `libvendor.so` was not involved in the crash. `strlen` runs before `vendor_render` is called.\n- The other 21 threads are idle: pool workers waiting on `g_poolWake`, `StatsPoller` sleeping, and `ControlReader` blocked in `read`. The main thread is in `ServeSessions` at `app.cpp:466`, joining the crashed thread. Nothing else is stuck.\n- The core has no symbols for `ServeSessions`' session setup, and I didn't trace which code sets or clears `g_session`. I can't say whether it was never created or was reset to NULL while the thread was running.\n\n**What to fix:** `HandleRequest` assumes `g_session` is always set, but nothing guarantees that when the \"stats\" request arrives. The fix is to check for NULL in `HandleRequest` before using `g_session`, and return an error if it's unset. Separately, make sure `ServeSessions` creates `g_session` before it starts request threads, and doesn't reset it while they run. If it can change at runtime, protect it with a lock or take a `shared_ptr` snapshot.\n\nRoot cause: `HandleRequest` (`app.cpp:455`) calls `strlen(g_session->\u2026)` while the global `g_session` is NULL, so `strlen` reads address 0x4 and crashes with SIGSEGV. The code never checks that the session exists, and the session is not guaranteed to be initialized (or still alive) when a request thread runs.\nFix here: `/src/fabd/app.cpp:455` in `HandleRequest`. Add a NULL check on `g_session` and bail out with an error if it's unset. Also fix the lifecycle in `ServeSessions` (`app.cpp:~466`) so `g_session` is set before request threads start and isn't cleared while they run.",
+ "error": null
+}

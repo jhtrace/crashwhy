@@ -1,0 +1,77 @@
+{
+ "case": "case10",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 30.0,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case10/core",
+  "set solib-search-path /tmp/cases/case10",
+  "ls /tmp/cases/case10",
+  "core-file /tmp/cases/case10/core",
+  "info proc mappings",
+  "frame 1",
+  "disassemble RunTimers",
+  "info symbol 0x00007fcbac0d9160",
+  "x/24gx &g_timers",
+  "info functions Plugin|Timer|Unload|Load",
+  "thread apply all bt 8"
+ ],
+ "turns": 18,
+ "cost_usd": 0.1782348,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 33411,
+  "cache_read_input_tokens": 173668,
+  "output_tokens": 2718,
+  "output_tokens_details": {
+   "thinking_tokens": 308
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 33411,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 864,
+    "cache_read_input_tokens": 26527,
+    "cache_creation_input_tokens": 16050,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 16050
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've found the cause and am writing it up now.\n\n**What happened:** Thread 1 crashed with SIGSEGV inside `RunTimers` (`app.cpp:296`). It called a function pointer from the `g_timers` table, and the pointer targets memory that is no longer mapped.\n\n- `g_timers[0]` is a valid callback in `fabd`.\n- `g_timers[1]` holds callback `0x7fcbac0d9160` with argument `0x55abb5dadd60`.\n- The callback address is in a gap in the memory map between `libgcc_s` and `libvendor.so`. `info symbol` finds nothing there, and the core has no mapping for `plugin.so`. This is where `plugin.so` was loaded before it was unloaded.\n- The main thread is in `ServePlugins` (`app.cpp:334`), which manages loading and unloading plugins. The crashing thread is the timer thread started from that same function.\n\nSo `plugin.so` registered a timer callback in `fabd`'s `g_timers`. The plugin was later unloaded with `dlclose`, but its timer entry stayed in the table. The next `RunTimers` pass called into the unmapped code.\n\n`RunTimers` also copies the callback pointer out under `g_timerLock` and calls it after releasing the lock. Unregistering therefore can't wait for a call already in progress.\n\nI couldn't read `app.cpp`, because the source isn't on this machine. I also didn't trace the call that registered the timer, so I haven't confirmed that `plugin.so` registered it.\n\nRoot cause: `plugin.so` registered a timer callback in `fabd`'s `g_timers` table, then `ServePlugins` unloaded it with `dlclose` without removing that entry, so `RunTimers` (`app.cpp:296`) called a dangling function pointer into unmapped memory.\n\nFix here: In `fabd`'s `ServePlugins` (`app.cpp`, near line 334), remove all of a plugin's timers from `g_timers` before `dlclose`. Do this in `plugin.so`'s shutdown path, with a timer-unregister API that waits for any `RunTimers` call already in progress to finish. Alternatively, keep the plugin loaded while it has timers registered.",
+ "error": null
+}

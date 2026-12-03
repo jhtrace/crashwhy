@@ -1,0 +1,55 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 14.8,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "thread apply all bt 6",
+  "info line BuildFrame"
+ ],
+ "turns": 5,
+ "cost_usd": 0.10568899999999999,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 22053,
+  "cache_read_input_tokens": 50970,
+  "output_tokens": 1236,
+  "output_tokens_details": {
+   "thinking_tokens": 100
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 22053,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 819,
+    "cache_read_input_tokens": 16234,
+    "cache_creation_input_tokens": 13236,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 13236
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption in `fabd`'s own code. Nothing in `libvendor.so` or `plugin.so` is involved. I didn't have the source, so the copy itself is inferred from the core, not read.\n\n- **Crash:** thread 1 hit SIGABRT because glibc reported `free(): invalid size`. The call was `free` from `TrimCache` (`app.cpp:120`), on the block at 0x7f43dc000bc0.\n- **Corruption:** that block's size field holds ASCII text (0x6b6f206e6f3d). The text is the `g_banner` string, \"FABNET/2.1 route=EU-WEST-3 \u2026 ok\". It starts at 0x7f43dc000b70, inside a block with only 0x48 bytes of space, and runs about 79 bytes including the NUL. That overruns the block and overwrites the next block's header.\n- **Source of the copy:** `SendHello` (`app.cpp:106`) passes `g_banner` to `BuildFrame(char*, const char*)` (`app.cpp:99`). `BuildFrame` is our code, and it copies the banner into a destination buffer without checking that buffer's size.\n- **Why it surfaced late:** glibc only checks a header when the block is freed, so `TrimCache` aborted well after the bad write.\n- **Other threads:** they are healthy. 16 pool workers are idle on a condition variable, three `StatsPoller` threads are sleeping, `ControlReader` is blocked in `read`, and main is joining thread 1.\n\nRoot cause: `BuildFrame` (`app.cpp:99`), called from `SendHello` (`app.cpp:106`), copies the 79-byte `g_banner` string into a heap buffer of only 0x48 bytes with no bounds check. This overwrites the next heap block's header, and `free()` in `TrimCache` (`app.cpp:120`) then aborts.\n\nFix here: `BuildFrame` in `app.cpp:99`, and its `SendHello` call at `app.cpp:106`. Pass the destination size and use a bounded copy such as `snprintf` or `strlcpy`, or allocate at least `strlen(g_banner)+1` bytes. Also check how `SendHello` sizes the buffer it hands to `BuildFrame`.",
+ "error": null
+}

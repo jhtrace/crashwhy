@@ -1,0 +1,61 @@
+{
+ "case": "case02",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 14.6,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "info locals",
+  "list app.cpp:435,470",
+  "thread apply 1 4 22 bt",
+  "x/12i $pc-30"
+ ],
+ "turns": 8,
+ "cost_usd": 0.0598366,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 9653,
+  "cache_read_input_tokens": 69206,
+  "output_tokens": 1428,
+  "output_tokens_details": {
+   "thinking_tokens": 73
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 9653,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 717,
+    "cache_read_input_tokens": 16646,
+    "cache_creation_input_tokens": 2172,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2172
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`fabd` crashed with SIGSEGV in `strlen`, called from `HandleRequest` (app.cpp:455) on a worker thread.\n\n- **The crash:** `HandleRequest` loads the global `g_session` and calls `strlen(g_session + 4)`. `g_session` was NULL, so `strlen` read address 0x4. The disassembly shows the load of `g_session` followed by `lea rdi,[rax+4]` and the `strlen` call. The `main` thread was blocked in `ServeSessions` (app.cpp:466), waiting in `join()` for this thread to exit.\n- **Where the NULL came from:** The triage reports that `CloseSession` (app.cpp:442) clears `g_session`, called from `OnDisconnect` (app.cpp:449). It also says `main` sets `g_session` (app.cpp:461). I couldn't read the source, because `/src/fabd/app.cpp` isn't on this machine. I confirmed the NULL read in the disassembly and the join in the stack. The `CloseSession` and `OnDisconnect` link comes from the triage and I haven't checked it myself.\n- **Why it happens:** A disconnect can clear the session while a request thread is still using it. `HandleRequest` doesn't check for NULL and holds no lock or reference, so nothing stops this.\n- **Other code:** `libvendor.so` and `plugin.so` aren't in the crash path.\n\nRoot cause: `HandleRequest` (app.cpp:455) reads the global `g_session` with no NULL check and no synchronization. `CloseSession` (app.cpp:442), called from `OnDisconnect` (app.cpp:449), sets it to NULL while the request thread is still running. `strlen(g_session + 4)` then reads address 0x4.\n\nFix here: In app.cpp, stop `CloseSession` from clearing `g_session` while requests are in flight. Either protect `g_session` with a mutex, or use a `shared_ptr` that `HandleRequest` copies at entry. Alternatively, join or drain the request threads before clearing it. Also add a NULL check in `HandleRequest` at line 455.",
+ "error": null
+}

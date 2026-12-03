@@ -1,0 +1,75 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 27.4,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case02/core",
+  "set solib-search-path /tmp/cases/case02",
+  "frame 1",
+  "x/12i $pc-30",
+  "p/x (long)g_session",
+  "info symbol g_session",
+  "info registers rdi rax",
+  "info symbol 0x55776fb18460",
+  "thread apply all bt 6",
+  "info functions Session"
+ ],
+ "turns": 17,
+ "cost_usd": 0.1360212,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 24645,
+  "cache_read_input_tokens": 137712,
+  "output_tokens": 2363,
+  "output_tokens_details": {
+   "thinking_tokens": 185
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 24645,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 794,
+    "cache_read_input_tokens": 19965,
+    "cache_creation_input_tokens": 13846,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 13846
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a NULL pointer dereference in our code. `fabd` thread 1 (LWP 2717) died with SIGSEGV in `strlen`, called from `HandleRequest(\"stats\")` at `/src/fabd/app.cpp:455`.\n\n- **Faulting call:** The disassembly shows `strlen(g_session + 4)`. That is a string field at offset 4 inside the session object. The `rdi` register holds `0x4`, which confirms the pointer was NULL.\n- **Global state:** The global `g_session` reads as `0x0` in the core.\n- **Where it was cleared:** I could not read the source or the disassembly of `CloseSession()` (`app.cpp:439`). I'm inferring from its name that it frees or nulls `g_session`.\n- **Other threads:** The main thread is in `ServeSessions` (`app.cpp:466`), joining the crashed handler thread. The other threads are 20 idle pool workers, `StatsPoller` threads and `ControlReader`.\n- **Vendor library:** `libvendor.so` is not in the crashing stack, and `plugin.so` isn't either, so neither is the cause.\n- **Likely cause:** `HandleRequest` runs on its own thread and reads `g_session` with no null check or lock. The session is closed or never created when the \"stats\" request arrives. This race is an inference, not something I confirmed in the core.\n\nRoot cause: `HandleRequest` (`fabd/app.cpp:455`) calls `strlen(g_session->name)` while the global `g_session` is NULL. The session was already closed by `CloseSession()` (or never opened), and nothing synchronises the \"stats\" handler thread with session teardown.\n\nFix here: In `fabd/app.cpp`, `HandleRequest` around line 455, check `g_session` for NULL before using it, and return an error for the request if it is NULL. Also guard `g_session` and `CloseSession()` with a mutex, or hold the session in a `shared_ptr` copied under the lock. That way teardown can't free or null it while a handler is reading it.",
+ "error": null
+}

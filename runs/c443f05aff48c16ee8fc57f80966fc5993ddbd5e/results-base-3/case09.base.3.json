@@ -1,0 +1,89 @@
+{
+ "case": "case09",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 42.8,
+ "tool_calls": 22,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case09/core",
+  "set solib-search-path /tmp/cases/case09",
+  "info sharedlibrary",
+  "bt 15",
+  "x/12i vendor_checksum",
+  "info registers rip rdi rsi rdx rcx rax",
+  "frame 1",
+  "info locals",
+  "x/30i PumpRing+0",
+  "x/4gx *(long*)&g_ring",
+  "info proc mappings",
+  "info symbol 0x55f3f45c0960",
+  "x/24gx 0x55f40e69ee00",
+  "thread apply all bt 6",
+  "disassemble ServeRing",
+  "disassemble 'ServeRing()'",
+  "disassemble 0x55f3f45bc100,0x55f3f45bc1c0",
+  "disassemble /s 0x55f3f45bccb0,0x55f3f45bcd40"
+ ],
+ "turns": 23,
+ "cost_usd": 0.21360990000000002,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 35733,
+  "cache_read_input_tokens": 321079,
+  "output_tokens": 3851,
+  "output_tokens_details": {
+   "thinking_tokens": 816
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 35733,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1009,
+    "cache_read_input_tokens": 41907,
+    "cache_creation_input_tokens": 2993,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2993
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "PumpRing in `fabd` crashed because it read `g_ring` after the ring had been freed. I couldn't find the line that frees it.\n\n**What the core shows**\n- The crash is a SIGSEGV on thread 1, in `vendor_checksum()` from the vendor's `libvendor.so`. The call comes from `PumpRing()` at `/src/fabd/app.cpp:167`, which is our code.\n- `vendor_checksum` is a plain FNV-1a hash loop over `[ptr, ptr+len)`. It crashed on its first byte read because `rsi` (the end pointer) was `0xadc14efdd83ea28a`. That is a garbage length, so the vendor library is not at fault.\n- `PumpRing` loads `g_ring` and passes `g_ring->data` and `g_ring->len` straight to the vendor function. It takes no lock and does no validity check.\n- The heap chunk `g_ring` points to (`0x55f40e69ee30`) no longer holds a ring. Its first word is `0x55f3f45c0960`, the vtable of `std::thread::_State_impl<... ServeRing()::{lambda()#3}>`, and its second word is `0xadc0f909e3e2992a`.\n- So the ring was freed and the memory was reused for a new thread's state object. `PumpRing` then read that object as a ring, which gave a bogus pointer and length.\n- The `ServeRing` code in `main` repeatedly creates a `PumpRing` thread and joins it (`app.cpp:176`). The stale `g_ring` is still read by a freshly spawned thread.\n- `plugin.so` does not appear in the loaded libraries or in any stack.\n\n**What I didn't confirm:** I didn't find the exact line that frees or replaces `g_ring`. The evidence for a freed and reused object is the heap chunk contents.\n\nRoot cause: `PumpRing` (`app.cpp:167`) reads the global `g_ring` after it has been freed and its memory reused for a `std::thread` state object. It passes that object's garbage length to `vendor_checksum`, which reads past valid memory and crashes. The bug is in our code, not the vendor library.\n\nFix here: in `fabd` `app.cpp`, fix who owns `g_ring` across `ServeRing` and `PumpRing`. Don't free or replace the ring while a `PumpRing` thread can still use it. Join the pump threads first, or make `g_ring` a `shared_ptr` or lock-protected. Have `PumpRing` take a local copy and check the pointer and length before calling `vendor_checksum`.",
+ "error": null
+}

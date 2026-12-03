@@ -1,0 +1,55 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 12.7,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "list SendHello",
+  "info line BuildFrame"
+ ],
+ "turns": 5,
+ "cost_usd": 0.052452799999999994,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 9073,
+  "cache_read_input_tokens": 50608,
+  "output_tokens": 1108,
+  "output_tokens_details": {
+   "thinking_tokens": 59
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 9073,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 739,
+    "cache_read_input_tokens": 16058,
+    "cache_creation_input_tokens": 432,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 432
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption: `free()` aborted in `TrimCache` because an earlier write overran a heap block. I couldn't open the source (`/src/fabd/app.cpp` isn't on this machine). The copy site below comes from the triage output and the function signature, not from reading the code.\n\n- **Crash:** thread 1 aborted with \"free(): invalid size\" when `TrimCache` (app.cpp:120) freed the block at 0x7f43dc000bc0. That block's size field holds 0x6b6f206e6f3d. That value is ASCII text, not a size.\n- **Overrun:** the text \"FABNET/2.1 route=EU-WEST-3 \u2026 ok\" starts at 0x7f43dc000b70, inside a block that holds only 0x48 bytes. The text is 79 bytes with its NUL, so it runs over the next block's header. It is the contents of `g_banner`, which `SendHello` (app.cpp:106) passes to `BuildFrame`.\n- **Why `BuildFrame` is the likely culprit:** its signature is `BuildFrame(char *dst, const char *src)`, with no destination size. That points to an unbounded copy such as `strcpy`.\n- **Why it surfaced late:** glibc only checks a block's header when it's freed, so the crash showed up in `TrimCache`, well after the bad write.\n- **Other threads:** the other threads are idle (pool workers waiting, pollers sleeping). `libvendor.so` isn't on any stack.\n\nRoot cause: `BuildFrame`, called from `SendHello` (app.cpp:106), copies the 79-byte `g_banner` into a 0x48-byte heap block with no bounds check, overwriting the next block's header. `free()` in `TrimCache` (app.cpp:120) then aborted.\n\nFix here: `BuildFrame` (app.cpp:99) and its caller `SendHello` (app.cpp:106). Pass the destination size and use a bounded copy, or allocate at least `strlen(g_banner)+1` bytes.",
+ "error": null
+}

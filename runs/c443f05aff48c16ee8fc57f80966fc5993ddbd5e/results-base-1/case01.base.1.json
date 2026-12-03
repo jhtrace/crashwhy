@@ -1,0 +1,107 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 56.1,
+ "tool_calls": 31,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case01/core",
+  "set solib-search-path /tmp/cases/case01",
+  "bt 15",
+  "frame 9",
+  "info source",
+  "x/12gx 0x7f43dc000bb0",
+  "x/s 0x7f43dc000b90",
+  "x/8gx 0x7f43dc000b70",
+  "thread apply all bt 8",
+  "x/6gx 0x7f43dc000b30",
+  "info symbol 0x7f43dc000b70",
+  "frame 9",
+  "x/s 0x7f43dc000b70-0",
+  "info sharedlibrary",
+  "info functions ^Vendor|^vendor|^Plugin|^plugin",
+  "info functions .",
+  "x/s 0x7f43dc000b68",
+  "info functions -n vendor",
+  "info symbol 0x00007f43f8a2b060",
+  "x/60i 0x00007f43f8a2b060",
+  "info line app.cpp:100",
+  "disassemble /s BuildFrame",
+  "info functions -n app.cpp",
+  "disassemble /s TrimCache",
+  "disassemble /s ServeHello",
+  "info line app.cpp:86",
+  "disassemble /s 0x559d81f8cf10,0x559d81f8cf80"
+ ],
+ "turns": 32,
+ "cost_usd": 0.2506956,
+ "usage": {
+  "input_tokens": 36,
+  "cache_creation_input_tokens": 39000,
+  "cache_read_input_tokens": 466636,
+  "output_tokens": 4796,
+  "output_tokens_details": {
+   "thinking_tokens": 922
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 39000,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 900,
+    "cache_read_input_tokens": 43688,
+    "cache_creation_input_tokens": 2729,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2729
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've found the cause and have enough to report.\n\nThe crash is glibc heap corruption: `free(): invalid size` aborted the process in thread 1. The call came from `TrimCache()` at `app.cpp:120`, which called `free()` on `g_cache[i]`. Each cache entry is a 64-byte `malloc` block.\n\n- **The damaged header:** The size field just before the freed block was overwritten with ASCII text. The text is `\"\u2026tls=on ok\"`, so glibc read garbage as the chunk size.\n- **Where the text came from:** The text is `g_banner`: `\"FABNET/2.1 route=EU-WEST-3 stats=on build=2026.11.30-rc4 node=fab-07 tls=on ok\"`. It is 78 characters plus a NUL. It was written into a heap block at `0x7f43dc000b70` whose header reads `0x55`, so the block is 0x50 bytes with 72 usable. The write ran about 7 bytes past the end and into the next block's header, which is the one `TrimCache` later freed.\n- **The unbounded copy:** `SendHello(int)` calls `BuildFrame(g_frames[i], g_banner)`. `BuildFrame` at `app.cpp:100` is a byte-by-byte `strcpy` loop with no length argument, so nothing stops it at the buffer's end.\n- **Not the vendor library:** `libvendor.so` only has a small checksum function (`vendor_checksum`), and nothing from it appears in the crash path.\n- **Not the other threads:** The rest of the threads are idle pool workers or sleeping pollers.\n- **Not checked:** `plugin.so` is not loaded in this core. I did not find where `g_frames[]` is allocated, so I can't tell you the exact size it's given.\n\nRoot cause: `BuildFrame()` in `fabd` (`app.cpp:100`, called from `SendHello`, `app.cpp:106`) copies `g_banner` into a `g_frames[i]` heap buffer with an unbounded `strcpy`. The banner is 79 bytes with its NUL and the buffer holds 72, so the copy overwrites the next block's malloc header. `TrimCache()` (`app.cpp:120`) then calls `free()` on that block and glibc aborts.\n\nFix here: In `app.cpp`, change `BuildFrame` to take the buffer size and copy with `snprintf` or `strlcpy` semantics. Then allocate the `g_frames[]` buffers at least `strlen(g_banner)+1` bytes, or shorten the banner.",
+ "error": null
+}

@@ -1,0 +1,103 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 50.5,
+ "tool_calls": 29,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case01/core",
+  "set solib-search-path /tmp/cases/case01",
+  "thread apply 1 bt 15",
+  "frame 9",
+  "thread apply all bt 8",
+  "x/12gx 0x7f43dc000bc0-16",
+  "x/8s 0x7f43dc000b40",
+  "info symbol 0x559d81f8cfbd",
+  "disassemble /s TrimCache",
+  "x/8gx &g_cache",
+  "x/24s 0x7f43dc000b00",
+  "info symbol 0x00007f43f86ecdb4",
+  "x/40gx 0x7f43dc000b10-0x40",
+  "x/s 0x7f43dc000b60",
+  "info sharedlibrary",
+  "info functions .",
+  "x/s 0x7f43dc000b70",
+  "info functions vendor",
+  "info functions ^[A-Z]",
+  "disassemble /s BuildFrame",
+  "disassemble /s FillCache",
+  "disassemble vendor_render",
+  "disassemble /s SendHello",
+  "x/s &g_banner",
+  "x/8gx &g_frames"
+ ],
+ "turns": 30,
+ "cost_usd": 0.25377449999999996,
+ "usage": {
+  "input_tokens": 32,
+  "cache_creation_input_tokens": 41481,
+  "cache_read_input_tokens": 418365,
+  "output_tokens": 4595,
+  "output_tokens_details": {
+   "thinking_tokens": 773
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 41481,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1101,
+    "cache_read_input_tokens": 48274,
+    "cache_creation_input_tokens": 624,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 624
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption in `fabd`'s own code. A string copy overflowed a small heap buffer and overwrote the next chunk's malloc header.\n\n- **Crash:** Thread 1 aborted with `free(): invalid size`. The call chain was `TrimCache()` (`app.cpp:120`), then `free(0x7f43dc000bc0)`, then `abort`.\n- **Corrupted header:** The 8 bytes just before that chunk should hold its malloc size field. They hold ASCII text instead (`...b-07 tls=on ok`), and the chunk's own data begins with `route-0`.\n- **Where the text came from:** The text is the tail of `g_banner`. That is the 80-byte string `\"FABNET/2.1 route=EU-WEST-3 stats=on build=2026.11.30-rc4 node=fab-07 tls=on ok\"` (79 characters plus the terminator). `g_frames[0]` is the chunk at `0x7f43dc000b70`. It is a small chunk, about 64 usable bytes, and it holds this string. The string runs straight through the end of that chunk into the header of the next chunk, which is `g_cache[0]`.\n- **The copy:** `SendHello(int)` (`app.cpp:106`) calls `BuildFrame(g_frames[i], g_banner)`. `BuildFrame` (`app.cpp:99-100`) is an unbounded byte-by-byte copy, effectively `strcpy`, with no length check.\n- **Libraries ruled out:** `libvendor.so` was not the culprit. `vendor_render` checks its size argument. The overrun came from the `BuildFrame` copy in `fabd`.\n- **Cache entry:** Each `g_cache` entry is a separate 0x40-byte buffer from `FillCache` (`app.cpp:111`), which writes its text with `snprintf`. Those entries are laid out right after the frame buffers, so the overflow corrupted `g_cache[0]`'s header. `TrimCache` hit the bad header when it freed that entry.\n- **Why it crashed late:** The corruption happened earlier, when the hello frame was built. It only aborted when `TrimCache` ran.\n\nI did not find where `g_frames` is allocated, so the exact buffer size is inferred from the chunk size field (0x55). The overflow itself is certain, since the banner is 80 bytes.\n\nRoot cause: `BuildFrame` (called from `SendHello`) copies the 80-byte `g_banner` into a roughly 64-byte `g_frames[]` heap buffer with no bounds check. This overwrote the next chunk's malloc header (`g_cache[0]`), so the later `free()` in `TrimCache` aborted with \"invalid size\".\nFix here: `app.cpp:99-100` (`BuildFrame`). Pass the destination size and truncate or reject the copy (`snprintf` or `strlcpy`-style). Also make the `g_frames` allocation at least `strlen(g_banner)+1` bytes.",
+ "error": null
+}

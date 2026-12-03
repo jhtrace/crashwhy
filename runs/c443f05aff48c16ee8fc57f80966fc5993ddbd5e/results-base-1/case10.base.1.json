@@ -1,0 +1,73 @@
+{
+ "case": "case10",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 29.4,
+ "tool_calls": 14,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case10/core",
+  "set solib-search-path /tmp/cases/case10",
+  "info sharedlibrary",
+  "bt 15",
+  "list app.cpp:270,335",
+  "info proc mappings",
+  "disassemble RunTimers",
+  "info functions Plugin|Timer|Unload|Load",
+  "x/12gx &g_timers",
+  "thread apply all bt 6"
+ ],
+ "turns": 15,
+ "cost_usd": 0.151289,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 27615,
+  "cache_read_input_tokens": 142790,
+  "output_tokens": 2651,
+  "output_tokens_details": {
+   "thinking_tokens": 464
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 27615,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1099,
+    "cache_read_input_tokens": 22868,
+    "cache_creation_input_tokens": 13913,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 13913
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The process crashed with SIGSEGV on a call into unmapped memory. A timer callback in `plugin.so` was still registered after `plugin.so` had been unloaded.\n\n- **Crash point:** Thread 1 crashed at `0x00007fcbac0d9160`, which is not in any mapping. `RunTimers` (`app.cpp:296`) called it through `call *%rbp`. The call comes from the timer thread started in `ServePlugins` (`app.cpp:328`).\n- **What is mapped:** The core's mappings show `libvendor.so` at `0x7fcbac0dd000`\u2013`0x7fcbac0e2000`. No `plugin.so` is mapped at all. The crash address sits just below `libvendor.so`, in the range where `plugin.so` was loaded.\n- **The stale timer:** In `g_timers`, slot 1 holds function `0x7fcbac0d9160`, argument `0x55abb5dadd60` and a pointer `0x7fcbac0da000`. Both addresses fall in that unmapped range. Slot 0 is a valid callback inside `fabd`.\n- **Why it races:** `RunTimers` copies `fn` and `arg` while holding `g_timerLock`. It releases the lock and then calls `fn(arg)` (`+62` to `+75`). `ServePlugins` on the main thread (`app.cpp:334`) unloads and reloads plugins, and the timer table has no entry removed when that happens. So `RunTimers` kept calling a function pointer into the unmapped module.\n- **Not the cause:** `libvendor.so` is a third-party library, and it isn't involved in the crash. The other 20 threads are idle (pool workers, stats pollers and the control reader).\n- **Debugger note:** I couldn't read `app.cpp` because the source isn't on this machine. I worked from the disassembly and the `g_timers` data.\n\nRoot cause: `fabd`'s `ServePlugins` unloads `plugin.so` (dlclose) while its timer entry is still in `g_timers`. `RunTimers` then calls the dangling function pointer into unmapped memory, outside the lock.\n\nFix here: In `fabd` `app.cpp`, make the plugin unload path in `ServePlugins` (around line 334) remove that plugin's `g_timers` entries under `g_timerLock` before it calls dlclose. Also make `RunTimers` (line 296) wait for any in-flight callback, either by running it under a per-plugin refcount or by not releasing the lock until it returns. `plugin.so` should also unregister its timers in its own shutdown hook.",
+ "error": null
+}
