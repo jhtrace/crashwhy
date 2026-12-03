@@ -1,0 +1,85 @@
+From 42d3a055d946878a327ee030f0e0c7df0f0f15c8 Mon Sep 17 00:00:00 2001
+From: Qu Wenruo <wqu@suse.com>
+Date: Tue, 30 Sep 2025 07:54:30 +0930
+Subject: [PATCH] btrfs: do not use folio_test_partial_kmap() in ASSERT()s
+
+[BUG]
+Syzbot reported an ASSERT() triggered inside scrub:
+
+  BTRFS info (device loop0): scrub: started on devid 1
+  assertion failed: !folio_test_partial_kmap(folio) :: 0, in fs/btrfs/scrub.c:697
+  ------------[ cut here ]------------
+  kernel BUG at fs/btrfs/scrub.c:697!
+  Oops: invalid opcode: 0000 [#1] SMP KASAN PTI
+  CPU: 0 UID: 0 PID: 6077 Comm: syz.0.17 Not tainted syzkaller #0 PREEMPT(full)
+  Hardware name: Google Google Compute Engine/Google Compute Engine, BIOS Google 08/18/2025
+  RIP: 0010:scrub_stripe_get_kaddr+0x1bb/0x1c0 fs/btrfs/scrub.c:697
+  Call Trace:
+   <TASK>
+   scrub_bio_add_sector fs/btrfs/scrub.c:932 [inline]
+   scrub_submit_initial_read+0xf21/0x1120 fs/btrfs/scrub.c:1897
+   submit_initial_group_read+0x423/0x5b0 fs/btrfs/scrub.c:1952
+   flush_scrub_stripes+0x18f/0x1150 fs/btrfs/scrub.c:1973
+   scrub_stripe+0xbea/0x2a30 fs/btrfs/scrub.c:2516
+   scrub_chunk+0x2a3/0x430 fs/btrfs/scrub.c:2575
+   scrub_enumerate_chunks+0xa70/0x1350 fs/btrfs/scrub.c:2839
+   btrfs_scrub_dev+0x6e7/0x10e0 fs/btrfs/scrub.c:3153
+   btrfs_ioctl_scrub+0x249/0x4b0 fs/btrfs/ioctl.c:3163
+   vfs_ioctl fs/ioctl.c:51 [inline]
+   __do_sys_ioctl fs/ioctl.c:597 [inline]
+   __se_sys_ioctl+0xfc/0x170 fs/ioctl.c:583
+   do_syscall_x64 arch/x86/entry/syscall_64.c:63 [inline]
+   do_syscall_64+0xfa/0xfa0 arch/x86/entry/syscall_64.c:94
+   entry_SYSCALL_64_after_hwframe+0x77/0x7f
+   </TASK>
+  ---[ end trace 0000000000000000 ]---
+
+Which doesn't make much sense, as all the folios we allocated for scrub
+should not be highmem.
+
+[CAUSE]
+Thankfully syzbot has a detailed kernel config file, showing that
+CONFIG_DEBUG_KMAP_LOCAL_FORCE_MAP is set to y.
+
+And that debug option will force all folio_test_partial_kmap() to return
+true, to improve coverage on highmem tests.
+
+But in our case we really just want to make sure the folios we allocated
+are not highmem (and they are indeed not). Such incorrect result from
+folio_test_partial_kmap() is just screwing up everything.
+
+[FIX]
+Replace folio_test_partial_kmap() to folio_test_highmem() so that we
+won't bother those highmem specific debuging options.
+
+Fixes: 5fbaae4b8567 ("btrfs: prepare scrub to support bs > ps cases")
+Reported-by: syzbot+bde59221318c592e6346@syzkaller.appspotmail.com
+Signed-off-by: Qu Wenruo <wqu@suse.com>
+Reviewed-by: David Sterba <dsterba@suse.com>
+Signed-off-by: David Sterba <dsterba@suse.com>
+---
+ fs/btrfs/scrub.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/fs/btrfs/scrub.c b/fs/btrfs/scrub.c
+index 4691d0bdb2e86c..651b11884f82b2 100644
+--- a/fs/btrfs/scrub.c
++++ b/fs/btrfs/scrub.c
+@@ -694,7 +694,7 @@ static void *scrub_stripe_get_kaddr(struct scrub_stripe *stripe, int sector_nr)
+ 
+ 	/* stripe->folios[] is allocated by us and no highmem is allowed. */
+ 	ASSERT(folio);
+-	ASSERT(!folio_test_partial_kmap(folio));
++	ASSERT(!folio_test_highmem(folio));
+ 	return folio_address(folio) + offset_in_folio(folio, offset);
+ }
+ 
+@@ -707,7 +707,7 @@ static phys_addr_t scrub_stripe_get_paddr(struct scrub_stripe *stripe, int secto
+ 
+ 	/* stripe->folios[] is allocated by us and no highmem is allowed. */
+ 	ASSERT(folio);
+-	ASSERT(!folio_test_partial_kmap(folio));
++	ASSERT(!folio_test_highmem(folio));
+ 	/* And the range must be contained inside the folio. */
+ 	ASSERT(offset_in_folio(folio, offset) + fs_info->sectorsize <= folio_size(folio));
+ 	return page_to_phys(folio_page(folio, 0)) + offset_in_folio(folio, offset);
