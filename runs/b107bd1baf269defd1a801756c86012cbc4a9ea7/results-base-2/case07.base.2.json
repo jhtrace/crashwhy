@@ -1,0 +1,72 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 35.6,
+ "tool_calls": 14,
+ "tools": [
+  "ToolSearch",
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case07/core",
+  "set solib-search-path /tmp/cases/case07",
+  "thread apply all bt 15",
+  "print g_cfgLock",
+  "frame 4",
+  "list /src/fabd/app.cpp:475,545",
+  "info symbol 0x55f5bf26d95d",
+  "disassemble SpawnHelper",
+  "disassemble ServeHelpers"
+ ],
+ "turns": 15,
+ "cost_usd": 0.089115,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 11820,
+  "cache_read_input_tokens": 148370,
+  "output_tokens": 2695,
+  "output_tokens_details": {
+   "thinking_tokens": 512
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 11820,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1097,
+    "cache_read_input_tokens": 18819,
+    "cache_creation_input_tokens": 2167,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2167
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The child process deadlocked on a mutex it inherited already locked from `fork()`, and its own watchdog then called `abort()`.\n\n**What the core shows**\n- The core is from `fabd --role 10`, pid 3113. It ended with SIGABRT.\n- Thread 1 (LWP 3114) is the abort. The stack is `abort` \u2190 `WatchdogExpired` (app.cpp:70) \u2190 `Watchdog` (app.cpp:76). This is our own watchdog thread timing out, not a crash in a library.\n- Thread 2 (LWP 3113) is the main thread. It is stuck in `pthread_mutex_lock(&g_cfgLock)` inside `ReadConfig` (app.cpp:486). The call chain is `SpawnHelper` (app.cpp:498) \u2190 `ServeHelpers` (app.cpp:510) \u2190 `main` (app.cpp:539).\n- `g_cfgLock` is locked with `__owner = 3112`. No thread in this process has that TID. Our threads are 3113 and 3114.\n- The `SpawnHelper` disassembly shows the sequence. It calls `fork()`, and in the child (return value 0) it calls `StartWatchdog()`, then `ReadConfig()`, then `_exit(0)`.\n- So this process is the forked child. Another thread in the parent held `g_cfgLock` at the moment of the fork. The child got a copy of the memory with the mutex locked, but not the thread that owned it.\n- Nothing in the child can ever unlock it. `ReadConfig` blocks forever, the watchdog expires, and the watchdog aborts the process.\n\nI did not identify which parent thread held the lock. I also did not check how the `libvendor.so` threads fit in. The source files were not available, so this comes from the disassembly and the mutex contents.\n\nRoot cause: `SpawnHelper()` in fabd (app.cpp:~498) calls `fork()` while another thread in the parent can hold `g_cfgLock`. The child then calls `ReadConfig()`, which locks that same mutex. The copied lock has no owner thread in the child, so the child hangs and its watchdog aborts it.\n\nFix here: In `SpawnHelper`, `ReadConfig` and `g_cfgLock` (app.cpp:~486\u2013510), read the config before `fork()`, in the parent, and pass the result to the child. Alternatively, take `g_cfgLock` around the `fork()` and release it in both parent and child, for example with `pthread_atfork` handlers. The child should not take any lock that a parent thread might hold. A better design is to replace `fork()` with `posix_spawn` or `fork()` followed by `exec`.",
+ "error": null
+}

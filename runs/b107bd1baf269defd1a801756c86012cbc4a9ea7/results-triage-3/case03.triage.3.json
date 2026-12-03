@@ -1,0 +1,50 @@
+{
+ "case": "case03",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 13.6,
+ "tool_calls": 2,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump"
+ ],
+ "commands": [],
+ "turns": 3,
+ "cost_usd": 0.048399,
+ "usage": {
+  "input_tokens": 8,
+  "cache_creation_input_tokens": 8470,
+  "cache_read_input_tokens": 36830,
+  "output_tokens": 1082,
+  "output_tokens_details": {
+   "thinking_tokens": 49
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8470,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 900,
+    "cache_read_input_tokens": 15019,
+    "cache_creation_input_tokens": 2618,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2618
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The program hung on a lock-order deadlock, and the watchdog then killed it on purpose. I took this from the automated triage of the core and did not read `app.cpp` or inspect the frames myself.\n\n**What happened**\n- Thread 1 is the watchdog. `WatchdogExpired` (`app.cpp:70`) called `abort()`, so the SIGABRT is a deliberate stop of a hung process and not the bug.\n- Thread 27 is in `UpdateRoutes` (`app.cpp:191`). It holds `g_routeLock` and is waiting for `g_statsLock`.\n- Thread 17 is in `PublishStats` (`app.cpp:201`). It holds `g_statsLock` and is waiting for `g_routeLock`.\n- The two threads take the same two mutexes in opposite orders (AB/BA), so neither can proceed.\n- Threads 18, 19, 20 and 28 are stuck in `ReadStats` (`app.cpp:208`), waiting on `g_statsLock`, which thread 17 holds. Because of that, the stats readers hang too.\n- The other threads are idle: 16 pool workers waiting on a condition variable, 3 stats pollers sleeping, one control reader in a system call, and main sleeping.\n- `libvendor.so` is not involved. All the blocked frames are in `fabd`.\n\n**Fix:** pick one global lock order, for example `g_routeLock` and then `g_statsLock`, and use it in both `UpdateRoutes` (`app.cpp:191`) and `PublishStats` (`app.cpp:201`). Alternatively, take both with `std::scoped_lock(g_routeLock, g_statsLock)`, which avoids the deadlock whatever the argument order. Also check whether `PublishStats` really needs `g_routeLock` while it holds `g_statsLock`. Copying the route data first and then taking the stats lock would remove the nesting.\n\nRoot cause: `UpdateRoutes` (`app.cpp:191`) holds `g_routeLock` and waits for `g_statsLock`, while `PublishStats` (`app.cpp:201`) holds `g_statsLock` and waits for `g_routeLock`. This lock-order inversion deadlocks both threads and the `ReadStats` readers behind them, until the watchdog aborts the process.\nFix here: `app.cpp:191` (`UpdateRoutes`) and `app.cpp:201` (`PublishStats`). Take the two locks in one fixed order, or together with `std::scoped_lock`.",
+ "error": null
+}

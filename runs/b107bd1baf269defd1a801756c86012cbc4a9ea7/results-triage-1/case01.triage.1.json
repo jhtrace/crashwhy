@@ -1,0 +1,50 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 14.3,
+ "tool_calls": 2,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump"
+ ],
+ "commands": [],
+ "turns": 3,
+ "cost_usd": 0.0456562,
+ "usage": {
+  "input_tokens": 8,
+  "cache_creation_input_tokens": 8471,
+  "cache_read_input_tokens": 34562,
+  "output_tokens": 830,
+  "output_tokens_details": {
+   "thinking_tokens": 72
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8471,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 664,
+    "cache_read_input_tokens": 14669,
+    "cache_creation_input_tokens": 1219,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1219
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash comes from fabd patching its own code in memory. `WarmCaches` writes to the wrong address, and the write flips one bit in a `call` instruction. I took this from the triage report and didn't separately inspect `WarmCaches`.\n\n- **Crash:** Thread 1 took SIGSEGV after jumping to 0x5634f7081650. That address is not a function. The jump came from `ComputeFee` (app.cpp:347), called from the `ServeBilling` worker lambda (app.cpp:371).\n- **Corrupted call:** `RateFor` starts at 0x5634f7481650, so the call was meant to reach it. The target differs by one bit (bit 22). Byte 3 of the call instruction is `ff` in the fabd file and `bf` in the core. The file on disk is intact, and only the in-memory copy was changed.\n- **Writer:** `WarmCaches` (app.cpp:352) takes the address of `ComputeFee` as data. It then opens `/proc/self/mem` and calls `pwrite`, which is how the code page was modified.\n- **Other threads:** They are idle (pool workers on a condition variable, stats pollers sleeping, the control reader blocked in a syscall). `libvendor.so` is not involved.\n\nRoot cause: `WarmCaches` (app.cpp:352) writes through `/proc/self/mem` into `ComputeFee`'s code. This flipped one bit in the `call RateFor` instruction (app.cpp:347). The call then jumped to a bad address and raised SIGSEGV.\n\nFix here: app.cpp:352 in `WarmCaches`. Remove the `/proc/self/mem` `open`/`pwrite` on a code address, or point it at a real data buffer. Don't use a function's address as a write target.",
+ "error": null
+}

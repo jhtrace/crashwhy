@@ -1,0 +1,74 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 43.7,
+ "tool_calls": 15,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case02/",
+  "core-file /tmp/cases/case02/core",
+  "set solib-search-path /tmp/cases/case02",
+  "x/12i $pc-20",
+  "info registers",
+  "frame 1",
+  "x/30i 0x000055bf38b610fb-100",
+  "info symbol 0x55bf38b66000",
+  "x/4gx *(long*)0x55bf38b650e8",
+  "thread apply all bt 6"
+ ],
+ "turns": 16,
+ "cost_usd": 0.1466613,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 26164,
+  "cache_read_input_tokens": 141053,
+  "output_tokens": 2786,
+  "output_tokens_details": {
+   "thinking_tokens": 583
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 26164,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1177,
+    "cache_read_input_tokens": 21662,
+    "cache_creation_input_tokens": 13668,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 13668
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`PumpRing` crashed with a use-after-free on `g_ring`. A concurrent `ResetRing` thread had already freed it.\n\n- **Crash site:** thread 1 (`PumpRing`, `/src/fabd/app.cpp:167`) segfaulted inside `vendor_checksum` in `libvendor.so`, on `movzbl (%rdi)`. The vendor code is only the victim. It was handed a bad pointer and length.\n- **Where the arguments came from:** `PumpRing` loads `g_ring` with no lock and calls `vendor_checksum(g_ring->data, g_ring->len)`. The length was `0x40c4404f97259cc4`, so the loop's end address was garbage, and it ran off the end of the mapped data.\n- **Evidence the struct was freed:** the `g_ring` object at `0x55bf40d67e30` has chunk size `0x1011`. Its second word is a random-looking 64-bit value, which is what glibc leaves in a freed chunk (the tcache key). The heap allocator had already recycled it.\n- **Who freed it:** `ResetRing` (the `ServeRing()` lambda) does `free(g_ring->data); free(g_ring);`. It takes no lock and leaves `g_ring` pointing at the freed memory. `PumpRing` runs on another thread and reads `g_ring` the whole time.\n- **Main thread:** it is waiting in `std::thread::join` at `app.cpp:176`, so this race is by design.\n\nRoot cause: `ResetRing` frees `g_ring->data` and `g_ring` while `PumpRing` on another thread still reads them through the global `g_ring`. Nothing synchronises the two and the pointer is never cleared, so `PumpRing` passes a freed buffer and a garbage length to `vendor_checksum`.\n\nFix here: in our `fabd` code (`app.cpp`, `ResetRing` and `PumpRing`, around line 167). Guard `g_ring` with a mutex, or use a `std::shared_ptr` snapshot, so `PumpRing` cannot read it during reset. Also set `g_ring = nullptr` after the free, or join the pump thread before calling `ResetRing`. `libvendor.so` needs no change.",
+ "error": null
+}

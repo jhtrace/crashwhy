@@ -1,0 +1,65 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 25.5,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case08/",
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "thread apply all bt 8",
+  "print g_logLock",
+  "thread apply 15 bt -full 14"
+ ],
+ "turns": 11,
+ "cost_usd": 0.1303225,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 25369,
+  "cache_read_input_tokens": 131005,
+  "output_tokens": 1571,
+  "output_tokens_details": {
+   "thinking_tokens": 135
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25369,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 509,
+    "cache_read_input_tokens": 32544,
+    "cache_creation_input_tokens": 1991,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1991
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Root cause is confirmed. The main thread holds `g_logLock` in `LogWrite` (app.cpp:233, \"rotating logs\"), where it sleeps in `usleep`. The reload signal handler `OnReload` then calls `LogWrite` on that same thread. That call tries to take the non-recursive `g_logLock` again, so the thread deadlocks against itself. The watchdog then aborts the process.\n\nRoot cause: `OnReload`, a SIGHUP-style signal handler, calls `LogWrite(\"reload requested\")`, and `LogWrite` takes the non-recursive mutex `g_logLock`. The main thread was already inside `LogWrite` (app.cpp:233, \"rotating logs\") holding that lock while it slept for 0.5 s. The signal ran on that same thread and tried to take the lock again, so the thread deadlocked against itself. `Watchdog` (app.cpp:76) saw no progress and called `abort()` through `WatchdogExpired` (app.cpp:70). The mutex owner is 3131, the main thread, and it is also the thread waiting on the lock.\n\nFix here: `OnReload` in /src/fabd/app.cpp, together with `LogWrite` (app.cpp:229-233). Don't take a mutex or log from the signal handler. Have the handler only set a `volatile sig_atomic_t` flag, or write to a self-pipe, and let the main loop do the \"reload requested\" logging. Also stop holding `g_logLock` across the `usleep` in the rotate path.",
+ "error": null
+}

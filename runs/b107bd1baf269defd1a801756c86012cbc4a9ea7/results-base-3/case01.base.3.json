@@ -1,0 +1,95 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 85.9,
+ "tool_calls": 25,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case01/core",
+  "set solib-search-path /tmp/cases/case01",
+  "info sharedlibrary",
+  "info proc mappings",
+  "bt 15",
+  "frame 1",
+  "list app.cpp:325,350",
+  "x/12i 0x00005634f7481650",
+  "x/8xb 0x5634f7481674",
+  "shell objdump -d --start-address=0x1670 --stop-address=0x1690 /tmp/cases/case01/fabd | tail -8; ls /tmp/cases/case01",
+  "shell objdump -d /tmp/cases/case01/fabd | grep -A4 '<_Z10ComputeFeeii>:'",
+  "info symbol 0x5634f7481674",
+  "shell readelf -lW /tmp/cases/case01/fabd | grep LOAD; nm -D /tmp/cases/case01/plugin.so | head; strings -a /tmp/cases/case01/plugin.so | grep -i -E 'mprotect|patch|hook' | head",
+  "info proc mappings 0x5634f7481674",
+  "shell objdump -d /tmp/cases/case01/libvendor.so | sed -n '/<.text>/,$p' | head -80",
+  "thread apply all bt 6",
+  "shell objdump -d --no-show-raw-insn /tmp/cases/case01/libvendor.so | grep -v '^$' | sed -n '1,200p' | awk '/<[a-zA-Z_]+[^>]*>:/{p=1} p' | head -90",
+  "shell objdump -d --no-show-raw-insn -C /tmp/cases/case01/fabd | awk '/<StatsPoller\\(\\)>:/{p=1} /<PoolWorker/{p=0} p' | head -60",
+  "dump binary memory /tmp/text.bin 0x5634f747f000 0x5634f7482000",
+  "shell dd if=/tmp/cases/case01/fabd bs=4096 skip=3 count=3 2>/dev/null | cmp -l - /tmp/text.bin | head",
+  "shell nm -D /tmp/cases/case01/fabd | grep -i -E 'mprotect|mmap|dlopen|ptrace|process_vm'; grep -c . /dev/null"
+ ],
+ "turns": 26,
+ "cost_usd": 0.23763330000000002,
+ "usage": {
+  "input_tokens": 36,
+  "cache_creation_input_tokens": 35822,
+  "cache_read_input_tokens": 413133,
+  "output_tokens": 5296,
+  "output_tokens_details": {
+   "thinking_tokens": 1380
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 35822,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1075,
+    "cache_read_input_tokens": 42727,
+    "cache_creation_input_tokens": 512,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 512
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash was a jump to an unmapped address because one byte of `fabd`'s code in memory was corrupted. I found no code that writes there, so the cause is most likely a hardware or host memory fault.\n\n**What the core shows**\n- The crashing thread (LWP 2878) is a `ServeBilling` worker at `app.cpp:371`. It faulted with SIGSEGV at `0x5634f7081650`, which is in no mapping.\n- Frame 1 is `ComputeFee(plan=0, units=10)` at `app.cpp:347`. Its first instruction is `call RateFor`, so the call target was wrong.\n- The call's displacement bytes in the core are `e8 d7 ff bf ff`, a target of `RateFor \u2212 0x400000`. The `fabd` on disk has `e8 d7 ff ff ff` (`call 5650 <RateFor>`). One byte changed, `0xff` to `0xbf`, which is a single bit cleared.\n- I dumped the three code pages (`0x5634f747f000`\u2013`0x5634f7482000`) and compared them with the file. That byte is the only difference. `RateFor` itself, at `0x5634f7481650`, is intact.\n\n**What I ruled out in our code**\n- No thread was writing to code. The other threads are idle pool workers, `StatsPoller` (just `usleep`), and `ControlReader` (blocked in `read` of 64 bytes into a stack buffer).\n- `fabd` imports `dlopen` but not `mprotect` or `mmap`, and the code pages are mapped read-only and executable.\n- `plugin.so` was not loaded at the time of the crash. It only uses `RegisterTimer`, `calloc` and `free`.\n- `libvendor.so` is also not a writer. Its checksum and render functions never touch the code pages.\n\nI couldn't prove the source of the flip from the core alone. A hardware fault is the most likely cause, but I didn't find evidence of one. `plan=0` and `units=10` are valid inputs, so there is no logic bug in `ComputeFee`.\n\nRoot cause: A single bit in the in-memory copy of `fabd`'s code was flipped at the `call RateFor` inside `ComputeFee`. The call jumped 4 MiB off target into unmapped memory. No fabd, plugin.so or libvendor.so code writes to that region, so this looks like a hardware or host memory fault.\nFix here: Nothing in `app.cpp`, `plugin.so` or the vendor library needs changing. Check the host for memory errors (ECC/MCE logs in `dmesg` and `mcelog`, plus a memtest) and move the service to a healthy host. If it crashes again at a different address in the code pages, treat the host as bad. If that does not hold, find whatever might be writing into the process's code pages from outside.",
+ "error": null
+}

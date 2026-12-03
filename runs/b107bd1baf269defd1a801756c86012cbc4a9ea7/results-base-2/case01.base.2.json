@@ -1,0 +1,101 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 88.5,
+ "tool_calls": 28,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case01/",
+  "core-file /tmp/cases/case01/core",
+  "set solib-search-path /tmp/cases/case01",
+  "info sharedlibrary",
+  "frame 1",
+  "info proc mappings",
+  "x/6i 0x00005634f7481679-14",
+  "x/8xb 0x5634f7481674",
+  "info symbol 0x5634f7081650",
+  "disassemble /r 0x5634f7481670,+40",
+  "shell ls -la /tmp/cases/case01; nm -D --defined-only /tmp/cases/case01/plugin.so; readelf -lW /tmp/cases/case01/plugin.so | grep LOAD",
+  "info files",
+  "info symbol 0x5634f7481670",
+  "disassemble /r 'ComputeFee(int, int)'",
+  "info symbol 0x5634f7481670",
+  "x/s 0x5634f7482000",
+  "shell objdump -d --no-show-raw-insn /tmp/cases/case01/fabd | grep -B3 -A8 '<_Z10ComputeFeeii>:'; readelf -rW /tmp/cases/case01/fabd | head -30; nm -D /tmp/cases/case01/libvendor.so",
+  "shell objdump -d --no-show-raw-insn /tmp/cases/case01/fabd | grep -A6 '<_Z7RateFori>:'; objdump -d /tmp/cases/case01/libvendor.so --start-address=0x1120 --stop-address=0x11c0 | tail -50; objdump -d /tmp/cases/case01/plugin.so --start-address=0x1180 --stop-address=0x1201 | tail -40",
+  "thread apply all bt 8",
+  "shell objdump -d --no-show-raw-insn /tmp/cases/case01/fabd | grep -E 'call.*(mprotect|vendor_|dlopen|dlclose|memcpy|memset|strcpy)' | head -30",
+  "compare-sections .text",
+  "shell objdump -d --no-show-raw-insn /tmp/cases/case01/fabd | grep -B12 -A12 -E '5634:|544d:' | head -80",
+  "dump binary memory /tmp/text_core.bin 0x5634f747f7a0 0x5634f7481c0c",
+  "shell dd if=/tmp/cases/case01/fabd bs=1 skip=$((0x37a0)) count=$((0x5c0c-0x37a0)) of=/tmp/text_disk.bin 2>/dev/null; cmp -l /tmp/text_core.bin /tmp/text_disk.bin | head -20"
+ ],
+ "turns": 29,
+ "cost_usd": 0.28020300000000004,
+ "usage": {
+  "input_tokens": 36,
+  "cache_creation_input_tokens": 42277,
+  "cache_read_input_tokens": 414630,
+  "output_tokens": 6956,
+  "output_tokens_details": {
+   "thinking_tokens": 2876
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 42277,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 987,
+    "cache_read_input_tokens": 49208,
+    "cache_creation_input_tokens": 486,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 486
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is not a logic bug in `fabd` or `plugin.so`. One bit in the running process's code was flipped.\n\n- **The crash:** thread 1 (`ServeBilling` lambda, `app.cpp:371`) calls `ComputeFee(plan=0, units=10)` at `app.cpp:347`. It takes SIGSEGV at PC `0x5634f7081650`, which is not mapped.\n- **The bad call:** the first instruction of `ComputeFee` is `call RateFor`. In the core the bytes are `e8 d7 ff bf ff`, so the call target is 0x400000 bytes below `RateFor`, in unmapped memory. The on-disk `fabd` has `e8 d7 ff ff ff`, which calls `RateFor` at `0x5650`.\n- **The corruption:** I dumped `.text` from the core and compared it with the file. Exactly one byte differs, `0xff` in the file and `0xbf` in the core. That is a single-bit flip, and it is the displacement byte of that call.\n- **Not the cause:**\n  - `RateFor(0)` is valid (`and $3`, then a table lookup), so the null-looking `plan` is harmless.\n  - `plugin.so` was already unloaded at crash time. Its `plugin_init` and `plugin_shutdown` don't write to `fabd`'s code.\n  - `fabd` has no `mprotect` call, so nothing in our code can write to its own `.text`.\n  - `libvendor.so` (`vendor_render`, `vendor_checksum`) is third-party code. Nothing in the core points to it.\n- **Not verified:** I didn't find what flipped the bit. The page is mapped read-execute, so it was most likely a hardware memory fault, or something outside the program. Possible outside causes are a debugger, a patching tool or a bad live update of the file.\n\nRoot cause: A single bit in `fabd`'s in-memory code was flipped (file byte `0xff`, core byte `0xbf`). That sent `ComputeFee`'s `call RateFor` to an unmapped address, so the process crashed with SIGSEGV. This looks like memory corruption from hardware or outside the process, not a defect in our source.\n\nFix here: There is no source line to change. Check the host for memory errors (ECC/`mcelog`/memtest), and look for anything that modifies the running binary. Then restart `fabd` from a verified copy. To catch this earlier, verify the `.text` checksum when the process starts, and keep core dumps from any repeat crash.",
+ "error": null
+}

@@ -1,0 +1,71 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 34.0,
+ "tool_calls": 14,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case03/",
+  "core-file /tmp/cases/case03/core",
+  "set solib-search-path /tmp/cases/case03",
+  "thread apply all bt 8",
+  "p g_statsLock.__data.__owner",
+  "p g_routeLock.__data.__owner",
+  "thread apply 17 27 bt",
+  "p *(pthread_mutex_t*)&g_statsLock"
+ ],
+ "turns": 15,
+ "cost_usd": 0.1659077,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 31268,
+  "cache_read_input_tokens": 181357,
+  "output_tokens": 2266,
+  "output_tokens_details": {
+   "thinking_tokens": 230
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 31268,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 652,
+    "cache_read_input_tokens": 40048,
+    "cache_creation_input_tokens": 386,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 386
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The process hung because of a lock-order deadlock in our own code, `fabd`. The watchdog thread (thread 1) noticed and called `abort()` from `WatchdogExpired` at `app.cpp:70`, which produced the SIGABRT core.\n\nI read all 28 threads and the owner field of both mutexes:\n\n- **Thread 27 (`UpdateRoutes`):** it holds `g_routeLock` (owner LWP 2954). It is blocked on `g_statsLock` at `app.cpp:191`.\n- **Thread 17 (`PublishStats`):** it holds `g_statsLock` (owner LWP 2955). It is blocked on `g_routeLock` at `app.cpp:201`.\n- **Other threads:** `ReadStats` (`app.cpp:208`) is stuck behind `g_statsLock` on threads 18, 19, 20 and 28. The rest are idle pool workers.\n\nSo `UpdateRoutes` takes route then stats, and `PublishStats` takes stats then route. That is the classic AB/BA deadlock. `plugin.so` and `libvendor.so` aren't in any of the blocked stacks. I couldn't read `/src/fabd/app.cpp`, so the lock order comes from the backtrace line numbers, not the source.\n\nRoot cause: `UpdateRoutes` (`app.cpp:191`) and `PublishStats` (`app.cpp:201`) in `fabd` take `g_routeLock` and `g_statsLock` in opposite orders, so they deadlock. The `ReadStats` threads then pile up behind `g_statsLock`, and the watchdog aborts the process.\nFix here: `app.cpp` around lines 191\u2013201. Make `UpdateRoutes` and `PublishStats` take the two locks in one fixed order, or lock both together with `std::scoped_lock(g_routeLock, g_statsLock)`. Better still, don't hold one lock while taking the other.",
+ "error": null
+}

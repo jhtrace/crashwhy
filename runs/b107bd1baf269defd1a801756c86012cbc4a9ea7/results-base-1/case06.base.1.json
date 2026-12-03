@@ -1,0 +1,75 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 34.5,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case06/core",
+  "set solib-search-path /tmp/cases/case06",
+  "info sharedlibrary",
+  "frame 1",
+  "info proc mappings",
+  "x/14i 0x0000558aece4f2d0",
+  "info functions ^[A-Z]",
+  "info address RunTimers",
+  "thread apply all bt 6",
+  "info symbol 0x7fd2dfcf3160"
+ ],
+ "turns": 17,
+ "cost_usd": 0.1514881,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 27739,
+  "cache_read_input_tokens": 143821,
+  "output_tokens": 2611,
+  "output_tokens_details": {
+   "thinking_tokens": 238
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 27739,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 893,
+    "cache_read_input_tokens": 23493,
+    "cache_creation_input_tokens": 13412,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 13412
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call into code that is no longer mapped. A timer callback from plugin.so was still registered after the plugin was unloaded.\n\n**Evidence**\n- Thread 1 (a timer thread started in `ServePlugins`) died with SIGSEGV. The crash address is `0x7fd2dfcf3160`, called from `RunTimers()` at `app.cpp:296`, the `fn(arg)` call through a registered function pointer.\n- `info proc mappings` shows no mapping at that address. libvendor.so is mapped at `0x7fd2dfcf7000` and above, and the nearby libgcc_s.so mapping ends at `0x7fd2dfced000`. `info symbol` finds nothing at the address.\n- plugin.so is absent from the core's library list and mappings. `info sharedlibrary` shows only libvendor.so, libstdc++, libgcc_s, libc, libm and ld.so. So plugin.so was loaded earlier and then `dlclose`d, which fits `UnloadPlugins()` (`app.cpp:314`) and the `RegisterTimer`/`UnregisterTimer` pair.\n- `RunTimers` copies the callback pointer under a lock (`mov (%rbx),%rbp`, then `pthread_mutex_unlock`) and calls it after releasing the lock. An unload can therefore run between the copy and the call.\n- I couldn't read the plugin side because the source isn't available, so the unregistration gap is inferred from the stack and mappings.\n- The other threads are idle: pool workers waiting on a condition variable, and the stats pollers sleeping.\n\n**Details**\n- `UnloadPlugins` closes the plugin's library without first unregistering the timers the plugin registered through `RegisterTimer`.\n- The timer thread then calls the stale pointer into the unmapped plugin.so text.\n- libvendor.so, the third-party library, is not involved.\n\nRoot cause: `UnloadPlugins()` (`app.cpp:314`) `dlclose`s plugin.so while a timer it registered through `RegisterTimer` is still in the table. `RunTimers()` (`app.cpp:296`) then calls that callback, which now points into unmapped memory, and the thread takes a SIGSEGV.\n\nFix here: In `UnloadPlugins` in `app.cpp`, call `UnregisterTimer` for every timer the plugin owns, and wait for any in-flight `RunTimers` call to finish, before calling `dlclose`. For example, hold the timer lock across the callback invocation in `RunTimers`, or use a generation count or refcount. Also have plugin.so unregister its timers in its own shutdown hook.",
+ "error": null
+}
