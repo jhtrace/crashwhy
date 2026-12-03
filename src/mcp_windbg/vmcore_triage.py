@@ -2178,7 +2178,7 @@ class Triage:
         out.append("### Next")
         out.append("- `run_drgn_command` runs drgn Python against this dump (`prog`, helpers "
                    "imported), for example `print(prog['g_name'])` or "
-                   "`for t in for_each_task(prog): ...`; `dmesg()` prints the kernel log.")
+                   "`for t in for_each_task(prog): ...`; `dmesg()` is the kernel log's last 80 lines (`dmesg(0)` all of it).")
         return "\n".join(out)
 
 
@@ -2313,7 +2313,12 @@ class VmcoreSession:
     def triage(self) -> str:
         return triage(self.prog, self.kos, self.folder)
 
-    def run(self, code: str, limit: int = 60000) -> str:
+    def dmesg(self, lines: int = 80) -> str:
+        """The kernel log's last `lines` lines (all of it for 0), as text."""
+        text = get_dmesg(self.prog).decode("utf-8", "replace")
+        return "\n".join(text.splitlines()[-lines:]) if lines else text
+
+    def run(self, code: str, limit: int = 20000) -> str:
         """Run drgn Python (statements, or an expression whose value is printed)."""
         import contextlib
         import io
@@ -2321,7 +2326,7 @@ class VmcoreSession:
             ns = {"prog": self.prog, "drgn": drgn}
             exec("from drgn import *\nfrom drgn.helpers.common import *\n"
                  "from drgn.helpers.linux import *", ns)
-            ns["dmesg"] = lambda: print(get_dmesg(self.prog).decode("utf-8", "replace"))
+            ns["dmesg"] = self.dmesg
             self.namespace = ns
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -2336,7 +2341,9 @@ class VmcoreSession:
                 print("%s: %s" % (type(e).__name__, e))
         text = out.getvalue()
         if len(text) > limit:
-            text = text[:limit] + "\n... (%d more characters cut)" % (len(text) - limit)
+            head = limit // 3
+            text = (text[:head] + "\n... (%d characters cut; print less, or slice) ...\n"
+                    % (len(text) - limit) + text[-(limit - head):])
         return text
 
     def shutdown(self):
