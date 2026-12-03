@@ -582,7 +582,8 @@ class Triage:
         lines = self.dmesg.splitlines()
         start = None
         for k, line in enumerate(lines):
-            if re.search(r"BUG: |general protection fault|Oops|INFO: task .* blocked for more than|"
+            if re.search(r"BUG: |kernel BUG at |WARNING: CPU: |general protection fault|Oops|"
+                         r"INFO: task .* blocked for more than|"
                          r"soft lockup|hard LOCKUP|Kernel panic - not syncing", line):
                 if start is None or "Kernel panic" not in line:
                     start = k if start is None or "Kernel panic" in lines[start] or k > start + 60 else start
@@ -618,7 +619,10 @@ class Triage:
         elif re.search(r"blocked for more than", text) or "hung_task" in (self.panic_line() or ""):
             self.mutex_hang()
         else:
-            self.fault()
+            if re.search(r"kernel BUG at |WARNING: CPU: \d+ PID: \d+ at ", self.oops):
+                self.assertion()
+            if not self.report.causes:
+                self.fault()
             if not self.report.causes:
                 self.spin_hang(quiet=True)
                 self.mutex_hang(quiet=True)
@@ -673,6 +677,253 @@ class Triage:
             return
         if addr is not None:
             self.bad_pointer(frames, addr)
+
+    # ----- assertions (BUG_ON / WARN_ON)
+
+    def assertion(self):
+        bug = re.search(r"kernel BUG at ([^\s:]+):(\d+)!", self.oops)
+        warn = re.search(r"WARNING: CPU: \d+ PID: \d+ at ([^\s:]+):(\d+) (\S+)", self.oops)
+        m = bug or warn
+        kind = "BUG_ON/BUG()" if bug else "WARN_ON/WARN()"
+        frames = self.fault_frames()
+        if not frames:
+            return
+        f0 = frames[0]
+        name0 = _fname(f0) or "?"
+        if name0 in ("__queue_work", "queue_work_on", "queue_delayed_work_on", "__queue_delayed_work",
+                     "mod_delayed_work_on") or (m and m.group(1).endswith("kernel/workqueue.c")):
+            if self.workqueue_drain(frames):
+                return
+        k, fr = self.first_ours(frames)
+        site = "%s:%s" % (m.group(1), m.group(2)) if m else self.line(f0.pc)
+        text = "**Assertion failed (%s):** the check in `%s` at %s fired" % (kind, name0, site)
+        if k:
+            text += ", reached from your %s" % self.frame_where(fr)
+        text += (" and panicked the machine (panic_on_warn)." if warn and "panic_on_warn" in self.dmesg
+                 else ".")
+        shown, disk = [], []
+        for n_, frame in enumerate(frames[: (k or 0) + 3][:5]):
+            vals, dvals = self.frame_values(frame, deep=(n_ == 0))
+            if vals:
+                shown.append("in `%s`: %s" % (_fname(frame) or "?", ", ".join(vals)))
+            disk += dvals
+        if shown:
+            text += " Values at the check: " + "; ".join(shown) + "."
+        if name0 in ("drop_nlink", "inc_nlink", "clear_nlink", "set_nlink"):
+            text += self.nlink_hint(frames)
+        if disk and not self.is_filesystem(fr if k is not None else f0):
+            disk = []
+        if disk:
+            seen = []
+            for d in disk:
+                if d not in seen:
+                    seen.append(d)
+            text += (" Some of these are on-disk fields (little/big-endian types), so they came from "
+                     "the storage image as written: %s. A corrupt or crafted image reaches this "
+                     "check with values the code never validated. Validate these fields where the "
+                     "structure is first read from disk and fail with a corruption error there; do "
+                     "not just remove the assertion." % ", ".join(seen[:8]))
+            checks = self.validators(fr if k is not None else f0)
+            if checks:
+                text += " Existing validators in that module: %s." % ", ".join(checks)
+        self.report.cause(text)
+        self.focus_task(self.crashed.object if self.crashed else None, "crashed here")
+
+    def int_members(self, obj, prefix, t, limit=5):
+        out = []
+        for mem in getattr(t, "members", []):
+            if not mem.name or mem.name.startswith("_"):
+                continue
+            try:
+                if mem.type.unaliased().kind in (drgn.TypeKind.INT, drgn.TypeKind.ENUM):
+                    out.append("%s%s=%s" % (prefix, mem.name, obj.member_(mem.name).value_()))
+            except Exception:
+                continue
+            if len(out) >= limit:
+                break
+        return out
+
+    def frame_values(self, frame, limit=10, deep=False):
+        """Scalar parameters and locals of a frame, and on-disk (__le/__be) fields of the
+        structures its pointers point to."""
+        vals, disk = [], []
+        try:
+            names = frame.locals()
+        except Exception:
+            return vals, disk
+        for n in names:
+            if n.startswith("__"):
+                continue
+            try:
+                o = frame[n]
+            except Exception:
+                continue
+            if getattr(o, "absent_", True):
+                continue
+            try:
+                t = o.type_.unaliased()
+                if t.kind in (drgn.TypeKind.INT, drgn.TypeKind.BOOL, drgn.TypeKind.ENUM):
+                    if len(vals) < limit:
+                        vals.append("%s=%s" % (n, o.value_()))
+                elif t.kind == drgn.TypeKind.POINTER:
+                    v = o.value_()
+                    target = t.type.unaliased()
+                    if v == 0:
+                        if len(vals) < limit:
+                            vals.append("%s=NULL" % n)
+                        continue
+                    if target.kind in (drgn.TypeKind.STRUCT, drgn.TypeKind.UNION):
+                        found = self.disk_fields(o[0], n + "->", target)
+                        disk += found
+                        if deep and not found and drgn.sizeof(target) <= 128:
+                            vals += self.int_members(o[0], n + "->", target)
+            except Exception:
+                continue
+        return vals, disk
+
+    def disk_fields(self, obj, prefix, t, depth=0):
+        out = []
+        if depth > 1:
+            return out
+        try:
+            members = t.members
+        except Exception:
+            return out
+        for mem in members:
+            if not mem.name:
+                continue
+            mt = mem.type
+            tn = mt.type_name() if hasattr(mt, "type_name") else ""
+            try:
+                if re.match(r"__(le|be)(16|32|64)$", tn):
+                    v = obj.member_(mem.name).value_()
+                    out.append("`%s%s`=%d" % (prefix, mem.name, _swap(v, tn)))
+                elif mt.unaliased().kind == drgn.TypeKind.STRUCT and depth == 0 and len(out) < 6:
+                    out += self.disk_fields(obj.member_(mem.name), prefix + mem.name + ".",
+                                            mt.unaliased(), depth + 1)
+            except Exception:
+                continue
+            if len(out) >= 6:
+                break
+        return out
+
+    def is_filesystem(self, frame):
+        mod = self.module_of(frame.pc)
+        ko = self.ours_by_name.get(mod) if mod else None
+        return bool(ko and any(n.endswith("fill_super") or "fill_super" in n for n in ko.functions))
+
+    def validators(self, frame):
+        """Functions of the frame's module whose names say they check on-disk data."""
+        mod = self.module_of(frame.pc)
+        ko = self.ours_by_name.get(mod) if mod else None
+        if ko is None:
+            return []
+        names = sorted(n for n in ko.functions
+                       if re.search(r"(?<!in)validate|sanity|_check_|verify|corrupt", n)
+                       and not n.startswith(("__SCT__", "__tp", "__traceiter", "__probestub",
+                                             "trace_event", "perf_trace", "trace_raw")))
+        return ["`%s`" % n for n in names[:8]]
+
+    def nlink_hint(self, frames):
+        for frame in frames[:3]:
+            try:
+                inode = frame["inode"]
+                if inode.absent_:
+                    continue
+                nlink = inode.member_("i_nlink").value_()
+                mode = inode.i_mode.value_()
+                kind = "a directory" if (mode & 0o170000) == 0o040000 else "a file"
+                return (" The inode is %d, %s, with i_nlink=%d: its link count was already %s when "
+                        "the code changed it, so it was wrong before this call (a directory needs at "
+                        "least 2). If it was read from disk that way, the on-disk link count was "
+                        "never checked when the inode was loaded." % (
+                            inode.i_ino.value_(), kind, nlink, "0" if nlink == 0 else "at its limit"))
+            except Exception:
+                continue
+        return ""
+
+    def workqueue_drain(self, frames):
+        """__queue_work warns when work is queued on a workqueue being drained or destroyed.
+        Find the task that drains it."""
+        k, fr = self.first_ours(frames)
+        drainer = None
+        for t in self.tasks:
+            try:
+                st = list(self.prog.stack_trace(t))
+            except Exception:
+                continue
+            names = [f.name or "" for f in st]
+            if any(n in ("drain_workqueue", "destroy_workqueue") for n in names):
+                drainer = (t, st)
+                break
+        queuer = self.frame_where(fr) if k is not None else "`%s`" % (_fname(frames[0]) or "?")
+        wqtext = ""
+        for frame in frames[:3]:
+            try:
+                wq = frame["wq"]
+                if wq.absent_:
+                    continue
+                flags = wq.flags.value_()
+                state = [n for bit, n in ((1 << 16, "draining"), (1 << 15, "being destroyed")) if flags & bit]
+                wqtext = " The workqueue is `%s`%s." % (wq.name.string_().decode(),
+                                                       (" (marked %s)" % " and ".join(state)) if state else "")
+                break
+            except Exception:
+                continue
+        if drainer is None:
+            for t in self.tasks:
+                try:
+                    st = list(self.prog.stack_trace(t))
+                except Exception:
+                    continue
+                if self.crashed is not None and t.value_() == self.crashed.object.value_():
+                    continue
+                hit = next((f for f in st if self.is_ours_frame(f) and re.search(
+                    r"close|unregister|destroy|shutdown|teardown|remove|release|exit", f.name or "")), None)
+                if hit:
+                    drainer = (t, st)
+                    break
+            if drainer is not None:
+                t, st = drainer
+                text = ("**Work queued on a workqueue during teardown:** %s queued work while %s is "
+                        "tearing the device down in %s.%s Queuing onto a workqueue that is draining "
+                        "or being destroyed is what this warning catches: a timer of a delayed work "
+                        "or another thread queued it after teardown began. Fix the teardown side: "
+                        "disable or cancel every work item that can still be queued "
+                        "(disable_delayed_work_sync / cancel_delayed_work_sync) before "
+                        "drain_workqueue/destroy_workqueue, under the lock the queuers take." % (
+                            queuer, self.task_label(t),
+                            self.frame_where(next(f for f in st if self.is_ours_frame(f) and re.search(
+                                r"close|unregister|destroy|shutdown|teardown|remove|release|exit",
+                                f.name or ""))), wqtext))
+                self.report.cause(text)
+                self.focus_task(self.crashed.object if self.crashed else None, "queued the work")
+                self.focus_task(t, "tears the device down")
+                return True
+            text = ("**Work queued on a workqueue that is being drained or destroyed:** %s queued "
+                    "work after the workqueue's owner started tearing it down (no task is still "
+                    "inside drain_workqueue/destroy_workqueue in this dump, so the drain already "
+                    "finished or ran elsewhere).%s Stop queuing once teardown starts: cancel or "
+                    "disable the work items (disable_delayed_work_sync / cancel_*_sync) before "
+                    "draining, under the same lock that queuers check." % (queuer, wqtext))
+            self.report.cause(text)
+            self.focus_task(self.crashed.object if self.crashed else None, "crashed here")
+            return True
+        t, st = drainer
+        ours = next((f for f in st if self.is_ours_frame(f)), None)
+        text = ("**Work queued on a workqueue that is being drained:** %s queued work while %s "
+                "drains the same workqueue%s. During drain_workqueue() only work already on the "
+                "queue may queue more; anything else (a timer of a delayed work, another thread) "
+                "trips this warning. Fix the teardown side: before draining, disable or cancel "
+                "every work item that can still be queued (disable_delayed_work_sync / "
+                "cancel_delayed_work_sync), under the lock the queuers take, so nothing can be "
+                "queued during the drain." % (
+                    queuer, self.task_label(t),
+                    ((" in %s" % self.frame_where(ours)) if ours else "") + "." + wqtext.rstrip(".")))
+        self.report.cause(text)
+        self.focus_task(self.crashed.object if self.crashed else None, "queued the work")
+        self.focus_task(t, "drains the workqueue")
+        return True
 
     def first_ours(self, frames):
         for k, f in enumerate(frames):
@@ -860,6 +1111,18 @@ class Triage:
                 m = re.search(r"\[(\w+)(?:\+0x[0-9a-f]+)?\]", x.ops)
                 if m:
                     src = self.arg_source(f, idx, m.group(1))
+        loaded = None
+        if (src is None or src[0] not in ("global", "field", "fieldaddr")) and idx is not None:
+            x = f.insns[idx]
+            if k > 0 and x.is_call():
+                for reg in ("rdi", "rsi", "rdx"):
+                    loaded = self.field_load(f, idx, reg)
+                    if loaded:
+                        break
+            else:
+                m2 = re.search(r"\[(\w+)(?:\+0x[0-9a-f]+)?\]", x.ops)
+                if m2:
+                    loaded = self.field_load(f, idx, m2.group(1))
         inner = frames[0].name if k > 0 else None
         text = "**NULL pointer:** reading %s in %s%s." % (
             _hex(addr), self.where(ko, f, f.insns[idx] if idx is not None else None),
@@ -891,8 +1154,95 @@ class Triage:
                             "assignment of the pointer." % (over, _hex(addr), self.where(
                                 ko, f, f.insns[idx] if idx is not None else None),
                                 _member_path(now, src[2]), _hex(addr)))
+        extra = self.null_field_text(frames[k:k + 4], loaded[1]) if loaded else ""
+        if not extra and not (src and src[0] in ("global", "field", "fieldaddr")):
+            nulls = []
+            for fr_ in frames[k:k + 4]:
+                try:
+                    for n in fr_.locals():
+                        o = fr_[n]
+                        if not o.absent_ and o.type_.unaliased().kind == drgn.TypeKind.POINTER \
+                                and o.value_() == 0 and n not in nulls:
+                            nulls.append(n)
+                except Exception:
+                    continue
+            if nulls:
+                extra = (" Pointer variables that are NULL at this point: %s. Find the path that "
+                         "reaches here without setting it (for example a loop that never ran, or "
+                         "an empty or corrupt structure)." % ", ".join("`%s`" % n for n in nulls[:6]))
+        text += extra
         self.report.cause(text)
         self.focus_task(self.crashed.object if self.crashed else None, "crashed here")
+
+    def field_load(self, f, idx, reg, depth=0):
+        """The instruction before ``idx`` that loaded ``reg`` from memory as [base+off] (not a
+        global): returns (base register, off)."""
+        reg64 = _reg64(reg)
+        for back in range(idx - 1, max(-1, idx - 24), -1):
+            insn = f.insns[back]
+            if insn.is_call():
+                return None
+            if _reg64(insn.dest()) != reg64:
+                continue
+            if insn.mnem not in ("mov", "movzx", "movsx", "movsxd"):
+                return None
+            m = re.match(r"(?:\w+ PTR )?\[(\w+)(?:\+0x([0-9a-f]+))?\]$", insn.src())
+            if m and not insn.sym:
+                return (m.group(1), int(m.group(2), 16) if m.group(2) else 0)
+            if re.match(r"^\w+$", insn.src()) and depth < 3:
+                return self.field_load(f, back, insn.src(), depth + 1)
+            return None
+        return None
+
+    def null_field_text(self, frame, off):  # frame: the inline chain of frames at that pc
+        """Name the struct member at ``off`` that is NULL, through a pointer local of the frame,
+        and list our functions that store to that member."""
+        member = None
+        pairs = []
+        for fr_ in frame:
+            try:
+                pairs += [(fr_, n) for n in fr_.locals()]
+            except Exception:
+                pass
+        for frame_, n in pairs:
+            try:
+                o = frame_[n]
+                if o.absent_ or o.type_.unaliased().kind != drgn.TypeKind.POINTER or not o.value_():
+                    continue
+                t = o.type_.unaliased().type.unaliased()
+                if t.kind not in (drgn.TypeKind.STRUCT, drgn.TypeKind.UNION):
+                    continue
+                for mem in t.members:
+                    if mem.name and mem.bit_offset // 8 == off and \
+                            mem.type.unaliased().kind == drgn.TypeKind.POINTER:
+                        if o.member_(mem.name).value_() == 0:
+                            member = (n, mem.name, t.type_name())
+                            break
+            except Exception:
+                continue
+            if member:
+                break
+        if not member:
+            return ""
+        n, mname, tname = member
+        text = " The NULL pointer is `%s->%s` (`%s`), which is NULL now." % (n, mname, tname)
+        if off >= 0x20:
+            writers = set()
+            for ko in self.ours:
+                for fn, i in ko.all_insns():
+                    if i.mnem != "mov" or i.sym:
+                        continue
+                    m = re.match(r"QWORD PTR \[(\w+)\+0x([0-9a-f]+)\]$", i.dest())
+                    if m and int(m.group(2), 16) == off and m.group(1) not in ("rsp", "rbp"):
+                        writers.add(fn.name)
+            if writers:
+                names = sorted(writers)
+                text += (" Your code that stores to a field at that offset (likely `%s`): %s. "
+                         "Find which of them should have set it for this object and why it did "
+                         "not run, or why the reader runs for an object that never gets it." % (
+                             mname, ", ".join("`%s`" % w for w in names[:8]) +
+                             (" and %d more" % (len(names) - 8) if len(names) > 8 else "")))
+        return text
 
     def array_overrun(self, gname, off):
         """The pointer at ``gname``+off sits right after an array in the same struct: find our
@@ -1788,7 +2138,28 @@ class Triage:
         except Exception:
             pass
         out.append("Your modules (debug info): %s" % (ours or "none found next to the dump"))
-        if others:
+        if len(others) > 15:
+            # A machine with hundreds of modules: name only those on the stacks shown.
+            involved = set()
+            stacks = []
+            try:
+                stacks.append(self.fault_frames())
+            except Exception:
+                pass
+            for t, _why in self.focus:
+                try:
+                    stacks.append(list(self.prog.stack_trace(t)))
+                except Exception:
+                    pass
+            for frames in stacks:
+                for fr in frames:
+                    m = self.module_of(fr.pc)
+                    if m and m in others:
+                        involved.add(m)
+            rest = len(others) - len(involved)
+            out.append("Other modules on these stacks (not yours, no debug info): %s; %d more loaded" % (
+                ", ".join(sorted(involved)) or "none", rest))
+        elif others:
             out.append("Other modules (not yours, no debug info): %s" % ", ".join(sorted(others)))
         gone = self.last_unloaded()
         if gone:
@@ -1809,6 +2180,14 @@ class Triage:
                    "imported), for example `print(prog['g_name'])` or "
                    "`for t in for_each_task(prog): ...`; `dmesg()` prints the kernel log.")
         return "\n".join(out)
+
+
+def _swap(v, tn):
+    """drgn reads __le/__be typedefs as plain integers in host (little-endian) order."""
+    if tn.startswith("__be"):
+        size = int(tn[4:]) // 8
+        return int.from_bytes(v.to_bytes(size, "little"), "big")
+    return v
 
 
 def _fname(frame):

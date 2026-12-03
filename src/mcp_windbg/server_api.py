@@ -155,8 +155,30 @@ class ReadDebuggerLog(BaseModel):
     grep: Optional[str] = Field(default=None, description="Only return lines containing this text (case-insensitive).")
 
 
+# Tools that drive cdb.exe / kd.exe, which exist only on Windows. On other hosts they cannot
+# run, and listing them only costs the model tokens on every request.
+WINDOWS_ONLY_TOOLS = {
+    "list_dumps", "open_cdb_dump", "open_cdb_remote", "open_kd_session", "open_kd_dump",
+    "run_cdb_command", "run_kd_command", "close_cdb_session", "close_kd_session",
+    "send_ctrl_break", "wait_for_break", "read_debugger_log",
+}
+
+
+def _tool_visible(name: str) -> bool:
+    import os
+    import sys
+    if sys.platform == "win32" or os.environ.get("MCP_WINDBG_ALL_TOOLS"):
+        return True
+    return name not in WINDOWS_ONLY_TOOLS
+
+
 async def on_list_tools(ctx, params) -> ListToolsResult:
-    return ListToolsResult(tools=[
+    result = _all_tools()
+    return ListToolsResult(tools=[t for t in result if _tool_visible(t.name)])
+
+
+def _all_tools():
+    return ([
         Tool(
             name="list_dumps",
             description="""
