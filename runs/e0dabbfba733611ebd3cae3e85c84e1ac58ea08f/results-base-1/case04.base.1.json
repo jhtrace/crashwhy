@@ -1,0 +1,75 @@
+{
+ "case": "case04",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 39.9,
+ "tool_calls": 15,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file core",
+  "set solib-search-path /tmp/cases/case04",
+  "thread apply all bt",
+  "print g_cfgLock",
+  "list app.cpp:470,515",
+  "disassemble /s SpawnHelper",
+  "info proc",
+  "disassemble /s ServeHelpers",
+  "disassemble /s main",
+  "x/30i 0x55649d4a8470",
+  "disassemble /s ReloadLoop"
+ ],
+ "turns": 16,
+ "cost_usd": 0.1131024,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 15283,
+  "cache_read_input_tokens": 202184,
+  "output_tokens": 3170,
+  "output_tokens_details": {
+   "thinking_tokens": 616
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15283,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1068,
+    "cache_read_input_tokens": 23405,
+    "cache_creation_input_tokens": 1046,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1046
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The process that crashed was a forked helper, and it deadlocked on a mutex it inherited from its parent in a locked state.\n\n**What happened**\n- The core is from `/opt/fabd/fabd --role 10`, PID 2880. It has two threads: 2880 (the main thread) and 2881 (the watchdog).\n- Thread 1 (the watchdog, 2881) called `abort()` from `WatchdogExpired` (`app.cpp:70`, via `Watchdog` at `app.cpp:76`). This is the SIGABRT that produced the core.\n- Thread 2 (main, 2880) is stuck in `pthread_mutex_lock(&g_cfgLock)`. The call chain is `ReadConfig` (`app.cpp:486`), `SpawnHelper` (`app.cpp:498`), `ServeHelpers` (`app.cpp:510`), then `main` (`app.cpp:539`).\n- `g_cfgLock` is held (`__lock=2`) with `__owner=2879`. No thread in this process has that ID, so the owner is a thread in the parent process. The mutex's state was copied into the child at `fork()`.\n- `SpawnHelper` (`app.cpp:494`) calls `fork()`. In the child it starts the watchdog, then calls `ReadConfig`, which takes `g_cfgLock`.\n- `ReloadLoop` is a detached thread started from `main`. It runs this loop: lock `g_cfgLock`, `usleep(300 ms)`, unlock, `usleep(1 ms)`, repeat. The lock is held about 99.7% of the time.\n- A `fork()` from the main thread therefore almost always catches the mutex locked. The `ReloadLoop` thread doesn't exist in the child, so nothing can ever unlock the mutex. The child blocks forever, and the watchdog aborts it.\n\nI couldn't read the source (`/src/fabd/app.cpp` isn't available), so this comes from the disassembly. I didn't see `plugin.so` or `libvendor.so` involved in the hang.\n\nRoot cause: `SpawnHelper` calls `fork()` while the `ReloadLoop` thread holds `g_cfgLock`. The forked child inherits the mutex locked, with no thread left to release it. The child's `ReadConfig` then blocks on it forever, and the watchdog aborts the process.\n\nFix here: `SpawnHelper` in `app.cpp:494\u2013498` is where to fix it, along with the lock in `ReloadLoop` at `app.cpp:477\u2013479`. Either of these works:\n- **Take the lock around the fork.** Hold `g_cfgLock` across `fork()` in the parent. The child then unlocks it, or reinitialises it, straight after the fork. Registering `pthread_atfork` handlers that lock and unlock `g_cfgLock` does the same.\n- **Avoid locking in the child.** Don't call `ReadConfig` (which locks) in the child. Pass the config in before the fork, or use `exec` instead.\n\nSeparately, `ReloadLoop` shouldn't hold `g_cfgLock` during its 300 ms `usleep`. Do the sleep outside the lock.",
+ "error": null
+}

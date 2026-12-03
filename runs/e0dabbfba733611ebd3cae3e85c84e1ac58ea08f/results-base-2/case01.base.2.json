@@ -1,0 +1,69 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 30.8,
+ "tool_calls": 13,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case01/core",
+  "set solib-search-path /tmp/cases/case01",
+  "frame 1",
+  "x/14i $pc-45",
+  "info registers rdi rsi rax",
+  "x/gx &_ZL9g_session",
+  "thread apply all bt 6"
+ ],
+ "turns": 14,
+ "cost_usd": 0.1368821,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 25730,
+  "cache_read_input_tokens": 135621,
+  "output_tokens": 2036,
+  "output_tokens_details": {
+   "thinking_tokens": 59
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25730,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 737,
+    "cache_read_input_tokens": 19650,
+    "cache_creation_input_tokens": 13497,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 13497
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The core dump shows a null pointer dereference in our own code. A thread in `HandleRequest` crashed with SIGSEGV because the global `g_session` was NULL.\n\n- **Crash site:** Thread 1 (LWP 2763) died in `strlen` called from `HandleRequest(what=\"stats\")` at `/src/fabd/app.cpp:455`.\n- **Disassembly:** `HandleRequest` loads the global `g_session` and computes `lea 0x4(%rax),%rdi`. That passes `g_session+4`, a char-array field, to `strlen` with no null check.\n- **Registers and memory:** `rdi` is `0x4`, so the pointer was `NULL + 4`. `x/gx &g_session` returns `0x0`, which confirms the global is NULL.\n- **Other threads:** The main thread is in `ServeSessions` (`app.cpp:466`) joining thread 1. The pool workers are idle in `condition_variable::wait`. `ControlReader` is blocked in `read`, and the `StatsPoller` threads are asleep. None of them was caught mid-write to `g_session`. The core can't show who cleared it, or whether it was ever set.\n- **Not the cause:** `libvendor.so` and the other third-party libraries don't appear in the crashing stack. The crash is entirely in `fabd`.\n- **Source:** `app.cpp` wasn't available, so I read the code from the disassembly and the line numbers in the debug info.\n\nRoot cause: `HandleRequest` (`app.cpp:455`) reads `g_session->name` (at offset +4) without checking that `g_session` is non-NULL. The global is NULL when a worker thread handles a \"stats\" request. It is either not yet set or already torn down by `ServeSessions` or a session-lifecycle path, with no synchronization against the request threads.\n\nFix here: in `HandleRequest` at `app.cpp:455`, take a local copy or `shared_ptr` of `g_session` under a lock and return an error if it is NULL, before the `strlen`. Also make `ServeSessions` (`app.cpp:466`) set and clear `g_session` under that same lock, and join or stop the request threads before it clears the pointer.",
+ "error": null
+}

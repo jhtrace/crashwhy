@@ -1,0 +1,80 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 30.2,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "thread apply all bt full",
+  "core-file /tmp/cases/case07/core",
+  "set solib-search-path /tmp/cases/case07",
+  "info sharedlibrary",
+  "bt",
+  "x/12i vendor_checksum",
+  "info registers rip rdi rsi rdx rcx rax",
+  "frame 1",
+  "info locals",
+  "x/25i 0x562b8b5800fb-70",
+  "info proc mappings",
+  "x/2gx *(long*)0x562b8b5840e8",
+  "x/20i 0x562b8b5800a0",
+  "x/gx 0x562b8b5840e8"
+ ],
+ "turns": 18,
+ "cost_usd": 0.10515920000000001,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 16027,
+  "cache_read_input_tokens": 142212,
+  "output_tokens": 2679,
+  "output_tokens_details": {
+   "thinking_tokens": 294
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 16027,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 875,
+    "cache_read_input_tokens": 23407,
+    "cache_creation_input_tokens": 1788,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1788
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free race in our code, in `fabd`. The vendor library only shows up in the backtrace because it is where the bad read happened.\n\n**What the core shows**\n- Thread 1 crashed with SIGSEGV in `vendor_checksum` (`libvendor.so`). It was called from `PumpRing()` at `app.cpp:167`.\n- The checksum loop reads bytes from `rdi` up to an end pointer `rsi`. The end pointer was `0xf6b51802f00bc12d`, which is garbage. The loop ran off the end of the mapped data at `0x562b8b585000`.\n- `PumpRing` passes `g_ring->data` and `g_ring->len` to `vendor_checksum`. It reads `g_ring` with no lock.\n- The `g_ring` struct at `0x562b97124e30` holds `{0x562b8b583960, 0xf6b4c1d764b387cd}`. That is allocator free-list metadata, not a real pointer and length. The struct had already been freed.\n- `ResetRing()` is the code that frees it. It runs on another thread, through the `ServeRing()` lambda. It calls `free(g_ring->data)` and then `free(g_ring)`. It never sets `g_ring` to null or takes a lock, and `PumpRing` doesn't synchronize with it either.\n\n`vendor_checksum` did what it was told. It was handed a freed buffer and a garbage length, so it is not a vendor bug.\n\nRoot cause: `ResetRing()` frees `g_ring` and its data buffer while `PumpRing()` is still using them on another thread. Nothing protects the global pointer, so `PumpRing` read a freed struct (use-after-free). It then passed a garbage length to `vendor_checksum`, which read past the end of mapped memory.\n\nFix here: in `fabd`'s `app.cpp`, where `ResetRing()` and `PumpRing()` (line 167) use `g_ring`, guard both with the same mutex. Alternatively, make `g_ring` a `std::shared_ptr` that `PumpRing` copies before use. `ResetRing` should swap in a new ring or set `g_ring` to null under the lock, and only free the old one after `PumpRing` is done with it. `PumpRing` should also check for null.",
+ "error": null
+}

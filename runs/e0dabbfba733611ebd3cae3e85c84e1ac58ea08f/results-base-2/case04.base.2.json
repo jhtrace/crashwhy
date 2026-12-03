@@ -1,0 +1,74 @@
+{
+ "case": "case04",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 38.9,
+ "tool_calls": 14,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case04/",
+  "core-file /tmp/cases/case04/core",
+  "set solib-search-path /tmp/cases/case04",
+  "thread apply all bt",
+  "print g_cfgLock",
+  "frame 4",
+  "info sharedlibrary",
+  "list app.cpp:470,545",
+  "info threads",
+  "disassemble SpawnHelper",
+  "info functions ^[A-Za-z]"
+ ],
+ "turns": 15,
+ "cost_usd": 0.091587,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 12799,
+  "cache_read_input_tokens": 135710,
+  "output_tokens": 2678,
+  "output_tokens_details": {
+   "thinking_tokens": 501
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 12799,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1005,
+    "cache_read_input_tokens": 19382,
+    "cache_creation_input_tokens": 2582,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2582
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The helper process deadlocked on a mutex that was locked when it forked. Its own watchdog then aborted it with SIGABRT.\n\n**What the core shows**\n- The process is `/opt/fabd/fabd --role 10`. Thread 1 is `Watchdog` \u2192 `WatchdogExpired` (`app.cpp:70`) \u2192 `abort()`.\n- The main thread (LWP 2880) is stuck in `pthread_mutex_lock(&g_cfgLock)`. The call path is `ReadConfig` (`app.cpp:486`) \u2190 `SpawnHelper` (`app.cpp:498`) \u2190 `ServeHelpers` \u2190 `main`.\n- `g_cfgLock` is locked (`__lock=2`) with `__owner=2879`. The core has only two threads, LWP 2880 and 2881, so no thread in this process is 2879. The owner is a thread in the parent process that this process was forked from.\n- The disassembly of `SpawnHelper` shows what happens next. After `fork()`, the child calls `StartWatchdog()` and then `ReadConfig()` and then `_exit`. The parent calls `waitpid`.\n- `fork()` copies only the calling thread. If another thread in the parent held `g_cfgLock` at that moment, the child inherited the lock as locked. Nothing in the child can unlock it, so `ReadConfig` waits forever until the watchdog aborts the process.\n\nI couldn't see which thread in the parent held the lock, or the source (`/src/fabd/app.cpp` isn't present). The lock owner, the fork and the lock call all line up, so I'm confident in the deadlock itself. I didn't check whether `plugin.so` or `libvendor.so` takes `g_cfgLock`. Neither library appears in either thread's stack.\n\nRoot cause: `SpawnHelper` (`app.cpp:498`) calls `fork()` in a multithreaded process. The child then calls `ReadConfig`, which takes `g_cfgLock` (`app.cpp:486`). Another thread in the parent held that lock at fork time, so the child inherited it locked with no owner thread to release it. It deadlocked, and the watchdog aborted it.\n\nFix here: `SpawnHelper` and `ReadConfig` in `/src/fabd/app.cpp`. Read the config before `fork()`, in the parent, and pass it to the child. The child should not take `g_cfgLock` or do other non-async-signal-safe work after the fork. Alternatively, register `pthread_atfork` handlers that take `g_cfgLock` before the fork and release it in both the parent and the child. Better still, use `posix_spawn` or `fork`+`exec` for the helper.",
+ "error": null
+}

@@ -1,0 +1,67 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 25.1,
+ "tool_calls": 11,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case05/",
+  "core-file /tmp/cases/case05/core",
+  "set solib-search-path /tmp/cases/case05",
+  "thread apply all bt 8",
+  "print g_logLock",
+  "thread 2",
+  "bt -full 30"
+ ],
+ "turns": 12,
+ "cost_usd": 0.1330904,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 25732,
+  "cache_read_input_tokens": 131764,
+  "output_tokens": 1695,
+  "output_tokens_details": {
+   "thinking_tokens": 95
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25732,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 597,
+    "cache_read_input_tokens": 32412,
+    "cache_creation_input_tokens": 2488,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2488
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "**Root cause:** The main thread deadlocked itself on `g_logLock`, and the watchdog then aborted the process.\n\n- Thread 2 is the main thread. It was inside `LogWrite(\"rotating logs\")` (`app.cpp:233`, called from `ServeLogs`, `app.cpp:254`). That call holds `g_logLock` and was in `usleep(500ms)`.\n- While it slept, a reload signal arrived. The handler `OnReload` ran on the same thread and called `LogWrite(\"reload requested\")`. That call tried to take `g_logLock` at `app.cpp:229`.\n- The core shows `g_logLock.__owner = 2897`, which is the main thread's own LWP. The handler was waiting on a lock its own interrupted code held, so it could never continue.\n- Thread 1 is the `Watchdog` thread (`app.cpp:70-76`). It noticed the main thread was no longer making progress and called `abort()`, which gives the SIGABRT in the core.\n- The other threads are idle: the pool workers wait on a condition variable, the stats pollers sleep, and the control reader blocks on `read`. `libvendor.so` is not involved in the hang.\n\n**Fix here:** `/src/fabd/app.cpp`, in `OnReload` and `LogWrite` (about lines 225-235, plus the `OnReload` handler registered in `ServeLogs` near line 254).\n\n1. Don't call `LogWrite` or take a mutex in the signal handler. Have the handler only set a `volatile sig_atomic_t` flag or write to a self-pipe. Let the main loop log \"reload requested\" outside the signal handler.\n2. Don't `usleep` while holding `g_logLock` in `LogWrite` (line 233). Release the lock before sleeping.",
+ "error": null
+}

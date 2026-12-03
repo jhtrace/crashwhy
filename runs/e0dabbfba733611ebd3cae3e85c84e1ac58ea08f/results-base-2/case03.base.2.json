@@ -1,0 +1,79 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 37.2,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case03/core",
+  "set solib-search-path /tmp/cases/case03",
+  "info sharedlibrary",
+  "bt 15",
+  "info proc mappings",
+  "list app.cpp:270,335",
+  "frame 1",
+  "info locals",
+  "disassemble RunTimers",
+  "info symbol 0x7fd4742cc160",
+  "x/24gx &g_timers",
+  "info functions Plugin|Timer|plugin",
+  "thread apply all bt 6"
+ ],
+ "turns": 18,
+ "cost_usd": 0.1560651,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 28669,
+  "cache_read_input_tokens": 144291,
+  "output_tokens": 2692,
+  "output_tokens_details": {
+   "thinking_tokens": 329
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 28669,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 873,
+    "cache_read_input_tokens": 23457,
+    "cache_creation_input_tokens": 14377,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 14377
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call into code that no longer exists. A timer callback in `plugin.so` was still registered after the plugin was unloaded.\n\n**Evidence**\n- The crash is a SIGSEGV in thread 1, the timer thread (`ServePlugins` lambda \u2192 `RunTimers`, `app.cpp:296/328`). The faulting PC is `0x7fd4742cc160` and `info symbol` finds nothing there.\n- `RunTimers` called `*%rbp` on timer slot `g_timers[1]`. That slot holds `fn=0x7fd4742cc160`, `ctx=0x55cb7d93bd60` and `name=0x7fd4742cd000`.\n- In the core's memory map, `0x7fd4742cc000` falls in an empty gap. The gap lies between `libgcc_s` and `libvendor.so` (`0x7fd4742d0000`). No `plugin.so` mapping exists in the core. Its code and its name string (`0x7fd4742cd000`, probably in its `.rodata`) were both unmapped, so the plugin was `dlclose`d.\n- The `g_timers` entry was never removed. `RunTimers` copies `fn` and `ctx` under `g_timerLock`, releases the lock, and then calls `fn` unprotected.\n- `libvendor.so` is still mapped and is not involved.\n\n**What to fix**\nUnregister the plugin's timers, under `g_timerLock`, before `dlclose`. Also stop `RunTimers` from calling a callback while the plugin is being unloaded. For example, hold a lock or reference count across the call, or have unload wait for in-flight callbacks.\n\nRoot cause: `plugin.so` was `dlclose`d while its timer callback (`g_timers[1].fn=0x7fd4742cc160`) was still registered in fabd's timer table. `RunTimers` then called that address, which is no longer mapped, and crashed.\nFix here: `fabd` `app.cpp`, in the plugin unload path in `ServePlugins` and the `RunTimers` area (around lines 296\u2013334). Remove the plugin's `g_timers` entries under `g_timerLock` before `dlclose`, and make `RunTimers` safe against unload during a callback. Have `plugin.so` cancel its timers in its shutdown hook.",
+ "error": null
+}

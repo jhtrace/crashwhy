@@ -1,0 +1,61 @@
+{
+ "case": "case08",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 19.8,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "list app.cpp:85,125",
+  "disassemble /s SendHello",
+  "info symbol 0x7f90c0000b70",
+  "disassemble /s BuildFrame",
+  "disassemble /s TrimCache"
+ ],
+ "turns": 8,
+ "cost_usd": 0.0625426,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 9798,
+  "cache_read_input_tokens": 86426,
+  "output_tokens": 1468,
+  "output_tokens_details": {
+   "thinking_tokens": 112
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 9798,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 744,
+    "cache_read_input_tokens": 17116,
+    "cache_creation_input_tokens": 1849,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1849
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've read the disassembly of `SendHello`, `BuildFrame` and `TrimCache`. That's enough to confirm the cause, so here is the write-up.\n\n**What happened**\n- Thread 1 aborted in `free()` with \"free(): invalid size\". The call came from `TrimCache` (app.cpp:120), which frees entries from `g_cache`.\n- The chunk header of the block being freed holds ASCII text (0x6b6f206e6f3d is \"=on ok\"). So something overran the neighbouring block and wrote over the header.\n- The overrun text is `g_banner`, \"FABNET/2.1 route=EU-WEST-3 \u2026 tls=on ok\". It is 79 bytes with its NUL.\n- `SendHello` (app.cpp:106) passes `g_banner` to `BuildFrame(g_frames[i], g_banner)`.\n- `BuildFrame` (app.cpp:99-102) is a plain byte-by-byte copy that stops at the NUL. It takes no destination size.\n- The `g_frames[i]` buffer is only 0x48 (72) bytes. The copy writes past its end and wipes the next chunk's header.\n- glibc only checks that header when the chunk is freed, so the crash shows up later in `TrimCache`, in a different place from the bug.\n\nI didn't find a fault in `plugin.so`. It isn't loaded in this core. `libvendor.so` isn't involved either, because the copy and the frees are all in `fabd`.\n\nRoot cause: `BuildFrame` copies the 79-byte `g_banner` into a 72-byte `g_frames[i]` buffer with an unbounded copy that never checks the destination size. It overruns the buffer and overwrites the next heap chunk's header, and glibc aborts later when `TrimCache` frees that chunk.\n\nFix here: `BuildFrame` (app.cpp:99-102) and its caller `SendHello` (app.cpp:106). Pass the destination size and truncate to it, or allocate the frame buffers large enough for the banner (at least 80 bytes).",
+ "error": null
+}

@@ -1,0 +1,105 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 64.2,
+ "tool_calls": 31,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "frame 9",
+  "x/24gx 0x7f90c0000bc0-32",
+  "x/6s 0x7f90c0000b00",
+  "thread apply all bt 8",
+  "disassemble /s TrimCache",
+  "x/12s 0x7f90c0000b30",
+  "info sharedlibrary",
+  "x/8gx 0x55c696fb94c0",
+  "x/48gx 0x7f90c0000ab0",
+  "info symbol 0x00007f90dd836060",
+  "info functions",
+  "x/s 0x7f90c0000b70",
+  "info functions -n vendor",
+  "find /b 0x55c696fb3000, +0x10000, 'F','A','B','N','E','T','/'",
+  "info line *0x55c696fb4cd7",
+  "disassemble /s ServeHello",
+  "info scope ServeHello",
+  "disassemble /s 0x55c696fb3f00,0x55c696fb4090",
+  "disassemble '_ZNSt6thread11_State_implINS_8_InvokerISt5tupleIJZL10ServeHellovEUlvE_EEEEE6_M_runEv'",
+  "disassemble 0x55c696fb4f10,0x55c696fb4f80",
+  "print g_frameSize",
+  "x/8gx &g_frames",
+  "disassemble 0x55c696fb4ef0,0x55c696fb4f10"
+ ],
+ "turns": 32,
+ "cost_usd": 0.34264949999999994,
+ "usage": {
+  "input_tokens": 36,
+  "cache_creation_input_tokens": 58223,
+  "cache_read_input_tokens": 550255,
+  "output_tokens": 5466,
+  "output_tokens_details": {
+   "thinking_tokens": 1502
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 58223,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 991,
+    "cache_read_input_tokens": 66522,
+    "cache_creation_input_tokens": 866,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 866
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap overflow in our own code, `fabd`. It is not caused by `plugin.so` or the vendor library.\n\n**What the core shows**\n- Thread 1 aborted in `free()` with \"free(): invalid size\". The call came from `TrimCache()` at `app.cpp:120`, which was freeing `g_cache[0]` (`0x7f90c0000bc0`).\n- The malloc chunk header just before that block should hold a size. It holds ASCII text instead: `\u2026node=fab-07 tls=on ok`.\n- That text is the tail of `g_banner`: `\"FABNET/2.1 route=EU-WEST-3 stats=on build=2026.11.30-rc4 node=fab-07 tls=on ok\"`. It is 78 characters plus a NUL, so 79 bytes.\n- The banner sits at `0x7f90c0000b70`. That is `g_frames[0]`, a buffer from `malloc(g_frameSize)` where `g_frameSize` is 64.\n- `g_cache[0]` is the next heap block, a `malloc(0x40)` allocated right after `g_frames[0]`. The banner overran `g_frames[0]` and overwrote its size field.\n\n**How it happens**\n- The `ServeHello` thread allocates 4 frames of 64 bytes each.\n- It then calls `FillCache(i)` for each frame, which allocates a 64-byte cache block right after it.\n- `SendHello(i)` calls `BuildFrame(g_frames[i], g_banner)`. `BuildFrame` is an unbounded byte-by-byte copy up to the NUL, with no length check.\n- The 79-byte banner is longer than the 64-byte frame, so it writes about 15 bytes past the end. That corrupts the next chunk's header.\n- `TrimCache()` then frees the damaged chunk and glibc aborts.\n\nAll the other threads are idle in the pool, in `StatsPoller` or in `ControlReader`, so they are not involved.\n\nRoot cause: `BuildFrame()` copies `g_banner` (79 bytes) into 64-byte `g_frames[]` buffers with no bounds check. This overflows into the next heap chunk's header, and `TrimCache()` aborts on the later `free()`.\n\nFix here: `BuildFrame` and `SendHello` in `fabd/app.cpp`. Pass the buffer size and use a bounded copy such as `snprintf` or `strlcpy`. Also size `g_frameSize` to at least `strlen(g_banner)+1`, or use `std::string`.",
+ "error": null
+}

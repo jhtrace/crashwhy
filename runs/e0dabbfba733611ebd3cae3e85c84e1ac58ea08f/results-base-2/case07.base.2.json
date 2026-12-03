@@ -1,0 +1,93 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 39.5,
+ "tool_calls": 24,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file core",
+  "set solib-search-path /tmp/cases/case07",
+  "info sharedlibrary",
+  "bt 15",
+  "x/12i vendor_checksum",
+  "info registers",
+  "frame 1",
+  "disassemble PumpRing",
+  "info proc mappings",
+  "x/4gx *(long*)&g_ring",
+  "info symbol 0x562b8b585000",
+  "info symbol 0x562b8b583960",
+  "x/8gx 0x562b97124e20",
+  "info types Ring",
+  "list ServeRing",
+  "ptype Ring",
+  "disassemble ServeRing",
+  "info functions Ring",
+  "disassemble ResetRing",
+  "disassemble MapRing"
+ ],
+ "turns": 25,
+ "cost_usd": 0.1293495,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 17814,
+  "cache_read_input_tokens": 238275,
+  "output_tokens": 3421,
+  "output_tokens_details": {
+   "thinking_tokens": 343
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 17814,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 833,
+    "cache_read_input_tokens": 25489,
+    "cache_creation_input_tokens": 1490,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1490
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free of the global `g_ring`. `PumpRing` in fabd reads the ring after `ResetRing` has freed it.\n\n**Evidence**\n- Thread 1 died with SIGSEGV inside `vendor_checksum`, in the third-party `libvendor.so`. The call came from `PumpRing()` at `app.cpp:167`.\n- The checksum loop was reading one byte at a time (`movzbl (%rdi)`). `rdi` was `0x562b8b585000`, the first address past fabd's mapped data, so the read faulted there.\n- `PumpRing` passes `g_ring->data` and `g_ring->len` straight to `vendor_checksum`. At the crash, `g_ring` pointed to `0x562b97124e30`, and that memory held junk:\n  - `data` was `0x562b8b583960`, which is a vtable pointer for `std::thread::_State_impl<... ServeRing()::{lambda()#3}>`.\n  - `len` was `0xf6b4c1d764b387cd`, a garbage value.\n  - The heap chunk header was `0x21`, the size of a 0x18-byte `Ring` allocation. That memory had been freed and reused as a `std::thread` state object.\n- The checksum loop therefore started at the vtable address and ran for a huge length until it hit the unmapped page.\n- `ResetRing` (`app.cpp:157`) calls `free(g_ring->data)` and then `free(g_ring)`. It does not set `g_ring` to null and takes no lock. `PumpRing` runs on another thread and has no check that the ring is still valid, so it keeps using the freed pointer.\n- `vendor_checksum` itself behaves as designed. It trusts the pointer and length it is given.\n\nRoot cause: `ResetRing` frees `g_ring` and its buffer while `PumpRing` on another thread still uses the global. The freed `Ring` was reused by a `std::thread` state object, so `PumpRing` passed a garbage pointer and length to `vendor_checksum`, which read past the end of mapped memory.\n\nFix here: in fabd's `app.cpp` (`ResetRing` at line 157 and `PumpRing` at line 165), guard `g_ring` with a mutex or `shared_ptr` so `ResetRing` cannot free it while `PumpRing` is using it. `PumpRing` should also copy `data` and `len` under that lock, and `ResetRing` should null `g_ring` after freeing it.",
+ "error": null
+}
