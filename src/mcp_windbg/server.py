@@ -31,6 +31,9 @@ from .server_api import (
     OpenCoreDump,
     RunGdbCommand,
     CloseGdbSession,
+    OpenVmcore,
+    RunDrgnCommand,
+    CloseVmcoreSession,
     CloseCdbSession,
     CloseKdSession,
     SendCtrlBreak,
@@ -536,6 +539,19 @@ def _create_server(
             if name == "open_core_dump":
                 return await _run_open_handler(_handle_open_core_dump, name, arguments, call_id, timeout)
 
+            if name == "open_vmcore":
+                return await _run_open_handler(_handle_open_vmcore, name, arguments, call_id, timeout)
+
+            if name == "run_drgn_command":
+                return filter_tool_content(name, await _run_debugger_handler(_handle_run_drgn_command,
+                    RunDrgnCommand(**arguments), timeout
+                ), call_id)
+
+            if name == "close_vmcore_session":
+                return filter_tool_content(name, await _run_debugger_handler(
+                    _handle_close, CloseVmcoreSession(**arguments).session_id, "drgn"
+                ), call_id)
+
             if name == "run_gdb_command":
                 return filter_tool_content(name, await _run_debugger_handler(_handle_run_gdb_command,
                     RunGdbCommand(**arguments), timeout
@@ -813,6 +829,39 @@ def _create_server(
             results.append(f"### Triage\nThe triage failed: {e}. Run `triage_threads` to retry.\n\n")
         return [TextContent(type="text", text="".join(results))]
 
+    def _handle_open_vmcore(arguments, server_timeout, *, cleanup):
+        args = OpenVmcore(**arguments)
+        try:
+            from .vmcore_triage import VmcoreSession
+        except ImportError as e:
+            raise MCPError(INTERNAL_ERROR, "Kernel dumps need drgn, which installs on Linux only "
+                           f"(pip install drgn; on Windows run the server in WSL): {e}")
+        try:
+            session = VmcoreSession(args.vmcore_path, args.vmlinux_path, args.module_paths)
+        except Exception as e:
+            raise MCPError(INTERNAL_ERROR, f"Failed to open the kernel dump: {e}")
+        session_id = _register_session(session, "drgn", f"vmcore {args.vmcore_path}", cleanup=cleanup)
+        results = [_session_header(session_id, "drgn", f"kernel dump {args.vmcore_path}")]
+        results.append("Kernel image: %s\nModules: %s\n\n" % (
+            session.vmlinux or "not found next to the dump (searched the standard locations)",
+            ", ".join(os.path.basename(k) for k in session.kos) or "none next to the dump"))
+        try:
+            report = session.triage()
+            results.append(report.replace("## Kernel crash triage:", "### Triage:", 1) + "\n\n")
+            results.append(
+                "### Next\nStart from the triage above: it reads the stacks, the locks, the slab "
+                "objects and the code of your modules, and names the source lines to check. "
+                "`run_drgn_command` runs drgn Python against the dump; `triage_threads` runs the "
+                "triage again.\n")
+        except Exception as e:
+            results.append(f"### Triage\nThe triage failed: {e}. Run `triage_threads` to retry.\n\n")
+        return [TextContent(type="text", text="".join(results))]
+
+    def _handle_run_drgn_command(args, server_timeout) -> list[TextContent]:
+        session = _require_session(args.session_id, "drgn")
+        output = session.run(args.code)
+        return [TextContent(type="text", text=f"Code:\n```python\n{args.code}\n```\n\nOutput:\n```\n{output}\n```")]
+
     def _handle_run_gdb_command(args, server_timeout) -> list[TextContent]:
         session = _require_session(args.session_id, "gdb")
         effective = _effective_timeout(args.timeout_seconds, CORE_COMMAND_TIMEOUT, server_timeout)
@@ -838,6 +887,9 @@ def _create_server(
 
     def _handle_triage_threads(args: TriageThreads, server_timeout) -> list[TextContent]:
         kind = _sessions.get(args.session_id, {}).get("kind", "cdb")
+        if kind == "drgn":
+            session = _require_session(args.session_id, "drgn")
+            return [TextContent(type="text", text=session.triage())]
         if kind == "gdb":
             session = _require_session(args.session_id, "gdb")
             effective = _effective_timeout(args.timeout_seconds, CORE_OPEN_TIMEOUT, server_timeout)
@@ -932,7 +984,7 @@ def _create_server(
 
     def _session_header(session_id: str, kind: str, what: str) -> str:
         run_tool = f"run_{kind}_command"
-        close_tool = f"close_{kind}_session"
+        close_tool = "close_vmcore_session" if kind == "drgn" else f"close_{kind}_session"
         return (
             f"session_id: {session_id}\n\n"
             f"Opened {kind} session for {what}. Use session_id `{session_id}` with "

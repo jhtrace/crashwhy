@@ -1,0 +1,1590 @@
+"""Triage of a Linux kernel crash dump (vmcore), on drgn.
+
+The kernel tells us *where* it stopped (the oops, the soft lockup, the hung task). This module
+works out *why*: it reads the dump through drgn and the code of the modules that are ours (the
+.ko files with debug info next to the dump) through ``objdump -dr``, whose relocations name
+every global and function an instruction refers to. From those two it answers the questions a
+person would ask next:
+
+- a bad pointer: where it was loaded from, who cleared or freed it, what text it holds and
+  which code writes that text;
+- a jump into nowhere: a direct call whose offset is one bit off (and our code that writes
+  into code), or a function pointer into a module that has been unloaded, and the module that
+  registered it without unregistering;
+- a hang: the spin locks and mutexes each stuck task waits for, who holds them, cycles
+  (deadlocks), owners that have exited (and the path that returns without unlocking).
+
+The result is Markdown: the most likely cause first, then the evidence, then the stacks.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import struct
+import subprocess
+from typing import Dict, List, Optional, Tuple
+
+import drgn
+from drgn import FaultError, Object
+from drgn.helpers.linux.cpumask import for_each_possible_cpu
+from drgn.helpers.linux.locking import mutex_owner
+from drgn.helpers.linux.pid import for_each_task
+from drgn.helpers.linux.printk import get_dmesg
+from drgn.helpers.linux.sched import cpu_curr, task_state_to_char
+
+try:
+    from drgn.helpers.linux.slab import slab_object_info
+except ImportError:  # pragma: no cover - very old drgn
+    slab_object_info = None
+
+MAX_TASK_FRAMES = 14
+LOCK_FUNCS_SPIN = ("_raw_spin_lock", "_raw_spin_lock_irq", "_raw_spin_lock_irqsave",
+                   "_raw_spin_lock_bh", "queued_spin_lock_slowpath")
+UNLOCK_FUNCS_SPIN = ("_raw_spin_unlock", "_raw_spin_unlock_irq", "_raw_spin_unlock_irqrestore",
+                     "_raw_spin_unlock_bh")
+MUTEX_LOCK = ("mutex_lock", "mutex_lock_interruptible", "mutex_lock_killable", "mutex_lock_nested")
+MUTEX_UNLOCK = ("mutex_unlock",)
+FREE_FUNCS = ("kfree", "kvfree", "kmem_cache_free", "vfree", "kfree_sensitive")
+
+
+def _hex(v):
+    return "0x%x" % v
+
+
+def _printable(b):
+    return all(32 <= c < 127 for c in b)
+
+
+# ---------------------------------------------------------------------------- static code
+
+class Insn:
+    __slots__ = ("off", "end", "mnem", "ops", "relocs", "target", "func")
+
+    def __init__(self, func, off, mnem, ops):
+        self.func = func
+        self.off = off
+        self.end = off
+        self.mnem = mnem
+        self.ops = ops
+        self.relocs: List[Tuple[int, str, str]] = []  # (offset, type, symbol+addend)
+        self.target = None  # local jump/call target offset inside the section
+
+    @property
+    def sym(self):
+        """The symbol the instruction refers to, without the addend."""
+        if not self.relocs:
+            return None
+        return re.split(r"[+-]0x", self.relocs[0][2])[0]
+
+    @property
+    def addend(self):
+        if not self.relocs:
+            return 0
+        m = re.search(r"([+-])0x([0-9a-f]+)$", self.relocs[0][2])
+        return (int(m.group(2), 16) * (1 if m.group(1) == "+" else -1)) if m else 0
+
+    def is_call(self):
+        return self.mnem.startswith("call")
+
+    def callee(self):
+        """Name of the function a call (or tail jump) goes to."""
+        if self.is_call() or self.mnem == "jmp":
+            if self.sym and self.relocs[0][1] in ("R_X86_64_PLT32", "R_X86_64_PC32"):
+                return self.sym
+            if self.target is not None and self.func.module:
+                f = self.func.module.function_at(self.func.section, self.target)
+                if f and f.start == self.target and f is not self.func:
+                    return f.name
+        return None
+
+    def dest(self):
+        return self.ops.split(",", 1)[0].strip()
+
+    def src(self):
+        parts = self.ops.split(",", 1)
+        return parts[1].strip() if len(parts) > 1 else ""
+
+
+class Function:
+    def __init__(self, module, section, name, start):
+        self.module = module
+        self.section = section
+        self.name = name
+        self.start = start
+        self.end = start
+        self.insns: List[Insn] = []
+
+    def index_of(self, off):
+        for i, x in enumerate(self.insns):
+            if x.off <= off < x.end or x.off == off:
+                return i
+        return None
+
+
+INSN_RE = re.compile(r"^\s*([0-9a-f]+):\s+(.*)$")
+RELOC_RE = re.compile(r"^\s*([0-9a-f]+):\s+(R_X86_64_\w+)\s+(\S+)")
+FUNC_RE = re.compile(r"^([0-9a-f]+) <([^>]+)>:$")
+SECTION_RE = re.compile(r"^Disassembly of section (\S+):")
+LOCAL_TARGET = re.compile(r"^([0-9a-f]+) <([^>+]+)(?:\+0x[0-9a-f]+)?>$")
+
+
+class KoFile:
+    """One of our .ko files: its functions (from objdump -dr) and its sections' bytes."""
+
+    def __init__(self, path):
+        self.path = path
+        self.name = os.path.basename(path)[:-3].replace("-", "_")
+        self.functions: Dict[str, Function] = {}
+        self.by_section: Dict[str, List[Function]] = {}
+        self.sections: Dict[str, bytes] = {}
+        self.symbols: List[Tuple[str, str, int, int]] = []  # (name, section, value, size)
+        self._read_elf()
+        self._disassemble()
+
+    def _read_elf(self):
+        with open(self.path, "rb") as f:
+            data = f.read()
+        if data[:4] != b"\x7fELF" or data[4] != 2:
+            return
+        shoff, = struct.unpack_from("<Q", data, 0x28)
+        shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 0x3A)
+        heads = []
+        for i in range(shnum):
+            name, typ, _flags, _addr, off, size, link = struct.unpack_from(
+                "<IIQQQQI", data, shoff + i * shentsize)
+            heads.append((name, typ, off, size, link))
+        strtab = heads[shstrndx]
+        names = []
+        for name, typ, off, size, link in heads:
+            end = data.index(b"\0", strtab[2] + name)
+            names.append(data[strtab[2] + name:end].decode("ascii", "replace"))
+        for i, (name, typ, off, size, link) in enumerate(heads):
+            if typ != 8:  # not NOBITS
+                self.sections[names[i]] = data[off:off + size]
+            if typ == 2:  # SYMTAB
+                str_off = heads[link][2]
+                for k in range(size // 24):
+                    st_name, st_info, _o, st_shndx, st_value, st_size = struct.unpack_from(
+                        "<IBBHQQ", data, off + k * 24)
+                    if not st_name or st_shndx == 0 or st_shndx >= len(names):
+                        continue
+                    end = data.index(b"\0", str_off + st_name)
+                    sname = data[str_off + st_name:end].decode("ascii", "replace")
+                    self.symbols.append((sname, names[st_shndx], st_value, st_size))
+
+    def has_debug_info(self):
+        return ".debug_info" in self.sections
+
+    def _disassemble(self):
+        try:
+            text = subprocess.run(["objdump", "-dr", "-M", "intel", "--no-show-raw-insn", self.path],
+                                  capture_output=True, text=True, timeout=120).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return
+        section = None
+        func = None
+        last = None
+        for line in text.splitlines():
+            m = SECTION_RE.match(line)
+            if m:
+                section = m.group(1)
+                func = None
+                continue
+            m = FUNC_RE.match(line)
+            if m:
+                func = Function(self, section, m.group(2), int(m.group(1), 16))
+                if not func.name.startswith("__pfx_"):
+                    self.functions.setdefault(func.name, func)
+                self.by_section.setdefault(section, []).append(func)
+                last = None
+                continue
+            if func is None:
+                continue
+            m = RELOC_RE.match(line)
+            if m and last is not None:
+                last.relocs.append((int(m.group(1), 16), m.group(2), m.group(3)))
+                continue
+            m = INSN_RE.match(line)
+            if m:
+                body = m.group(2).strip()
+                parts = body.split(None, 1)
+                mnem = parts[0] if parts else ""
+                if mnem in ("lock", "rep", "repz", "repnz", "notrack", "bnd", "cs", "ds") and len(parts) > 1:
+                    more = parts[1].split(None, 1)
+                    mnem = more[0]
+                    parts = [mnem] + more[1:]
+                ops = parts[1] if len(parts) > 1 else ""
+                ops = re.sub(r"\s+#.*$", "", ops)
+                insn = Insn(func, int(m.group(1), 16), mnem, ops)
+                if last is not None:
+                    last.end = insn.off
+                if mnem.startswith(("j", "call")):
+                    t = LOCAL_TARGET.match(ops.strip())
+                    if t:
+                        insn.target = int(t.group(1), 16)
+                func.insns.append(insn)
+                last = insn
+        for funcs in self.by_section.values():
+            funcs.sort(key=lambda f: f.start)
+            for i, f in enumerate(funcs):
+                f.end = funcs[i + 1].start if i + 1 < len(funcs) else (f.insns[-1].off + 16 if f.insns else f.start)
+                if f.insns and f.insns[-1].end == f.insns[-1].off:
+                    f.insns[-1].end = f.end
+        self._resolve_section_relocs()
+        # module_init()/module_exit() make init_module/cleanup_module aliases: use the real name.
+        for f in list(self.functions.values()):
+            if f.name in ("init_module", "cleanup_module"):
+                for sname, sec, value, size in self.symbols:
+                    if sec == f.section and value == f.start and sname not in (f.name,) \
+                            and not sname.startswith(("__", ".")):
+                        f.name = sname
+                        self.functions[sname] = f
+                        break
+
+    def _resolve_section_relocs(self):
+        """Relocations against a section (static variables, string literals) name the section
+        and an addend; turn them into the symbol they point into, with the real offset."""
+        by_sec: Dict[str, List[Tuple[int, int, str]]] = {}
+        for name, sec, value, size in self.symbols:
+            if name and not name.startswith((".", "__UNIQUE_ID", "__func__")):
+                by_sec.setdefault(sec, []).append((value, size, name))
+        for f in self.functions.values():
+            for insn in f.insns:
+                fixed = []
+                for p, typ, text in insn.relocs:
+                    m = re.match(r"^(\.[\w.]+)(?:([+-])0x([0-9a-f]+))?$", text)
+                    if not m:
+                        fixed.append((p, typ, text))
+                        continue
+                    sec = m.group(1)
+                    add = int(m.group(3), 16) * (-1 if m.group(2) == "-" else 1) if m.group(3) else 0
+                    off = add + (insn.end - p if typ in ("R_X86_64_PC32", "R_X86_64_PLT32") else 0)
+                    name = None
+                    for value, size, sname in by_sec.get(sec, []):
+                        if value <= off < value + max(size, 1):
+                            name = sname
+                            off -= value
+                            break
+                    if name:
+                        fixed.append((p, typ, name + ("+0x%x" % off if off else "")))
+                    else:
+                        fixed.append((p, typ, "%s+0x%x" % (sec, off)))
+                insn.relocs = fixed
+
+    def function_at(self, section, off):
+        for f in self.by_section.get(section, []):
+            if f.start <= off < f.end:
+                return f
+        return None
+
+    def all_insns(self):
+        for f in self.functions.values():
+            for i in f.insns:
+                yield f, i
+
+    def string_at(self, section, off, limit=120):
+        data = self.sections.get(section, b"")
+        end = data.find(b"\0", off, off + limit)
+        if off >= len(data):
+            return None
+        raw = data[off:end if end >= 0 else off + limit]
+        return raw.decode("latin-1") if raw and _printable(raw) else None
+
+    def find_text(self, needle: bytes):
+        """Where in this file's read-only data a byte string occurs: (section, offset, symbol)."""
+        out = []
+        for name, data in self.sections.items():
+            if not name.startswith(".rodata") and name not in (".data",):
+                continue
+            pos = data.find(needle)
+            while pos >= 0:
+                sym = None
+                for sname, ssec, value, size in self.symbols:
+                    if ssec == name and value <= pos < value + max(size, 1) and not sname.startswith("."):
+                        sym = sname
+                        break
+                start = data.rfind(b"\0", 0, pos) + 1
+                out.append((name, start, sym))
+                pos = data.find(needle, pos + 1)
+        return out
+
+
+# ---------------------------------------------------------------------------- the triage
+
+class Report:
+    def __init__(self):
+        self.causes: List[str] = []
+        self.notes: List[str] = []
+
+    def cause(self, text):
+        if text not in self.causes:
+            self.causes.append(text)
+
+
+class Triage:
+    def __init__(self, prog: drgn.Program, ours: List[KoFile], folder: str, others=None):
+        self.prog = prog
+        self.others = {k.name: k for k in (others or [])}
+        self.ours = ours
+        self.ours_by_name = {k.name: k for k in ours}
+        self.folder = folder
+        self.report = Report()
+        self.dmesg = ""
+        self.flagged: Dict[int, str] = {}
+        self.focus: List[Tuple[object, str]] = []  # tasks worth a look: (task, why)
+
+    # ----- small helpers
+
+    def sym(self, addr):
+        try:
+            s = self.prog.symbol(addr)
+            return s
+        except LookupError:
+            return None
+
+    def module_symbol(self, addr):
+        """Name of a function in a loaded module that has no debug info, from the symbol table
+        of its .ko file next to the dump (drgn does not know those symbols)."""
+        mod = self.module_of(addr)
+        ko = self.others.get(mod) if mod else None
+        if ko is None:
+            return None
+        try:
+            from drgn.helpers.linux.module import find_module
+            m = find_module(self.prog, mod)
+            base = m.mem[0].base.value_()  # MOD_TEXT
+        except Exception:
+            return None
+        for name, sec, value, size in ko.symbols:
+            if sec == ".text" and base + value <= addr < base + value + max(size, 1) and not name.startswith("."):
+                return name, addr - base - value
+        return None
+
+    def name_of(self, addr):
+        s = self.sym(addr)
+        if s is None:
+            return _hex(addr)
+        off = addr - s.address
+        return s.name + ("+0x%x" % off if off else "")
+
+    def module_of(self, addr):
+        try:
+            m = self.prog.module(addr)
+            return m.name
+        except (LookupError, AttributeError):
+            return None
+
+    def line(self, addr):
+        try:
+            loc = list(self.prog.source_location(addr))
+        except (LookupError, AttributeError, ValueError, TypeError):
+            return None
+        best = None
+        for frame in loc:
+            path = frame.filename or ""
+            if best is None:
+                best = frame
+            if not path.endswith(".h") and "/include/" not in path:
+                best = frame
+                break
+        return "%s:%d" % (os.path.basename(best.filename or "?"), best.line) if best else None
+
+    def read(self, addr, size):
+        try:
+            return self.prog.read(addr, size)
+        except FaultError:
+            return None
+
+    def u64(self, addr):
+        try:
+            return self.prog.read_u64(addr)
+        except FaultError:
+            return None
+
+    def mapped(self, addr):
+        return self.read(addr, 1) is not None
+
+    def func_of(self, addr):
+        """(KoFile, Function, offset in function) for an address in one of our modules."""
+        s = self.sym(addr)
+        mod = self.module_of(addr)
+        if s is None or mod not in self.ours_by_name:
+            return None
+        ko = self.ours_by_name[mod]
+        f = ko.functions.get(s.name)
+        if f is None:
+            return None
+        return ko, f, f.start + (addr - s.address)
+
+    def func_addr(self, name):
+        try:
+            return self.prog.symbol(name).address
+        except LookupError:
+            return None
+
+    def where(self, ko, f, insn=None):
+        addr = self.func_addr(f.name)
+        line = None
+        if addr is not None:
+            line = self.line(addr + ((insn.off if insn else f.start) - f.start))
+        return "`%s` (%s)" % (f.name, line) if line else "`%s`" % f.name
+
+    def is_ours_frame(self, frame):
+        try:
+            return self.module_of(frame.pc) in self.ours_by_name
+        except Exception:
+            return False
+
+    # ----- register tracing in our code
+
+    def arg_source(self, f: Function, idx: int, reg: str, depth=0):
+        """Where the value of ``reg`` at instruction ``idx`` comes from, walking back through
+        moves and lea. Returns (kind, symbol, offset) with kind 'global' (the value of a
+        global), 'addr' (the address of a global), 'field' (a field of what a global points
+        to), or None."""
+        if depth > 4:
+            return None
+        reg64 = _reg64(reg)
+        for back in range(idx - 1, max(-1, idx - 24), -1):
+            insn = f.insns[back]
+            if insn.is_call():
+                return None
+            dest = insn.dest()
+            if _reg64(dest) != reg64 or insn.mnem not in ("mov", "lea", "movzx", "movsx", "movsxd"):
+                continue
+            src = insn.src()
+            if insn.sym:
+                if insn.mnem == "lea" or not src.startswith(("QWORD PTR", "DWORD PTR", "BYTE PTR", "WORD PTR")):
+                    return ("addr", insn.sym, insn.addend if "rip" not in src else 0)
+                return ("global", insn.sym, 0)
+            m = re.match(r"(?:\w+ PTR )?\[(\w+)(?:\+0x([0-9a-f]+))?\]$", src)
+            if m:
+                inner = self.arg_source(f, back, m.group(1), depth + 1)
+                off = int(m.group(2), 16) if m.group(2) else 0
+                if inner and inner[0] == "global":
+                    kind = "field" if insn.mnem != "lea" else "fieldaddr"
+                    return (kind, inner[1], off)
+                if inner and inner[0] == "addr":
+                    return ("global", inner[1], off)
+                return inner
+            if re.match(r"^\w+$", src):
+                return self.arg_source(f, back, src, depth + 1)
+            return None
+        return None
+
+    def calls_to(self, name):
+        out = []
+        for ko in self.ours:
+            for f, i in ko.all_insns():
+                if i.callee() == name:
+                    out.append((ko, f, i))
+        return out
+
+    def refs_to(self, sym):
+        out = []
+        for ko in self.ours:
+            for f, i in ko.all_insns():
+                if any(re.split(r"[+-]0x", r[2])[0] == sym for r in i.relocs):
+                    out.append((ko, f, i))
+        return out
+
+    def stores_to(self, sym, zero=None):
+        """Instructions that store to a global (zero=True: store 0; False: store non-zero)."""
+        out = []
+        for ko, f, i in self.refs_to(sym):
+            if i.mnem not in ("mov", "and", "or", "xor", "add", "sub", "inc", "dec"):
+                continue
+            if "rip" not in i.dest() and "PTR" not in i.dest():
+                continue
+            if not re.search(r"PTR \[rip", i.dest()) and "[rip" not in i.dest():
+                continue
+            is_zero = i.mnem == "mov" and i.src() in ("0x0", "0")
+            if zero is None or zero == is_zero:
+                out.append((ko, f, i))
+        # A register that was zeroed (xor eax,eax) and then stored.
+        if zero is not False:
+            for ko, f, i in self.refs_to(sym):
+                if i.mnem == "mov" and "[rip" in i.dest():
+                    idx = f.insns.index(i)
+                    r = _reg64(i.src())
+                    for back in range(idx - 1, max(-1, idx - 8), -1):
+                        b = f.insns[back]
+                        if b.mnem == "xor" and _reg64(b.dest()) == r and _reg64(b.src()) == r:
+                            out.append((ko, f, i))
+                            break
+                        if _reg64(b.dest()) == r:
+                            break
+        return out
+
+    def callers_text(self, name, limit=3):
+        hits = self.calls_to(name)
+        if not hits:
+            return ""
+        return " (called by %s)" % ", ".join(sorted({self.where(k, f, i) for k, f, i in hits[:limit]}))
+
+    def paths_without(self, f: Function, start_idx: int, stop):
+        """Exits of ``f`` reachable from ``start_idx`` without passing an instruction for which
+        ``stop`` is true: [(exit insn, the conditional branch taken on the way)]."""
+        by_off = {x.off: k for k, x in enumerate(f.insns)}
+        seen = set()
+        work = [(start_idx, None)]
+        exits = []
+        while work:
+            k, branch = work.pop()
+            while k is not None and k < len(f.insns) and k not in seen:
+                seen.add(k)
+                x = f.insns[k]
+                if stop(x):
+                    break
+                if x.mnem.startswith("ret") or (x.mnem == "jmp" and x.callee() and x.callee() != "__x86_return_thunk"
+                                                 and x.target is None):
+                    exits.append((x, branch))
+                    break
+                if x.mnem == "jmp" and x.sym == "__x86_return_thunk":
+                    exits.append((x, branch))
+                    break
+                if x.mnem == "jmp":
+                    if x.target is not None and x.target in by_off:
+                        k = by_off[x.target]
+                        continue
+                    break
+                if x.mnem.startswith("j") and x.target is not None:
+                    if x.target in by_off:
+                        work.append((by_off[x.target], x))
+                    k += 1
+                    branch = branch or x
+                    continue
+                if x.callee() in ("__stack_chk_fail", "BUG", "panic"):
+                    break
+                k += 1
+        return exits
+
+    # ----- dump-wide facts
+
+    def collect(self):
+        try:
+            self.dmesg = get_dmesg(self.prog).decode("utf-8", "replace")
+        except Exception:
+            self.dmesg = ""
+        self.oops = self.last_oops()
+        try:
+            self.release = self.prog["init_uts_ns"].name.release.string_().decode()
+        except Exception:
+            self.release = "?"
+        try:
+            self.crashed = self.prog.crashed_thread()
+        except Exception:
+            self.crashed = None
+        self.tasks = list(for_each_task(self.prog))
+
+    def last_oops(self):
+        lines = self.dmesg.splitlines()
+        start = None
+        for k, line in enumerate(lines):
+            if re.search(r"BUG: |general protection fault|Oops|INFO: task .* blocked for more than|"
+                         r"soft lockup|hard LOCKUP|Kernel panic - not syncing", line):
+                if start is None or "Kernel panic" not in line:
+                    start = k if start is None or "Kernel panic" in lines[start] or k > start + 60 else start
+        if start is None:
+            return ""
+        return "\n".join(lines[start:start + 80])
+
+    def panic_line(self):
+        for line in reversed(self.dmesg.splitlines()):
+            if "Kernel panic - not syncing" in line:
+                return line.split("]", 1)[-1].strip()
+        return None
+
+    def last_unloaded(self):
+        m = re.findall(r"\[last unloaded: ([\w-]+)\]", self.dmesg)
+        return m[-1].replace("-", "_") if m else None
+
+    # ----- run
+
+    def run(self):
+        self.collect()
+        text = self.oops
+        if re.search(r"soft lockup|hard LOCKUP", text) or re.search(r"softlockup|hardlockup", self.panic_line() or ""):
+            self.spin_hang()
+        elif re.search(r"blocked for more than", text) or "hung_task" in (self.panic_line() or ""):
+            self.mutex_hang()
+        else:
+            self.fault()
+            if not self.report.causes:
+                self.spin_hang(quiet=True)
+                self.mutex_hang(quiet=True)
+        return self.render()
+
+    # ----- faults
+
+    def fault_frames(self):
+        """The crashed thread's stack from the faulting instruction down (the exception and
+        panic frames above it are dropped)."""
+        if self.crashed is None:
+            return []
+        try:
+            frames = list(self.crashed.stack_trace())
+        except Exception:
+            return []
+        for k, f in enumerate(frames):
+            name = f.name or ""
+            if name.startswith(("asm_exc_", "asm_sysvec_", "asm_common_interrupt")) and k + 1 < len(frames):
+                return frames[k + 1:]
+        return frames
+
+    def fault(self):
+        frames = self.fault_frames()
+        if not frames:
+            return
+        head = re.search(r"(BUG: kernel NULL pointer dereference, address: (\w+)|"
+                         r"BUG: unable to handle page fault for address: (\w+)|"
+                         r"general protection fault, probably for non-canonical address (0x\w+)|"
+                         r"general protection fault|BUG: kernel paging request at (\w+))", self.oops)
+        addr = None
+        if head:
+            for g in head.groups()[1:]:
+                if g:
+                    addr = int(g, 16)
+                    break
+        f0 = frames[0]
+        try:
+            regs = f0.registers()
+        except Exception:
+            regs = {}
+        pc = f0.pc
+        self.fault_pc = pc
+        if self.sym(pc) is None and self.module_of(pc) is None:
+            self.jump_into_nowhere(pc, regs, frames)
+            return
+        if addr is not None and addr < 0x10000:
+            self.null_pointer(frames, addr)
+            return
+        if addr is not None and (addr >> 47) not in (0, 0x1FFFF):
+            self.text_pointer(frames, addr)
+            return
+        if addr is not None:
+            self.bad_pointer(frames, addr)
+
+    def first_ours(self, frames):
+        for k, f in enumerate(frames):
+            if self.is_ours_frame(f):
+                return k, f
+        return None, None
+
+    def call_before(self, ret_addr):
+        """Our call instruction that returns to ``ret_addr``: (ko, function, index)."""
+        hit = self.func_of(ret_addr - 1)
+        if not hit:
+            return None
+        ko, f, off = hit
+        ret_off = off + 1
+        for k, x in enumerate(f.insns):
+            if x.end == ret_off and (x.is_call() or x.mnem == "jmp"):
+                return ko, f, k
+        return None
+
+    def jump_into_nowhere(self, pc, regs, frames):
+        sp = regs.get("rsp")
+        ret = self.u64(sp) if sp else None
+        site = self.call_before(ret) if ret else None
+        if site is None:
+            self.report.cause("**Jump to an address that is not code:** the CPU was at %s, which is "
+                              "in no module and not in the kernel." % _hex(pc))
+            return
+        ko, f, k = site
+        call = f.insns[k]
+        caller = self.where(ko, f, call)
+        callee = call.callee()
+        if callee and not callee.startswith("__x86_indirect_thunk"):
+            self.flipped_call(ko, f, call, pc, ret, callee)
+            return
+        # An indirect call: the pointer came from somewhere in our data.
+        hits = self.find_value_in_our_data(pc)
+        where = ", ".join(hits[:3]) if hits else None
+        gone = self.last_unloaded()
+        text = ("**Call into code that is gone:** %s called %s through a function pointer, and "
+                "nothing is loaded there." % (caller, _hex(pc)))
+        if where:
+            text += " The pointer is stored in %s." % where
+        if gone:
+            text += " The kernel log names `%s` as the last module unloaded." % gone
+        owner = self.registering_module(hits, gone)
+        if owner:
+            text += " " + owner
+        else:
+            text += " The entry was left in place when the code it points to went away: remove it before unloading."
+        self.report.cause(text)
+
+    def find_value_in_our_data(self, value):
+        out = []
+        for ko in self.ours:
+            for sname, ssec, svalue, size in ko.symbols:
+                if ssec not in (".data", ".bss") or size < 8 or sname.startswith("."):
+                    continue
+                try:
+                    obj = self.prog.object(sname)
+                except (LookupError, KeyError):
+                    continue
+                if not obj.address_:
+                    continue
+                data = self.read(obj.address_, size)
+                if not data:
+                    continue
+                for off in range(0, size - 7, 8):
+                    if struct.unpack_from("<Q", data, off)[0] == value:
+                        out.append("`%s`" % _member_path(obj, off))
+        return out
+
+    def registering_module(self, hits, gone):
+        """For a table entry in fabnet that points into an unloaded module: the exported
+        register / unregister functions of the table, and which of our modules calls the
+        first without the second in its exit path."""
+        if not hits:
+            return None
+        table = hits[0].strip("`").split("[")[0].split(".")[0]
+        writers = set()
+        for ko, f, i in self.refs_to(table):
+            if f.name in ("init_module", "cleanup_module"):
+                continue
+            if i.mnem == "mov" and "PTR [" in i.dest():
+                writers.add(f.name)
+            elif i.mnem == "lea" and any(x.callee() in ("memset", "memcpy") for x in f.insns):
+                writers.add(f.name)
+        if not writers:
+            return None
+        regs, unregs = [], []
+        for name in sorted(writers):
+            f = None
+            for ko in self.ours:
+                f = ko.functions.get(name) or f
+            if f is None:
+                continue
+            calls = {i.callee() for i in f.insns}
+            stores_zero = "memset" in calls or any(
+                i.mnem == "mov" and "PTR [" in i.dest() and i.src() in ("0x0", "0") and i.sym and
+                i.sym.split("+")[0] == table for i in f.insns)
+            (unregs if stores_zero or "unregister" in name else regs).append(name)
+        parts = []
+        if regs:
+            parts.append("`%s` is filled by %s" % (table, ", ".join("`%s`" % r for r in regs)))
+        if unregs:
+            parts.append("emptied by %s" % ", ".join("`%s`" % u for u in unregs))
+        culprit = None
+        for ko in self.ours:
+            calls_reg = [(f, i) for f, i in ko.all_insns() if i.callee() in regs]
+            if not calls_reg:
+                continue
+            exit_fns = list({id(f): f for f in ko.functions.values()
+                             if f.section == ".exit.text" or f.name == "cleanup_module"}.values())
+            calls_unreg = any(i.callee() in unregs for f in exit_fns for i in f.insns)
+            if not calls_unreg and (gone is None or ko.name == gone):
+                f, i = calls_reg[0]
+                culprit = ("`%s` registers an entry in %s and its exit (%s) never calls %s, so the "
+                           "entry outlives the module. Unregister it in the module's exit function." % (
+                               ko.name, self.where(ko, f, i),
+                               ", ".join("`%s`" % e.name for e in exit_fns) or "no exit function",
+                               " / ".join("`%s`" % u for u in unregs) or "an unregister function"))
+        text = "; ".join(parts) + "." if parts else ""
+        return (text + " " + culprit) if culprit else (text or None)
+
+    def flipped_call(self, ko, f, call, pc, ret, callee):
+        intended = self.func_addr(callee)
+        mem = self.read(ret - 5, 5) or b""
+        text = ("**Jump into nowhere from a direct call:** %s calls `%s`, but the CPU went to %s." % (
+            self.where(ko, f, call), callee, _hex(pc)))
+        if intended is not None:
+            want = (intended - ret) & 0xFFFFFFFF
+            got = (pc - ret) & 0xFFFFFFFF
+            diff = want ^ got
+            if diff and diff & (diff - 1) == 0:
+                bit = diff.bit_length() - 1
+                text += (" `%s` is at %s; the call's 32-bit offset in memory is %s instead of %s, "
+                         "one bit (bit %d) different. The code in memory was changed after it was "
+                         "loaded: a memory error, or something writing over the module's code." % (
+                             callee, _hex(intended), _hex(got), _hex(want), bit))
+            else:
+                text += " `%s` is at %s; the call's offset in memory (%s) is not what was linked." % (
+                    callee, _hex(intended), mem.hex())
+        writer = self.code_writer(f)
+        if writer:
+            text = text.replace("**Jump into nowhere from a direct call:**",
+                                "**Our code changed its own machine code:**") + " " + writer
+        self.report.cause(text)
+
+    def code_writer(self, target: Function):
+        found = []
+        for ko, f, i in self.refs_to(target.name):
+            if f is target or i.is_call() or i.mnem == "jmp" or f.name.startswith("__pfx_"):
+                continue
+            writes = [x for x in f.insns if x.mnem in ("xor", "or", "and", "mov", "not", "add", "sub")
+                      and re.search(r"BYTE PTR \[|WORD PTR \[", x.dest()) and "rip" not in x.dest()]
+            calls = sorted({x.callee() for x in f.insns if x.callee() in
+                            ("text_poke", "text_poke_bp", "memcpy", "memset", "set_memory_rw",
+                             "copy_to_kernel_nofault")})
+            if (writes or calls) and not any(f.name in x for x in found):
+                how = ("calls %s" % ", ".join(calls)) if calls else "writes bytes through it"
+                found.append("%s takes the address of `%s` as data (not to call it) and %s. That "
+                             "is the writer to fix." % (self.where(ko, f, writes[0] if writes else i),
+                                                       target.name, how))
+        return " ".join(dict.fromkeys(found))
+
+    def null_pointer(self, frames, addr):
+        k, fr = self.first_ours(frames)
+        if fr is None:
+            self.report.cause("**NULL pointer dereference** at %s in `%s`, not in your modules." % (
+                _hex(addr), frames[0].name))
+            return
+        hit = self.func_of(fr.pc if k == 0 else fr.pc - 1)
+        if not hit:
+            return
+        ko, f, off = hit
+        idx = f.index_of(off)
+        src = None
+        if idx is not None:
+            x = f.insns[idx]
+            if k > 0 and x.is_call():
+                for reg in ("rdi", "rsi", "rdx"):
+                    src = self.arg_source(f, idx, reg)
+                    if src:
+                        break
+            else:
+                m = re.search(r"\[(\w+)(?:\+0x[0-9a-f]+)?\]", x.ops)
+                if m:
+                    src = self.arg_source(f, idx, m.group(1))
+        inner = frames[0].name if k > 0 else None
+        text = "**NULL pointer:** reading %s in %s%s." % (
+            _hex(addr), self.where(ko, f, f.insns[idx] if idx is not None else None),
+            (" (inside `%s`, called from there)" % inner) if inner else "")
+        if src and src[0] in ("global", "field", "fieldaddr"):
+            gname = src[1]
+            try:
+                now = self.prog.object(gname)
+                val = now.value_() if now.type_.kind in (drgn.TypeKind.POINTER, drgn.TypeKind.INT) else None
+            except (LookupError, KeyError, TypeError, ValueError):
+                val = None
+            text += " The pointer comes from `%s`%s." % (gname, ", which is NULL now" if val == 0 else "")
+            clears = self.stores_to(gname, zero=True)
+            sets = self.stores_to(gname, zero=False)
+            if clears:
+                text += " It is cleared by %s." % ", ".join(
+                    sorted({self.where(c[0], c[1], c[2]) + self.callers_text(c[1].name) for c in clears}))
+            if sets:
+                text += " It is set by %s." % ", ".join(sorted({self.where(s[0], s[1], s[2]) for s in sets}))
+            if clears:
+                text += (" The clear ran while code that still uses it was queued or running: stop "
+                         "or flush the users (cancel_work_sync, ...) before clearing it, and check "
+                         "it before use.")
+            if f.name in {x[1].name for x in self.calls_to(f.name)} or True:
+                pass
+        self.report.cause(text)
+        self.focus_task(self.crashed.object if self.crashed else None, "crashed here")
+
+    def text_pointer(self, frames, addr):
+        raw = struct.pack("<Q", addr)
+        text_bytes = raw.rstrip(b"\0")
+        printable = [c for c in text_bytes if 32 <= c < 127]
+        k, fr = self.first_ours(frames)
+        fname = _fname(frames[0])
+        ms = None if fname else self.module_symbol(frames[0].pc)
+        where_fault = "`%s`" % (fname or (ms[0] if ms else _hex(frames[0].pc)))
+        vendor = self.module_of(frames[0].pc)
+        if vendor and vendor not in self.ours_by_name:
+            where_fault += " in `%s` (not your module, no debug info)" % vendor
+        text = "**Bad pointer:** %s used the address %s, which is not a valid kernel address." % (
+            where_fault, _hex(addr))
+        if len(printable) >= 5:
+            snippet = bytes(c if 32 <= c < 127 else 0x2e for c in raw).decode()
+            text += ' Its bytes are text ("%s"), so the pointer was overwritten by, or read from, a string.' % snippet
+        if fr is not None and k > 0:
+            site = self.call_before(fr.pc)
+            if site:
+                ko, f, idx = site
+                src = None
+                for reg in ("rdi", "rsi"):
+                    src = self.arg_source(f, idx, reg)
+                    if src:
+                        break
+                text += " It was passed by %s" % self.where(ko, f, f.insns[idx])
+                if src and src[0] == "field":
+                    text += ", which read it from `%s->` (offset %d)" % (src[1], src[2])
+                text += "."
+                if src and src[0] in ("field", "global"):
+                    text += self.describe_block(src[1])
+        self.report.cause(text)
+        if len(printable) >= 5:
+            self.trace_text(raw)
+        self.overrun_objects()
+        self.focus_task(self.crashed.object if self.crashed else None, "crashed here")
+
+    def bad_pointer(self, frames, addr):
+        info = self.slab_info(addr)
+        text = "**Bad pointer:** `%s` used %s." % (frames[0].name, _hex(addr))
+        if info:
+            text += info
+        self.report.cause(text)
+
+    def slab_info(self, addr):
+        if slab_object_info is None:
+            return ""
+        try:
+            info = slab_object_info(self.prog, addr)
+        except Exception:
+            return ""
+        if info is None:
+            return ""
+        cache = info.slab_cache.name.string_().decode() if info.slab_cache else "?"
+        state = "allocated" if getattr(info, "allocated", None) else "free"
+        return " %s is in a %s object of slab cache `%s` (object at %s)." % (
+            _hex(addr), state, cache, _hex(info.address))
+
+    def describe_block(self, gname):
+        """What the object a global points to holds now: free, or reused by something else."""
+        try:
+            ptr = self.prog.object(gname).value_()
+        except (LookupError, KeyError, TypeError, ValueError):
+            return ""
+        if not ptr or slab_object_info is None:
+            return ""
+        try:
+            info = slab_object_info(self.prog, ptr)
+        except Exception:
+            info = None
+        if info is None:
+            return ""
+        cache = info.slab_cache.name.string_().decode() if info.slab_cache else "?"
+        size = int(info.slab_cache.object_size) if info.slab_cache else 0
+        data = self.read(info.address, min(size or 64, 128)) or b""
+        out = " `%s` = %s, an object in slab cache `%s` (%d bytes)" % (gname, _hex(ptr), cache, size)
+        if not getattr(info, "allocated", True):
+            out += ", and that object is **free**: `%s` is a dangling pointer." % gname
+        else:
+            text = data.split(b"\0")[0]
+            if len(text) >= 5 and _printable(text):
+                src = self.text_source(text)
+                out += (', and it now holds the text "%s"%s. A ring descriptor would not hold text: '
+                        'the block was freed and handed out again, so `%s` is a dangling pointer.' % (
+                            text.decode(), (" written by " + src) if src else "", gname))
+            else:
+                out += "."
+        frees = self.frees_of(gname)
+        if frees:
+            out += " It is freed by %s" % ", ".join(frees)
+            clears = self.stores_to(gname, zero=True)
+            out += (", which never sets `%s` to NULL afterwards." % gname) if not clears else \
+                   (" and cleared by %s." % ", ".join(sorted({self.where(*c) for c in clears})))
+        return out
+
+    def frees_of(self, gname):
+        out = []
+        for ko in self.ours:
+            for f in ko.functions.values():
+                for k, i in enumerate(f.insns):
+                    if i.callee() in FREE_FUNCS:
+                        src = self.arg_source(f, k, "rdi")
+                        if src and src[1] == gname and src[0] in ("global",):
+                            out.append(self.where(ko, f, i))
+        return sorted(set(out))
+
+    def text_source(self, text: bytes):
+        """Which of our functions write this text: a string or format in our modules whose
+        literal prefix matches it, and the code that refers to it."""
+        for cut in (len(text), 16, 8, 6):
+            needle = text[:cut]
+            for ko in self.ours:
+                for sec, off, sym in ko.find_text(needle):
+                    users = self.users_of_text(ko, sec, off, sym)
+                    if users:
+                        return ", ".join(users)
+            # A format string: match up to the first conversion.
+        for ko in self.ours:
+            for sec, data in ko.sections.items():
+                if not sec.startswith(".rodata"):
+                    continue
+                for m in re.finditer(rb"[ -~]{4,}", data):
+                    s = m.group(0)
+                    if b"%" in s:
+                        lit = s.split(b"%")[0]
+                        if len(lit) >= 4 and text.startswith(lit):
+                            users = self.users_of_text(ko, sec, m.start(), None)
+                            if users:
+                                return ", ".join(users) + ' (format "%s")' % s.decode()
+        return None
+
+    def users_of_text(self, ko, sec, off, sym):
+        users = set()
+        for f, i in ko.all_insns():
+            for r in i.relocs:
+                name = r[2]
+                if sym and re.split(r"[+-]0x", name)[0] == sym:
+                    users.add(self.where(ko, f, i))
+                elif name.startswith(sec):
+                    m = re.search(r"\+0x([0-9a-f]+)$", name)
+                    if m and int(m.group(1), 16) == off:
+                        users.add(self.where(ko, f, i))
+        return sorted(users)
+
+    def trace_text(self, raw):
+        text = bytes(c for c in raw if 32 <= c < 127)
+        for ko in self.ours:
+            for sec, off, sym in ko.find_text(text):
+                full = ko.string_at(sec, off, 200) or ""
+                users = self.users_of_text(ko, sec, off, sym)
+                if not users:
+                    continue
+                passes = []
+                for u in users:
+                    name = u.split("`")[1]
+                    f = ko.functions.get(name)
+                    if f:
+                        passes += sorted({x.callee() for x in f.insns if x.callee() and not
+                                          x.callee().startswith("__")})
+                self.report.cause(
+                    '**Where the text comes from:** it is part of "%s" (%d bytes with its NUL), %s'
+                    'in `%s`. It is used by %s%s.' % (
+                        full, len(full) + 1, ("the string `%s` " % sym) if sym else "a string ",
+                        ko.name, ", ".join(users),
+                        (" (which passes it to %s)" % ", ".join("`%s`" % p for p in passes)) if passes else ""))
+                return
+
+    def overrun_objects(self):
+        """Slab objects our globals point to whose text runs past the end of the object."""
+        if slab_object_info is None:
+            return
+        for ko in self.ours:
+            for sname, ssec, svalue, size in ko.symbols:
+                if ssec not in (".data", ".bss") or size < 8 or sname.startswith("."):
+                    continue
+                try:
+                    obj = self.prog.object(sname)
+                except (LookupError, KeyError):
+                    continue
+                data = self.read(obj.address_, min(size, 256)) if obj.address_ else None
+                if not data:
+                    continue
+                for off in range(0, len(data) - 7, 8):
+                    ptr = struct.unpack_from("<Q", data, off)[0]
+                    if ptr >> 63 != 1:
+                        continue
+                    try:
+                        info = slab_object_info(self.prog, ptr)
+                    except Exception:
+                        continue
+                    if not info or not info.slab_cache:
+                        continue
+                    osize = int(info.slab_cache.object_size)
+                    blob = self.read(info.address, osize + 64) or b""
+                    text = blob.split(b"\0")[0]
+                    if len(text) > osize and _printable(text[:osize]):
+                        cache = info.slab_cache.name.string_().decode()
+                        writer = self.text_source(text[:24]) or "?"
+                        self.report.cause(
+                            "**Overrun of a slab object:** `%s` points to a %d-byte object of cache "
+                            "`%s` at %s that holds a %d-byte string (with its NUL), so the copy ran "
+                            "%d bytes into the next object, whose first fields (a list pointer, ...) "
+                            "were overwritten. The text is written by %s. Bound the copy by the "
+                            "object size, or allocate the object from the text's length." % (
+                                _member_path(obj, off), osize, cache, _hex(info.address),
+                                len(text) + 1, len(text) + 1 - osize, writer))
+                        return
+
+    # ----- hangs
+
+    def all_stuck(self):
+        """Tasks that are running on a CPU, or in D state, with their stacks."""
+        out = []
+        cpus = {}
+        for cpu in for_each_possible_cpu(self.prog):
+            try:
+                t = cpu_curr(self.prog, cpu)
+                cpus[t.value_()] = cpu
+            except Exception:
+                pass
+        for t in self.tasks:
+            try:
+                state = task_state_to_char(t)
+            except Exception:
+                state = "?"
+            on_cpu = t.value_() in cpus
+            if state != "D" and not on_cpu:
+                continue
+            try:
+                frames = list(self.prog.stack_trace(t))
+            except Exception:
+                frames = []
+            out.append((t, state, cpus.get(t.value_()), frames))
+        return out
+
+    def lock_arg(self, frames, names):
+        for f in frames:
+            if f.name in names:
+                for n in ("lock", "mutex"):
+                    try:
+                        v = f[n]
+                        if not v.absent_:
+                            return v.value_(), f
+                    except (KeyError, LookupError, ValueError):
+                        continue
+        return None, None
+
+    def task_label(self, t):
+        return "`%s` (pid %d)" % (t.comm.string_().decode("utf-8", "replace"), int(t.pid))
+
+    def our_site(self, frames):
+        """The innermost frame that is a function of ours (not code inlined into it)."""
+        names = {n for ko in self.ours for n in ko.functions}
+        for f in frames:
+            if f.name in names and self.is_ours_frame(f):
+                return f
+        return None
+
+    def held_before(self, frame, kinds):
+        """Locks our function took before the point where this frame is, and has not
+        released yet: the lock calls before it, minus the unlock calls."""
+        hit = self.func_of(frame.pc - 1)
+        if not hit:
+            return []
+        ko, f, off = hit
+        held = []
+        for k, i in enumerate(f.insns):
+            if i.off >= off - 4:
+                break
+            callee = i.callee()
+            if callee not in LOCK_FUNCS_SPIN + MUTEX_LOCK + UNLOCK_FUNCS_SPIN + MUTEX_UNLOCK:
+                continue
+            src = self.arg_source(f, k, "rdi")
+            if not src or not self.lock_type(src[1], kinds):
+                continue
+            if callee in LOCK_FUNCS_SPIN + MUTEX_LOCK:
+                if src[1] not in held:
+                    held.append(src[1])
+            elif src[1] in held:
+                held.remove(src[1])
+        return held
+
+    def lock_type(self, sym, kinds):
+        try:
+            t = self.prog.object(sym).type_
+        except (LookupError, KeyError):
+            return False
+        name = t.type_name()
+        return any(k in name for k in kinds)
+
+    def lock_name(self, addr):
+        s = self.sym(addr)
+        if s and s.address == addr:
+            return s.name
+        if s:
+            return "%s+0x%x" % (s.name, addr - s.address)
+        return _hex(addr)
+
+    def spin_hang(self, quiet=False):
+        stuck = self.all_stuck()
+        waits = {}  # task -> (lock name, our frame)
+        for t, state, cpu, frames in stuck:
+            lock, _f = self.lock_arg(frames, ("queued_spin_lock_slowpath", "virt_spin_lock", "spin_lock",
+                                              "_raw_spin_lock", "do_raw_spin_lock"))
+            if lock is None:
+                continue
+            site = self.our_site(frames)
+            waits[t.value_()] = (t, cpu, self.lock_name(lock), site)
+        if not waits:
+            if not quiet:
+                self.report.cause("**Soft lockup:** a CPU ran kernel code without scheduling, but no "
+                                  "task is waiting for a spin lock. Look at the stacks below.")
+            return
+        holds = {}
+        for key, (t, cpu, lock, site) in waits.items():
+            holds[key] = self.held_before(site, ("spinlock", "raw_spinlock")) if site else []
+        holder_of = {}
+        for key, locks in holds.items():
+            for l in locks:
+                holder_of[l] = key
+        # Find a cycle.
+        for start in waits:
+            seen = []
+            k = start
+            while k is not None and k not in seen:
+                seen.append(k)
+                k = holder_of.get(waits[k][2])
+            if k is not None and k == start and len(seen) > 1:
+                parts = []
+                for key in seen:
+                    t, cpu, lock, site = waits[key]
+                    parts.append("%s on CPU %s holds %s and spins on `%s` in %s" % (
+                        self.task_label(t), cpu, ", ".join("`%s`" % h for h in holds[key]), lock,
+                        self.frame_where(site)))
+                self.report.cause(
+                    "**Spin lock deadlock (ABBA):** %s. The two functions take the same locks in "
+                    "opposite orders, so each CPU waits forever for the lock the other holds and "
+                    "the soft-lockup watchdog fired. Take the locks in one fixed order everywhere%s." % (
+                        "; ".join(parts), self.lock_users_text([waits[k][2] for k in seen])))
+                for key in seen:
+                    self.focus_task(waits[key][0], "spins on `%s`" % waits[key][2])
+                return
+        for key, (t, cpu, lock, site) in waits.items():
+            self.report.cause("**Spinning on a spin lock:** %s on CPU %s waits for `%s` in %s; no "
+                              "task in the dump holds it in our code%s." % (
+                                  self.task_label(t), cpu, lock, self.frame_where(site),
+                                  self.lock_users_text([lock])))
+            self.focus_task(t, "spins on `%s`" % lock)
+
+    def frame_where(self, frame):
+        if frame is None:
+            return "?"
+        line = self.line(frame.pc - 1)
+        return "`%s` (%s)" % (frame.name, line) if line else "`%s`" % frame.name
+
+    def lock_users_text(self, locks):
+        out = []
+        for l in locks:
+            users = sorted({self.where(ko, f, i) for ko, f, i in self.refs_to(l)
+                            if not f.name.startswith(("init_module", "__"))})
+            if users:
+                out.append("`%s` is used by %s" % (l, ", ".join(users)))
+        return (" (" + "; ".join(out) + ")") if out else ""
+
+    def mutex_hang(self, quiet=False):
+        stuck = self.all_stuck()
+        waits = {}
+        for t, state, cpu, frames in stuck:
+            lock, _f = self.lock_arg(frames, ("__mutex_lock_common", "__mutex_lock", "mutex_lock",
+                                              "__mutex_lock_slowpath"))
+            if lock is None:
+                continue
+            waits[t.value_()] = (t, lock, self.our_site(frames))
+        if not waits:
+            if not quiet:
+                self.report.cause("**Hung task:** a task slept in D state too long, but it is not "
+                                  "waiting for a mutex. Look at the stacks below.")
+            return
+        owners = {}
+        for key, (t, lock, site) in waits.items():
+            try:
+                o = mutex_owner(Object(self.prog, "struct mutex *", value=lock))
+                owners[lock] = o if o.value_() else None
+            except Exception:
+                owners[lock] = None
+        live = {t.value_() for t in self.tasks}
+        # Deadlock cycles: task -> lock -> owner -> lock it waits for -> ...
+        done = set()
+        for start in waits:
+            seen = []
+            k = start
+            while k in waits and k not in seen:
+                seen.append(k)
+                o = owners.get(waits[k][1])
+                k = o.value_() if o is not None else None
+            if k == start and len(seen) > 1 and start not in done:
+                done.update(seen)
+                parts = []
+                for key in seen:
+                    t, lock, site = waits[key]
+                    held = [self.lock_name(l) for l, o in owners.items() if o is not None and o.value_() == key]
+                    parts.append("%s holds %s and waits for `%s` in %s" % (
+                        self.task_label(t), ", ".join("`%s`" % h for h in held) or "?",
+                        self.lock_name(lock), self.frame_where(site)))
+                behind = [w for w in waits if w not in seen]
+                behind_text = ""
+                if behind:
+                    behind_text = " %d more task(s) wait behind them (%s)." % (
+                        len(behind), ", ".join(sorted({"`%s`" % self.lock_name(waits[w][1]) for w in behind})))
+                self.report.cause(
+                    "**Mutex deadlock:** %s. The locks are taken in opposite orders: take them in one "
+                    "fixed order everywhere%s.%s" % (
+                        "; ".join(parts),
+                        self.lock_users_text(sorted({self.lock_name(waits[k][1]) for k in seen})),
+                        behind_text))
+                for key in seen:
+                    self.focus_task(waits[key][0], "waits for `%s`" % self.lock_name(waits[key][1]))
+        # Owners that are gone.
+        reported = set()
+        for key, (t, lock, site) in waits.items():
+            o = owners.get(lock)
+            if o is None or lock in reported or key in done:
+                continue
+            gone = o.value_() not in live
+            try:
+                dead = task_state_to_char(o) in ("X", "Z") or int(o.exit_state) != 0
+            except Exception:
+                dead = gone
+            if not (gone or dead):
+                continue
+            reported.add(lock)
+            name = self.lock_name(lock)
+            waiters = [w for w in waits.values() if w[1] == lock]
+            try:
+                comm = o.comm.string_().decode("utf-8", "replace")
+                pid = int(o.pid)
+            except Exception:
+                comm, pid = "?", 0
+            text = ("**Mutex owner is gone:** %d task(s) wait for `%s` (%s), but its owner `%s` (pid %d) "
+                    "has exited: it returned or exited while holding the mutex, so nobody will "
+                    "unlock it." % (len(waiters), name, ", ".join(self.task_label(w[0]) for w in waiters[:4]),
+                                    comm, pid))
+            text += self.unlock_missing(name)
+            self.report.cause(text)
+            for w in waiters[:3]:
+                self.focus_task(w[0], "waits for `%s`" % name)
+
+    def unlock_missing(self, lock):
+        out = []
+        for ko in self.ours:
+            for f in ko.functions.values():
+                for k, i in enumerate(f.insns):
+                    if i.callee() not in MUTEX_LOCK:
+                        continue
+                    src = self.arg_source(f, k, "rdi")
+                    if not src or src[1] != lock:
+                        continue
+
+                    def stop(x, f=f):
+                        if x.callee() in MUTEX_UNLOCK:
+                            idx = f.insns.index(x)
+                            s = self.arg_source(f, idx, "rdi")
+                            return bool(s and s[1] == lock)
+                        return False
+                    exits = self.paths_without(f, k + 1, stop)
+                    for ex, branch in exits:
+                        out.append("%s returns without unlocking it (the path through %s)" % (
+                            self.where(ko, f, i), self.line(self.func_addr(f.name) + (branch or ex).off - f.start)
+                            if self.func_addr(f.name) else "?"))
+        if not out:
+            users = self.lock_users_text([lock])
+            return (" Code that takes it:%s." % users) if users else ""
+        return " " + "; ".join(sorted(set(out))) + ". Unlock on every return path (or use a guard)."
+
+    # ----- output
+
+    def focus_task(self, t, why):
+        if t is None:
+            return
+        if all(x[0].value_() != t.value_() for x in self.focus):
+            self.focus.append((t, why))
+
+    def render_stack(self, t, crashed=False):
+        try:
+            frames = self.fault_frames() if crashed else list(self.prog.stack_trace(t))
+        except Exception:
+            return ["  (no stack)"]
+        lines = []
+        for k, f in enumerate(frames[:MAX_TASK_FRAMES]):
+            ms = None if _fname(f) else self.module_symbol(f.pc)
+            name = _fname(f) or ("%s+0x%x" % ms if ms else _hex(f.pc))
+            mod = self.module_of(f.pc)
+            line = self.line(f.pc - (0 if k == 0 else 1)) if mod in self.ours_by_name else None
+            tag = " [%s]" % mod if mod and mod != "kernel" else ""
+            lines.append("  #%d %s%s%s" % (k, name, tag, (" at " + line) if line else ""))
+        if len(frames) > MAX_TASK_FRAMES:
+            lines.append("  ... %d more" % (len(frames) - MAX_TASK_FRAMES))
+        return lines
+
+    def render(self):
+        out = []
+        panic = self.panic_line() or "?"
+        out.append("## Kernel crash triage: Linux %s, %s" % (self.release, panic))
+        out.append("")
+        if self.oops:
+            first = self.oops.splitlines()[0].split("]", 1)[-1].strip()
+            out.append("Kernel log: `%s`" % first)
+        if self.crashed is not None:
+            try:
+                ct = self.crashed.object
+                out.append("Panicking task: %s" % self.task_label(ct))
+            except Exception:
+                pass
+        out.append("")
+        out.append("### Most likely cause")
+        if self.report.causes:
+            for c in self.report.causes:
+                out.append("- " + c)
+        else:
+            out.append("- Nothing conclusive was found automatically. Read the stacks below and the "
+                       "kernel log (`dmesg` in the debugger).")
+        out.append("")
+        ours = ", ".join("%s%s" % (k.name, "" if k.has_debug_info() else " (no debug info)") for k in self.ours)
+        others = []
+        try:
+            from drgn.helpers.linux.module import for_each_module
+            for m in for_each_module(self.prog):
+                n = m.name.string_().decode()
+                if n not in self.ours_by_name:
+                    others.append(n)
+        except Exception:
+            pass
+        out.append("Your modules (debug info): %s" % (ours or "none found next to the dump"))
+        if others:
+            out.append("Other modules (not yours, no debug info): %s" % ", ".join(sorted(others)))
+        gone = self.last_unloaded()
+        if gone:
+            out.append("Last module unloaded: %s" % gone)
+        out.append("")
+        if self.crashed is not None and self.oops and not re.search(r"blocked for more than|soft lockup", self.oops):
+            out.append("### Stack of the crashing task (from the faulting instruction)")
+            out += self.render_stack(None, crashed=True)
+            out.append("")
+        if self.focus:
+            out.append("### Tasks worth a look")
+            for t, why in self.focus[:6]:
+                out.append("%s, %s:" % (self.task_label(t), why))
+                out += self.render_stack(t)
+            out.append("")
+        out.append("### Next")
+        out.append("- `run_drgn_command` runs drgn Python against this dump (`prog`, helpers "
+                   "imported), for example `print(prog['g_name'])` or "
+                   "`for t in for_each_task(prog): ...`; `dmesg()` prints the kernel log.")
+        return "\n".join(out)
+
+
+def _fname(frame):
+    """A frame's function name, or None when drgn only has the address."""
+    name = frame.name
+    return None if not name or name.startswith("0x") else name
+
+
+def _reg64(reg):
+    reg = reg.strip()
+    table = {"eax": "rax", "ax": "rax", "al": "rax", "ebx": "rbx", "bx": "rbx", "bl": "rbx",
+             "ecx": "rcx", "cx": "rcx", "cl": "rcx", "edx": "rdx", "dx": "rdx", "dl": "rdx",
+             "esi": "rsi", "si": "rsi", "sil": "rsi", "edi": "rdi", "di": "rdi", "dil": "rdi",
+             "ebp": "rbp", "bp": "rbp", "bpl": "rbp", "esp": "rsp"}
+    if reg in table:
+        return table[reg]
+    m = re.match(r"^(r\d+)[dwb]?$", reg)
+    if m:
+        return m.group(1)
+    return reg
+
+
+def _member_path(obj: Object, off: int) -> str:
+    """``name[i].field`` for a byte offset into a global."""
+    name = obj.name if hasattr(obj, "name") else None
+    path = ""
+    t = obj.type_
+    try:
+        while True:
+            t = t.unaliased() if hasattr(t, "unaliased") else t
+            if t.kind == drgn.TypeKind.ARRAY:
+                esize = drgn.sizeof(t.type)
+                idx = off // esize
+                path += "[%d]" % idx
+                off -= idx * esize
+                t = t.type
+                continue
+            if t.kind in (drgn.TypeKind.STRUCT, drgn.TypeKind.UNION):
+                best = None
+                for m in t.members:
+                    if m.name and m.bit_offset // 8 <= off < m.bit_offset // 8 + drgn.sizeof(m.type):
+                        best = m
+                        break
+                if best is None:
+                    break
+                path += "." + best.name
+                off -= best.bit_offset // 8
+                t = best.type
+                continue
+            break
+    except Exception:
+        pass
+    base = None
+    try:
+        base = obj.prog_.symbol(obj.address_).name
+    except Exception:
+        base = name or "?"
+    return base + path + ("+%d" % off if off else "")
+
+
+def find_kos(folder: str) -> List[str]:
+    return sorted(os.path.join(folder, f) for f in os.listdir(folder) if f.endswith(".ko"))
+
+
+def find_vmlinux(folder: str) -> Optional[str]:
+    for f in sorted(os.listdir(folder)):
+        if f.startswith("vmlinux") and not f.endswith((".gz", ".xz")):
+            return os.path.join(folder, f)
+    return None
+
+
+def open_vmcore(vmcore: str, vmlinux: Optional[str] = None, modules: Optional[List[str]] = None):
+    """A drgn Program for a vmcore, with vmlinux and the .ko files next to it loaded."""
+    folder = os.path.dirname(os.path.abspath(vmcore))
+    vmlinux = vmlinux or find_vmlinux(folder)
+    kos = modules if modules is not None else find_kos(folder)
+    prog = drgn.Program()
+    prog.set_core_dump(vmcore)
+    paths = ([vmlinux] if vmlinux else []) + kos
+    try:
+        prog.load_debug_info(paths, default=not vmlinux)
+    except drgn.MissingDebugInfoError:
+        pass
+    return prog, vmlinux, kos
+
+
+def triage(prog: drgn.Program, kos: List[str], folder: str) -> str:
+    ours, others = [], []
+    for path in kos:
+        try:
+            ko = KoFile(path)
+        except OSError:
+            continue
+        (ours if ko.has_debug_info() else others).append(ko)
+    return Triage(prog, ours, folder, others).run()
+
+
+def main(argv=None):  # pragma: no cover - manual use
+    import sys
+    argv = argv or sys.argv[1:]
+    prog, vmlinux, kos = open_vmcore(argv[0])
+    print(triage(prog, kos, os.path.dirname(os.path.abspath(argv[0]))))
+
+
+if __name__ == "__main__":  # pragma: no cover
+    main()
+
+
+class VmcoreSession:
+    """A drgn program over one kernel dump, for the MCP server: the triage, and drgn Python
+    run against the dump."""
+
+    is_live_session = False
+
+    def __init__(self, vmcore: str, vmlinux: Optional[str] = None, modules: Optional[List[str]] = None):
+        if not os.path.isfile(vmcore):
+            raise FileNotFoundError(f"vmcore not found: {vmcore}")
+        self.vmcore = os.path.abspath(vmcore)
+        self.folder = os.path.dirname(self.vmcore)
+        self.prog, self.vmlinux, self.kos = open_vmcore(self.vmcore, vmlinux, modules)
+        self.namespace = None
+
+    def triage(self) -> str:
+        return triage(self.prog, self.kos, self.folder)
+
+    def run(self, code: str, limit: int = 60000) -> str:
+        """Run drgn Python (statements, or an expression whose value is printed)."""
+        import contextlib
+        import io
+        if self.namespace is None:
+            ns = {"prog": self.prog, "drgn": drgn}
+            exec("from drgn import *\nfrom drgn.helpers.common import *\n"
+                 "from drgn.helpers.linux import *", ns)
+            ns["dmesg"] = lambda: print(get_dmesg(self.prog).decode("utf-8", "replace"))
+            self.namespace = ns
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            try:
+                try:
+                    value = eval(compile(code, "<drgn>", "eval"), self.namespace)
+                    if value is not None:
+                        print(value)
+                except SyntaxError:
+                    exec(compile(code, "<drgn>", "exec"), self.namespace)
+            except Exception as e:  # report it as output: the model fixes its code
+                print("%s: %s" % (type(e).__name__, e))
+        text = out.getvalue()
+        if len(text) > limit:
+            text = text[:limit] + "\n... (%d more characters cut)" % (len(text) - limit)
+        return text
+
+    def shutdown(self):
+        self.prog = None
+        self.namespace = None

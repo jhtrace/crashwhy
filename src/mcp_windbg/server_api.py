@@ -1,6 +1,6 @@
 """MCP tool schemas, tool descriptions, and packaged prompt handlers."""
 
-from typing import Optional
+from typing import List, Optional
 
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
@@ -99,6 +99,24 @@ class RunGdbCommand(BaseModel):
 class CloseGdbSession(BaseModel):
     """Parameters for closing a Linux core (gdb) session."""
     session_id: str = Field(description="The gdb session_id to close.")
+
+
+class OpenVmcore(BaseModel):
+    """Parameters for opening a Linux kernel crash dump (drgn)."""
+    vmcore_path: str = Field(description="Path to the kernel dump (a kdump vmcore, makedumpfile output, or a QEMU/libvirt guest memory dump in ELF format).")
+    vmlinux_path: Optional[str] = Field(default=None, description="The kernel image with debug info (vmlinux). Found automatically when a vmlinux* file sits next to the dump; otherwise the usual debug-info locations are searched.")
+    module_paths: Optional[List[str]] = Field(default=None, description="Kernel module files (.ko). By default every .ko next to the dump: the ones with debug info count as yours, the others as another vendor's.")
+
+
+class RunDrgnCommand(BaseModel):
+    """Parameters for running drgn Python against a kernel dump session."""
+    session_id: str = Field(description="A session_id returned by open_vmcore.")
+    code: str = Field(description="drgn Python run against the dump, with `prog` and the drgn helpers imported (for_each_task, stack_trace, slab_object_info, mutex_owner, ...). An expression's value is printed; `dmesg()` prints the kernel log. Example: `prog.stack_trace(find_task(prog, 86))`.")
+
+
+class CloseVmcoreSession(BaseModel):
+    """Parameters for closing a kernel dump session."""
+    session_id: str = Field(description="The session_id from open_vmcore to close.")
 
 
 class TriageThreads(BaseModel):
@@ -273,6 +291,36 @@ async def on_list_tools(ctx, params) -> ListToolsResult:
             Close a Linux core (gdb) session and release its gdb process.
             """,
             inputSchema=CloseGdbSession.model_json_schema(),
+        ),
+        Tool(
+            name="open_vmcore",
+            description="""
+            Open a Linux kernel crash dump (vmcore) with drgn and analyze it. The result already
+            contains the triage: the most likely cause with the source lines to check (a spin
+            lock or mutex deadlock and the lock order, a mutex whose owner exited and the path
+            that returns without unlocking, a slab object overrun and the text that overran it,
+            a dangling pointer and the code that freed or cleared it, a function pointer into
+            an unloaded module and the module that never unregistered it, a call whose offset
+            changed in loaded code and the code that wrote it), then the stacks. Modules (.ko)
+            next to the dump with debug info are yours; the others are another vendor's. Keep
+            the returned session_id for run_drgn_command.
+            """,
+            inputSchema=OpenVmcore.model_json_schema(),
+        ),
+        Tool(
+            name="run_drgn_command",
+            description="""
+            Run drgn Python against a kernel dump session from open_vmcore and return what it
+            prints.
+            """,
+            inputSchema=RunDrgnCommand.model_json_schema(),
+        ),
+        Tool(
+            name="close_vmcore_session",
+            description="""
+            Close a kernel dump (drgn) session.
+            """,
+            inputSchema=CloseVmcoreSession.model_json_schema(),
         ),
         Tool(
             name="close_cdb_session",
