@@ -1,0 +1,75 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 28.6,
+ "tool_calls": 15,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "thread apply all bt full",
+  "core-file /tmp/cases/case06/core",
+  "thread apply all bt full",
+  "thread apply all -q bt 8",
+  "print g_dbLock",
+  "info threads",
+  "info line app.cpp:419",
+  "info functions ^[A-Z]",
+  "info sharedlibrary",
+  "list 405,430",
+  "disassemble SaveRecord"
+ ],
+ "turns": 16,
+ "cost_usd": 0.1716417,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 31771,
+  "cache_read_input_tokens": 211637,
+  "output_tokens": 2335,
+  "output_tokens_details": {
+   "thinking_tokens": 312
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 31771,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 572,
+    "cache_read_input_tokens": 39544,
+    "cache_creation_input_tokens": 1395,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1395
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "SaveRecord returns -1 at +64 without unlocking when the record is null or empty. That is an early-return path that leaks the lock.\n\n**Root cause:** `SaveRecord()` in `/src/fabd/app.cpp:408` takes `g_dbLock` and then returns -1 without unlocking it. This happens when the record pointer is null or the string is empty. The mutex stayed locked, and its recorded owner was LWP 3155. That thread is no longer in the core, so it had exited without unlocking. Three `FlushDb` threads (LWPs 3156, 3157 and 3158) blocked forever at `app.cpp:419`. The `Watchdog` thread then called `abort()` through `WatchdogExpired` (`app.cpp:70`), which produced the SIGABRT. Our `plugin.so` and the third-party `libvendor.so` are not involved. The pool workers were idle and nothing else was stuck.\n\n**Fix here:** In `SaveRecord` (`app.cpp:408`), release `g_dbLock` on the invalid-input path. The simplest way is `std::lock_guard<std::mutex>` or `std::scoped_lock`, which unlocks on every return. Alternatively, validate the argument before taking the lock.\n\nRoot cause: `SaveRecord()` (app.cpp:408) returns -1 on a null or empty record while still holding `g_dbLock`. The lock is never released, `FlushDb` (app.cpp:419) blocks forever, and the watchdog aborts the process.\nFix here: `SaveRecord()` in /src/fabd/app.cpp. Use an RAII lock guard, or check the argument before locking, so every return path unlocks `g_dbLock`.",
+ "error": null
+}

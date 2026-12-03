@@ -1,0 +1,67 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 25.0,
+ "tool_calls": 11,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case03/core",
+  "set solib-search-path /tmp/cases/case03",
+  "thread apply all bt 15",
+  "print g_cfgLock",
+  "list app.cpp:470,515",
+  "disassemble SpawnHelper",
+  "info threads"
+ ],
+ "turns": 12,
+ "cost_usd": 0.0791499,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 11247,
+  "cache_read_input_tokens": 116659,
+  "output_tokens": 2246,
+  "output_tokens_details": {
+   "thinking_tokens": 374
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 11247,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 963,
+    "cache_read_input_tokens": 18227,
+    "cache_creation_input_tokens": 2188,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2188
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The helper process deadlocked on `g_cfgLock`, which it inherited already locked across `fork()`. Its watchdog thread then aborted the process.\n\n- **Crash:** Thread 1 is the watchdog. It called `abort()` from `WatchdogExpired()` at `app.cpp:70`, so the SIGABRT is deliberate and not a memory fault.\n- **Hang:** Thread 2 is the helper's main thread (LWP 3040). It is stuck in `pthread_mutex_lock(&g_cfgLock)`, reached from `ReadConfig` (`app.cpp:486`), `SpawnHelper` (`app.cpp:498`), `ServeHelpers` and `main`.\n- **Lock state:** `g_cfgLock` shows `__lock=2` and `__owner=3039`. LWP 3039 is not in this core, because the core only has threads 3040 and 3041. So the owner was a thread in the parent process, which no longer exists in the child.\n- **How it got there:** `SpawnHelper` calls `fork()`. In the child it calls `StartWatchdog()`, which creates a thread, and then `ReadConfig()`, which takes `g_cfgLock`. A forked child keeps only the calling thread. If another parent thread held `g_cfgLock` at the moment of `fork()`, the child gets a copy of the mutex that is locked forever. Nothing in the child can unlock it, so `ReadConfig` blocks until the watchdog fires.\n\nI could not read `app.cpp` because the source isn't on this machine. I also didn't identify which parent thread held the lock. The `__owner` field proves it was held by a thread other than the child's.\n\nRoot cause: `SpawnHelper()` (`app.cpp:498`) forks while another thread may hold `g_cfgLock`. The child inherits the mutex locked and with no owner thread. The child then calls `ReadConfig()` (`app.cpp:486`), which locks it again and deadlocks until `Watchdog` aborts the process.\n\nFix here: in `SpawnHelper()` in `/src/fabd/app.cpp`, don't take `g_cfgLock` in the forked child. Either read the config before `fork()` and pass it to the child, or hold `g_cfgLock` across the `fork()` using `pthread_atfork` handlers that lock and unlock it. Alternatively, `exec` a fresh helper process instead of running locking code after a bare `fork()`.",
+ "error": null
+}

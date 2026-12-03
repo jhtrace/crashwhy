@@ -1,0 +1,67 @@
+{
+ "case": "case09",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 18.8,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "list app.cpp:435,470",
+  "x/12i $pc-30",
+  "p g_session",
+  "thread apply all bt 6",
+  "info symbol OnDisconnect",
+  "disassemble ServeSessions",
+  "disassemble 'ServeSessions()'"
+ ],
+ "turns": 11,
+ "cost_usd": 0.12040500000000001,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 21882,
+  "cache_read_input_tokens": 130850,
+  "output_tokens": 1976,
+  "output_tokens_details": {
+   "thinking_tokens": 211
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 21882,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 826,
+    "cache_read_input_tokens": 30813,
+    "cache_creation_input_tokens": 237,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 237
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`HandleRequest` read the global `g_session` after another thread had set it to NULL, so `strlen` was called on address 0x4.\n\n**Evidence**\n- Thread 1 died with SIGSEGV in `strlen`, called from `HandleRequest` (`app.cpp:455`) with `what=\"stats\"`.\n- The disassembly shows `mov rax,[g_session]; lea rdi,[rax+0x4]; call strlen`. That is `strlen(g_session->name)`, with `name` at offset 4.\n- `g_session` is `0x0` in the core, which gives the fault address 0x4.\n- No thread was inside `CloseSession` or `OnDisconnect` when the core was taken. I'm inferring the clearing path from the triage, which names `CloseSession` (`app.cpp:442`, called from `OnDisconnect` at `app.cpp:449`) as the code that sets it to NULL. I couldn't read the source, so I couldn't check that further.\n- Nothing else in the dump points elsewhere. The 16 pool workers are idle on a condition variable, the three `StatsPoller` threads are sleeping, `ServeSessions` (thread 2) is joining thread 1, and `ControlReader` is blocked in `read`.\n- `libvendor.so` is not on any stack, and I found no sign of `plugin.so` in the core. The bug is in our `fabd` code.\n\n**What to fix**\n- Don't clear a global while other threads can still use it.\n- `HandleRequest` loads `g_session` with no NULL check and no lock. A disconnect from another thread can free or NULL it at any moment, including between the load and the `strlen`.\n\nRoot cause: `HandleRequest` (`app.cpp:455`) dereferences the global `g_session` without a NULL check or lock. `CloseSession` (`app.cpp:442`, via `OnDisconnect`, `app.cpp:449`) sets it to NULL on a disconnect while a request is still running, so `strlen(g_session->name)` reads address 0x4.\nFix here: `app.cpp:442\u2013455`. Have `HandleRequest` take a local `shared_ptr` copy of the session, or hold a mutex shared with `CloseSession`, and return early if it is NULL. `CloseSession` should drain or stop in-flight requests before it clears `g_session`.",
+ "error": null
+}

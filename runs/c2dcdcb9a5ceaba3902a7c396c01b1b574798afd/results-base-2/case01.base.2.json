@@ -1,0 +1,92 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 39.5,
+ "tool_calls": 24,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case01/core",
+  "set solib-search-path /tmp/cases/case01",
+  "info sharedlibrary",
+  "frame 1",
+  "info proc mappings",
+  "list app.cpp:270,335",
+  "disassemble /s RunTimers",
+  "info symbol 0x00007f8a31adf160",
+  "info functions Plugin|Unload|Load|Timer",
+  "x/24gx &g_timers",
+  "info functions ^[A-Za-z_]*[A-Z]",
+  "x/s 0x56319c8551c0",
+  "disassemble ServePlugins",
+  "info symbol 0x56319c8520d8",
+  "x/s 0x56319c8520d8",
+  "info functions -n app|Reload|Register|Timer|plugin",
+  "thread apply all bt 6",
+  "x/12i 0x56319c850474-40",
+  "info line *0x56319c850474"
+ ],
+ "turns": 25,
+ "cost_usd": 0.19401849999999998,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 33450,
+  "cache_read_input_tokens": 232565,
+  "output_tokens": 3691,
+  "output_tokens_details": {
+   "thinking_tokens": 601
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 33450,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 761,
+    "cache_read_input_tokens": 39736,
+    "cache_creation_input_tokens": 1131,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1131
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The timer thread crashed calling a plugin function after `UnloadPlugins` had unloaded `plugin.so`. I did not disassemble `UnloadPlugins`, so I'm inferring that it removes the plugin's mapping and leaves its timer entry in place.\n\n- **Crash site:** thread 1 took SIGSEGV at `0x7f8a31adf160`, called from `RunTimers()` at `app.cpp:296` (`call *%rbp`). That address is in no mapping. It sits in a gap between `libgcc_s` and `libvendor.so`. The plugin's mapping is gone from the core, and no `plugin.so` appears in the shared-library list or the mappings.\n- **Stale timer entry:** `g_timers[1]` still holds `{fn=0x7f8a31adf160, arg=0x5631c0dbdd60 (heap), name=0x7f8a31ae0000}`. The `fn` pointer is the crashing address, and `name` points into the same unmapped region. `g_timers[0]` is the host's own \"heartbeat\" timer and is fine.\n- **Race:** `RunTimers` copies `fn` and `arg` under `g_timerLock`, then unlocks and calls `fn`. Nothing stops the plugin from being unloaded between those two steps.\n- **Unload path:** `main`'s `ServePlugins` loop (`app.cpp:334`) runs `UnloadPlugins()`, then `sleep(5)`, and repeats. The plugin's timers are not removed first.\n- **Not a vendor bug:** `libvendor.so` is not involved in the crash.\n\nRoot cause: `UnloadPlugins()` unloads `plugin.so` without removing the timers it registered in `g_timers`, and `RunTimers` calls the callback outside `g_timerLock`. The timer thread therefore jumped into the unmapped plugin code, at `app.cpp:296`.\n\nFix here: In `fabd`'s `app.cpp`, make `UnloadPlugins` remove the plugin's `g_timers` entries under `g_timerLock` before it unloads the library. It must also wait for any in-flight callback to finish. For example, keep `g_timerLock` held while the callback runs, or use a per-entry refcount that the unload waits on.",
+ "error": null
+}

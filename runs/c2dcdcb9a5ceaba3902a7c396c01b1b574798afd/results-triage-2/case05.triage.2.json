@@ -1,0 +1,55 @@
+{
+ "case": "case05",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 12.7,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "list app.cpp:95,125",
+  "info symbol BuildFrame"
+ ],
+ "turns": 5,
+ "cost_usd": 0.0491828,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 7641,
+  "cache_read_input_tokens": 70048,
+  "output_tokens": 1159,
+  "output_tokens_details": {
+   "thinking_tokens": 77
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 7641,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 716,
+    "cache_read_input_tokens": 16597,
+    "cache_creation_input_tokens": 212,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 212
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The core shows heap corruption in our own code, in `fabd`. glibc aborted with \"free(): invalid size\" when `TrimCache` (app.cpp:120) freed the block at 0x7f15b8000bc0.\n\n- **The damaged block:** The size field in that block's header holds 0x6b6f206e6f3d. That is ASCII text, not a size.\n- **The overrun:** The banner string starts at 0x7f15b8000b70 and runs over the block's header. It reads \"FABNET/2.1 route=EU-WEST-3 \u2026 ok\", which is the content of `g_banner`. That string is 79 bytes with its NUL. The block it starts in holds only 0x48 (72) bytes.\n- **The writer:** `SendHello` (app.cpp:106) passes `g_banner` to `BuildFrame(char*, const char*)`. `BuildFrame` is in `fabd`, not in `libvendor.so`. It copies the string into a smaller buffer without checking the size.\n- **Why it crashed later:** glibc only checks a block when it is freed. So the abort in `TrimCache` came after the overrun, not at the copy that caused it.\n\nI couldn't read the source because `/src/fabd/app.cpp` isn't on this machine. The `BuildFrame` link comes from the debugger's triage, and I didn't read the copy itself. None of the other 21 threads are involved. The 16 pool workers are waiting on a condition variable, the 3 stats threads are sleeping, and one thread is waiting in `ServeHello` and one is blocked in `ControlReader`.\n\nRoot cause: `BuildFrame`, called from `SendHello` (app.cpp:106), copies the 79-byte `g_banner` into a 72-byte heap block with no bounds check. The overrun clobbers the next heap chunk's header, and `free()` in `TrimCache` (app.cpp:120) then aborts.\nFix here: `BuildFrame` and its caller `SendHello` (app.cpp:106). Size the buffer for the full banner, or use a bounded copy such as `snprintf` or `strncpy` with the real buffer size and explicit truncation.",
+ "error": null
+}

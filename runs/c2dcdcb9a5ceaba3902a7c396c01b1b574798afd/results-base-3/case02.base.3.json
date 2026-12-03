@@ -1,0 +1,73 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 25.2,
+ "tool_calls": 14,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case02/core",
+  "set solib-search-path /tmp/cases/case02",
+  "bt 15",
+  "info sharedlibrary",
+  "x/12i $pc-24",
+  "info registers rip rdi rsi rdx rcx rax",
+  "frame 1",
+  "info locals",
+  "x/25i 0x0000557a1ea600fb-90",
+  "x/4gx *(long*)0x557a1ea640e8"
+ ],
+ "turns": 15,
+ "cost_usd": 0.086069,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 12330,
+  "cache_read_input_tokens": 140190,
+  "output_tokens": 2269,
+  "output_tokens_details": {
+   "thinking_tokens": 97
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 12330,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 833,
+    "cache_read_input_tokens": 21205,
+    "cache_creation_input_tokens": 293,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 293
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free of the shared ring buffer. A `ResetRing` thread freed it while a `PumpRing` thread was still reading it.\n\n**Evidence from the core dump**\n- Thread 1 died with SIGSEGV inside `vendor_checksum`, a loop that does `movzbl (%rdi)`. The stack is `vendor_checksum` \u2190 `PumpRing` (`app.cpp:167`) \u2190 `std::thread`.\n- `PumpRing` loads `g_ring`, then passes `g_ring->data` as the pointer and `g_ring->len` as the length to `vendor_checksum`.\n- In the core, `len` is `0x68fcc550e296e151`. That is garbage, and the loop ran off the end of the buffer. The `data` pointer is `0x557a1ea63960`.\n- The `g_ring` block now holds freed-heap contents. The word at offset 0x10 is `1` and the word at 0x18 is `0x1011`, which looks like a malloc chunk header. That means the `g_ring` struct itself was freed.\n- `ResetRing` is the other thread's job (`ServeRing` lambda). It calls `free(g_ring->data)` and then `free(g_ring)`. It never sets `g_ring` to null, and it takes no lock shared with `PumpRing`.\n- `vendor_checksum` is a plain FNV-1a loop. It does what it is told, so the bad length came from our code.\n\n**Fix:** Don't free the ring while `PumpRing` can still use it. Guard `g_ring` with a mutex or `shared_ptr` (or an RCU-style swap) so `PumpRing` takes a reference or lock before reading `data` and `len`. `ResetRing` should null or replace `g_ring` under that same lock, and free only after readers are done. Also check `g_ring` for null and validate `len` before calling `vendor_checksum`.\n\nRoot cause: `ResetRing` frees `g_ring->data` and `g_ring` without a lock and leaves `g_ring` dangling. `PumpRing` (`app.cpp:167`) concurrently reads the freed struct and passes a garbage length to `vendor_checksum`, which reads past the buffer and segfaults. The bug is in our code, not in `libvendor.so`.\nFix here: `ResetRing` and `PumpRing` in fabd (`app.cpp`, around line 167). Add synchronization or reference counting around `g_ring`, and null it under the lock before freeing.",
+ "error": null
+}

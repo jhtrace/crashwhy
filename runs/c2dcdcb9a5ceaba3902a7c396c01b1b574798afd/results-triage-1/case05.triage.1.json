@@ -1,0 +1,57 @@
+{
+ "case": "case05",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 13.7,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "info sharedlibrary",
+  "info line BuildFrame",
+  "list app.cpp:95,125"
+ ],
+ "turns": 6,
+ "cost_usd": 0.051430800000000006,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 8212,
+  "cache_read_input_tokens": 53428,
+  "output_tokens": 1322,
+  "output_tokens_details": {
+   "thinking_tokens": 104
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8212,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 812,
+    "cache_read_input_tokens": 16412,
+    "cache_creation_input_tokens": 965,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 965
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption in our own code. `SendHello` overran a heap block, and a later `free` in `TrimCache` aborted.\n\n- **The abort:** glibc aborted with SIGABRT, \"free(): invalid size\". `TrimCache` (app.cpp:120) was freeing the block at 0x7f15b8000bc0. That block's size field held ASCII text (0x6b6f206e6f3d), so it had been overwritten.\n- **The overwrite:** the string \"FABNET/2.1 route=EU-WEST-3 stats=on build=2026.11.30-rc4 node=fab-07 tls=on ok\" starts at 0x7f15b8000b70. It is 79 bytes with its NUL, and the block it starts in holds only 0x48 (72) bytes. The excess ran over the next block's header.\n- **Where the string comes from:** it is the text of `g_banner`. `SendHello` (app.cpp:106) passes it to `BuildFrame(char*, char const*)` (app.cpp:99), which is in fabd. `BuildFrame` copies the banner into the destination buffer with no length limit.\n- **Not the vendor library:** `libvendor.so` isn't on the crashing stack, and the overwriting code is ours.\n- **Not fully confirmed:** I couldn't read the source. app.cpp isn't on this machine, so I didn't see the `BuildFrame` copy or the `SendHello` allocation directly. The size mismatch comes from the triage, not from my own check.\n- **Why it surfaced late:** glibc only checks a block when it is freed or reused. The abort in `TrimCache` came well after the overrun.\n\nRoot cause: `SendHello`/`BuildFrame` copies the 79-byte `g_banner` string into a 72-byte (0x48) heap block with no bounds check. That overwrites the next block's malloc header, and glibc aborted on it at the later `free` in `TrimCache` (app.cpp:120).\n\nFix here: `BuildFrame` (app.cpp:99) and its caller `SendHello` (app.cpp:106). Pass the destination size and use a bounded copy such as `snprintf` or `strlcpy`. Also allocate a buffer large enough for `strlen(g_banner)+1`, or size it from the banner itself.",
+ "error": null
+}

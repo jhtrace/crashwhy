@@ -1,0 +1,85 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 36.6,
+ "tool_calls": 20,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "info sharedlibrary",
+  "frame 1",
+  "list app.cpp:330,375",
+  "info symbol 0x000056327ec7f650",
+  "disassemble ComputeFee",
+  "info proc mappings",
+  "x/6i 0x56327f07f670",
+  "info functions @plt",
+  "disassemble 0x7f236c50c060,0x7f236c50c0a0",
+  "info functions vendor",
+  "x/12i 0x56327f07f640",
+  "x/30i 0x56327f07f6c0",
+  "x/40i 0x56327f07f733",
+  "info functions Plugin|Warm|Patch"
+ ],
+ "turns": 21,
+ "cost_usd": 0.13765180000000002,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 20653,
+  "cache_read_input_tokens": 191718,
+  "output_tokens": 3582,
+  "output_tokens_details": {
+   "thinking_tokens": 883
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 20653,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1044,
+    "cache_read_input_tokens": 27329,
+    "cache_creation_input_tokens": 2492,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2492
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash comes from `WarmCaches()` in fabd. It overwrites a byte of `ComputeFee`'s machine code at run time, and the next call to `ComputeFee` jumps to an address that isn't mapped.\n\n- **Crash site:** Thread 1 got SIGSEGV at `0x56327ec7f650`, which isn't mapped. Frame 1 is `ComputeFee(plan=0, units=10)` at `app.cpp:347`, called from the `ServeBilling` thread lambda at `app.cpp:371`. The `plan=0` is not the cause, because the code at the crash site never uses it.\n- **Corrupted call:** `ComputeFee` starts with `call 0x56327ec7f650`. The compiler meant `call RateFor`, and `RateFor` is at `0x56327f07f650`. The two addresses differ by exactly `0x400000`, which is one flipped bit (bit 22) in the call's 32-bit offset.\n- **What flipped it:** `WarmCaches()` (at `0x56327f07f6e0`) scans the bytes of `ComputeFee` for an `0xe8` call opcode. It then opens a file with `open()`, reads one byte, XORs it with `0x40`, and writes it back with `pwrite(fd, &b, 1, addr)`. It does this through a file descriptor onto the process's own memory, which is how it gets past the read-only code pages. That XOR changes the call's target to an unmapped address.\n- **Where plugin.so and libvendor.so fit:** The core has no frames from `plugin.so`, and `libvendor.so` is only loaded. Neither is involved in this crash.\n- **Source files:** `/src/fabd/app.cpp` isn't on this machine, so I read the logic from the disassembly rather than the source.\n\nRoot cause: `WarmCaches()` in fabd patches `ComputeFee`'s own code at run time (it XORs a byte of the `call RateFor` offset with `0x40`). That turns the call into one to the unmapped address `0x56327ec7f650`, so the next `ServeBilling` thread to run `ComputeFee` takes SIGSEGV.\n\nFix here: Remove the code-patching `open`/`pwrite` loop from `WarmCaches()` in fabd's `app.cpp`. If it is meant to warm caches, make it touch data, not edit instructions.",
+ "error": null
+}

@@ -1,0 +1,75 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 28.5,
+ "tool_calls": 15,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "thread apply all bt full",
+  "core-file /tmp/cases/case06/core",
+  "thread apply all bt full",
+  "thread apply all -q bt 8",
+  "print g_dbLock",
+  "info threads",
+  "info line app.cpp:419",
+  "info functions app.cpp",
+  "info functions ^[A-Z]",
+  "info symbol 0x5600fb6bd884",
+  "disassemble /s SaveRecord"
+ ],
+ "turns": 16,
+ "cost_usd": 0.17609480000000005,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 31667,
+  "cache_read_input_tokens": 247688,
+  "output_tokens": 2461,
+  "output_tokens_details": {
+   "thinking_tokens": 367
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 31667,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 718,
+    "cache_read_input_tokens": 39199,
+    "cache_creation_input_tokens": 1633,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1633
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've found the bug and am writing it up now.\n\n`SaveRecord()` locks `g_dbLock`. When its argument is NULL or an empty string, it returns -1 without unlocking. I confirmed that in the disassembly: the `je` at +31/+36 jumps to +64, which sets `eax=-1` and jumps to +55, skipping the unlock call at +48.\n\n**What happened**\n- Thread 1, the watchdog (`Watchdog` at app.cpp:76), called `abort()` from `WatchdogExpired` at app.cpp:70. That is why the core is SIGABRT. The watchdog was only reporting the hang.\n- Threads 23, 24 and 25 (LWP 3156, 3157, 3158) are stuck in `FlushDb()` at app.cpp:419, waiting on `g_dbLock`.\n- `g_dbLock` shows `__owner = 3155`, `__lock = 2` and `__nusers = 1`. LWP 3155 is not in the core, so that thread had already exited while holding the mutex.\n- Nothing can ever release it, so the lock stays held and the `FlushDb` threads block until the watchdog fires.\n\nI didn't find which caller passed the bad record. The source files weren't available, so I worked from the disassembly. I also didn't look into `libvendor.so`; no thread was inside it at the time of the crash.\n\nRoot cause: `SaveRecord()` in `/src/fabd/app.cpp` (lines 408-415) returns -1 on a NULL or empty record without calling `pthread_mutex_unlock(&g_dbLock)`. The thread that hit that path (LWP 3155) exited still holding the lock. `FlushDb()` (app.cpp:419) then blocked forever, and the watchdog aborted the process.\nFix here: In `SaveRecord()`, validate the argument before taking the lock, or use `std::lock_guard<std::mutex>` so every return path unlocks. Do the same for any other function that locks `g_dbLock` manually.",
+ "error": null
+}
