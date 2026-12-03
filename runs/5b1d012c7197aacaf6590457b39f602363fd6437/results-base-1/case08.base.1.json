@@ -1,0 +1,78 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 38.0,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case08/",
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "info proc mappings",
+  "disassemble /s RunTimers",
+  "info symbol 0x7f7ab118c160",
+  "info functions Plugin|plugin|Timer|Unload|Load",
+  "x/24gx &g_timers",
+  "info symbol 0x7f7ab1190000",
+  "info sharedlibrary",
+  "x/s 0x7f7ab118d000",
+  "x/s 0x5576c08000d8"
+ ],
+ "turns": 18,
+ "cost_usd": 0.1107031,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 16491,
+  "cache_read_input_tokens": 168351,
+  "output_tokens": 2786,
+  "output_tokens_details": {
+   "thinking_tokens": 354
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 16491,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 889,
+    "cache_read_input_tokens": 25092,
+    "cache_creation_input_tokens": 564,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 564
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've collected enough from the core to answer, so I'm writing it up now.\n\n**What happened:** `fabd --role 5` died with SIGSEGV on thread 1 (LWP 3000), in the plugin timer thread started by `ServePlugins`.\n\n- **Crash site:** frame #0 is at `0x7f7ab118c160`, which has no symbol. The caller is `RunTimers()` at `app.cpp:296`. It copies the timer entry under `g_timerLock`, unlocks, then calls `t.fn(t.ctx)`.\n- **The stale timer:** `g_timers[1]` has `name=\"heartbeat\"`, `fn=0x7f7ab118c160` and `ctx=0x5576df52dd60`. The next word, `0x7f7ab118d000`, can't be read from the core.\n- **Where that address sits:** `fn` lies in a gap between `libgcc_s` and `libvendor.so` (`0x7f7ab1186000` to `0x7f7ab1190000`). Nothing is mapped there. `plugin.so` appears in neither the mappings nor the loaded-library list, so it was mapped earlier and then unloaded.\n- **Why it faulted:** the heartbeat timer was registered with a function pointer inside `plugin.so`. The plugin was later unloaded (`dlclose`), but the timer entry was never removed. The next `RunTimers` tick called into unmapped memory.\n- **Not the vendor library:** `libvendor.so` is mapped and isn't involved in the crash.\n\n**Caveats:**\n- I couldn't read the source (`/src/fabd/app.cpp` isn't available), so the `dlclose` is inferred from the mappings. I didn't see the call itself.\n- There is also a lock-gap race. `RunTimers` releases `g_timerLock` before calling `fn`, so even a correct unregister could race with a tick that has already copied the entry. The unregister has to wait for any in-flight callback to finish.\n\nRoot cause: `plugin.so` was unloaded while its \"heartbeat\" timer was still registered in `g_timers`. `RunTimers` then called the dangling function pointer `0x7f7ab118c160` in unmapped memory.\n\nFix here: in `fabd`'s plugin unload path (`app.cpp`, the code around `ServePlugins` and `RunTimers`), unregister all of a plugin's timers before calling `dlclose`. Also make `RunTimers` hold the lock, or use a reference count, so no callback is still running when the plugin is unloaded. `plugin.so` should also cancel its own timers in its shutdown hook.",
+ "error": null
+}

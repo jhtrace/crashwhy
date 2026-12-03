@@ -1,0 +1,110 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 78.0,
+ "tool_calls": 33,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case03/core",
+  "set solib-search-path /tmp/cases/case03",
+  "frame 9",
+  "x/12gx 0x7f5ae0000bc0-16",
+  "info symbol 0x7f5ae0000bc0",
+  "x/s 0x7f5ae0000b60",
+  "thread apply all bt 8",
+  "x/12s 0x7f5ae0000b00",
+  "disassemble /s TrimCache",
+  "info symbol 0x562db2b07fbd",
+  "x/8gx &g_cache",
+  "x/24gx 0x7f5ae0000b00",
+  "info sharedlibrary",
+  "disassemble /s ServeHello",
+  "info functions vendor",
+  "disassemble vendor_render",
+  "info line app.cpp:136",
+  "find /b 0x562db2b07000, 0x562db2b0b000, 'F','A','B','N','E','T'",
+  "info functions Hello|Banner|Cache|Build|Render",
+  "x/s &g_banner",
+  "disassemble /s 0x562db2b06f60,0x562db2b07100",
+  "info functions ServeHello",
+  "info line *0x562db2b07076",
+  "disassemble /s 'std::thread::_State_impl<std::thread::_Invoker<std::tuple<ServeHello()::<lambda()> > > >::_M_run'",
+  "print (long)g_frameSize",
+  "disassemble /s SendHello",
+  "disassemble FillCache",
+  "disassemble BuildFrame"
+ ],
+ "turns": 34,
+ "cost_usd": 0.3842847,
+ "usage": {
+  "input_tokens": 38,
+  "cache_creation_input_tokens": 66172,
+  "cache_read_input_tokens": 643307,
+  "output_tokens": 5519,
+  "output_tokens_details": {
+   "thinking_tokens": 1241
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 66172,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 961,
+    "cache_read_input_tokens": 74653,
+    "cache_creation_input_tokens": 684,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 684
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption in our own code, and the cause is an unbounded string copy. It is not a vendor or plugin bug.\n\n**How it fails**\n- The process (`fabd --role 1`) aborted with SIGABRT. glibc printed `free(): invalid size` while thread 1 was running `TrimCache()` at `app.cpp:120`.\n- `TrimCache` frees the `g_cache` entries with `free()`. The entry it tried to free is `0x7f5ae0000bc0`, and its chunk size field (at `0x\u2026bb8`) holds ASCII text, `\"=on ok\\0\\0\"`. That is not a valid size.\n- The text before it is the global `g_banner`: `FABNET/2.1 route=EU-WEST-3 stats=on build=2026.11.30-rc4 node=fab-07 tls=on ok`. That string is 79 characters plus a NUL, so 80 bytes.\n- The `ServeHello` lambda (`app.cpp:129-135`) does `g_frames[i] = malloc(g_frameSize)` for four frames. `g_frameSize` is 64 in the core, so each frame has 72 usable bytes (chunk size 0x50).\n- `SendHello(i)` calls `BuildFrame(g_frames[i], g_banner)`. `BuildFrame` is an unbounded byte-by-byte copy loop (`strcpy`-style) with no length argument.\n- The 80-byte banner therefore overruns each 64-byte frame by 8 bytes or more. It overwrites the size field of the next heap chunk, which is the following `g_cache` entry (allocated by `FillCache` right after each frame). The later `free()` in `TrimCache` finds the garbage size and aborts.\n- The crash shows up in `TrimCache`, but the bad write happened earlier in `BuildFrame`. The banner probably grew when the build string became `2026.11.30-rc4` or the node name was added, and the 64-byte frame size was never changed.\n\n**Not the cause**\n`libvendor.so`'s `vendor_render` is bounds-checked. `plugin.so` isn't loaded in this core.\n\nRoot cause: `BuildFrame` copies `g_banner` (80 bytes with the NUL) into `malloc(g_frameSize)` buffers of only 64 bytes with no length check, so it overruns each frame and overwrites the next chunk's malloc header. `free()` in `TrimCache` (`app.cpp:120`) then aborts.\n\nFix here: in `fabd/app.cpp`, make `BuildFrame` bounded, e.g. `BuildFrame(char* dst, size_t cap, const char* src)` using `snprintf` or `strlcpy`-style truncation. Also size `g_frameSize` (`app.cpp:130`) from `strlen(g_banner)+1` instead of the hard-coded 64.",
+ "error": null
+}

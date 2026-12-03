@@ -1,0 +1,55 @@
+{
+ "case": "case08",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 13.8,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "print g_timers",
+  "list app.cpp:265,335"
+ ],
+ "turns": 5,
+ "cost_usd": 0.045634299999999996,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 7603,
+  "cache_read_input_tokens": 52723,
+  "output_tokens": 993,
+  "output_tokens_details": {
+   "thinking_tokens": 60
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 7603,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 576,
+    "cache_read_input_tokens": 16080,
+    "cache_creation_input_tokens": 689,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 689
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call into a plugin that had already been unloaded. I didn't have the source, so I never saw which plugin registered the entry. The triage output and the `g_timers` contents are the evidence.\n\n- Thread 1 took SIGSEGV in `RunTimers` (app.cpp:296). It called a function pointer at 0x7f7ab118c160, which isn't in any loaded module.\n- That pointer is `g_timers[1].fn`. The entry's `name` pointer (0x7f7ab118d000) also points to unmapped memory. Its `ctx` is a heap pointer.\n- Both pointers sit in the address range where a plugin's code and strings had been mapped. That means the callback and its name string came from a library that is no longer mapped.\n- `g_timers[0]` is the live `HeartbeatTimer` from the main program.\n- `UnloadPlugins` (app.cpp:318) calls `dlclose()` on the plugin. The timer entry stays in `g_timers`, and the timer thread (app.cpp:328) later runs it.\n\nRoot cause: A plugin registered a timer through `RegisterTimer` (app.cpp:272). `UnloadPlugins` (app.cpp:318) then called `dlclose()` on it without removing the entry. `RunTimers` (app.cpp:296) later called the leftover function pointer in the unmapped plugin.\nFix here: Call `UnregisterTimer` (app.cpp:283) for the plugin's entries before `dlclose()` in `UnloadPlugins` (app.cpp:318). Better still, do it in the plugin's shutdown hook. Also make `RunTimers` and `UnregisterTimer` synchronize so a callback can't be mid-call during unload.",
+ "error": null
+}

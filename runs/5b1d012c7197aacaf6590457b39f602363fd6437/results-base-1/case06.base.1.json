@@ -1,0 +1,95 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 51.6,
+ "tool_calls": 25,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case06/",
+  "core-file /tmp/cases/case06/core",
+  "set solib-search-path /tmp/cases/case06",
+  "thread apply all bt 8",
+  "frame 5",
+  "info source",
+  "info variables g_",
+  "disassemble /s Watchdog",
+  "print g_configReady",
+  "disassemble /s AcceptLoop",
+  "info symbol 0x55f548644929",
+  "disassemble /s main",
+  "info functions LoadConfig|Config|Plugin|Init",
+  "info functions -n .",
+  "info functions app.cpp",
+  "find /h 0x55f548644000, 0x55f548645000, (int)0x55f54864916c",
+  "info functions -n ^[A-Z][A-Za-z]*\\(",
+  "info functions ^[A-Z][A-Za-z]*[(]",
+  "disassemble /s InitConfig",
+  "print g_cfgText",
+  "print g_configPort"
+ ],
+ "turns": 26,
+ "cost_usd": 0.23018169999999996,
+ "usage": {
+  "input_tokens": 36,
+  "cache_creation_input_tokens": 35302,
+  "cache_read_input_tokens": 492117,
+  "output_tokens": 3969,
+  "output_tokens_details": {
+   "thinking_tokens": 717
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 35302,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 917,
+    "cache_read_input_tokens": 44006,
+    "cache_creation_input_tokens": 461,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 461
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "fabd aborted because its own watchdog fired after 2 seconds. The config was never accepted, so the accept loop was stuck waiting for it.\n\n- **Crash thread:** Thread 1 is `Watchdog()` (`app.cpp:76`). It sleeps 2 seconds, then calls `WatchdogExpired()`, which calls `abort()` (`app.cpp:70`).\n- **Stuck thread:** Thread 23 is in `AcceptLoop()` at `app.cpp:392`. It busy-spins on `while(!g_configReady)`, which still reads 0 in the core.\n- **Everything else is idle:** The pool workers are parked on the condition variable. The main thread is in `sleep`. No thread is inside `plugin.so` or `libvendor.so`, so this is not a vendor hang.\n- **Where the flag is set:** `InitConfig(const char*)` (`app.cpp:381-388`) is the only writer. It runs `strtol(arg, NULL, 10)` and sets `g_configReady=1` and `g_configPort` only if the result is between 1 and 65535. Otherwise it returns -1 and leaves the flag at 0.\n- **The bad config:** `g_cfgText` holds `\"port=8080\"`, and `g_configPort` is 0. `strtol` can't parse the `port=` prefix, so it returns 0 and the config is rejected. I didn't see the call to `InitConfig` (it is inlined in `main`), so I'm inferring that this string is the argument.\n\nTwo further problems make this worse:\n- The failure is silent: `InitConfig` returns -1 and nothing handles it.\n- `AcceptLoop` waits with no timeout, so a rejected config can only end in the watchdog abort.\n\nRoot cause: `InitConfig` is given the raw config line `\"port=8080\"`. `strtol` returns 0 on it, so `g_configReady` is never set, and `AcceptLoop` spins on it until the watchdog aborts the process. Nothing handles the -1 return.\n\nFix here: `InitConfig` and its caller in `/src/fabd/app.cpp` (around lines 381-388). Parse the `key=value` line and pass only `\"8080\"` to `strtol`. Log and fail fast if `InitConfig` returns -1. Make the `AcceptLoop` wait at line 392 a proper wait with an error path, instead of an unbounded spin on a plain `volatile int`.",
+ "error": null
+}

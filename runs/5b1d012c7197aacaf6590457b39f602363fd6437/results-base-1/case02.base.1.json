@@ -1,0 +1,85 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 52.1,
+ "tool_calls": 21,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case02/core",
+  "set solib-search-path /tmp/cases/case02",
+  "frame 1",
+  "x/14i $pc-40",
+  "info registers rdi rax rsi",
+  "info symbol 0x55681dd32128",
+  "x/gx 0x55681dd32128",
+  "thread apply all bt 6",
+  "disassemble ServeSessions",
+  "info functions Session|Control|Poller",
+  "disassemble 'ServeSessions()'",
+  "info line app.cpp:466",
+  "x/60i 0x55681dd2cf00",
+  "x/12i _Z12OnDisconnectv",
+  "x/8i _Z12CloseSessionv"
+ ],
+ "turns": 22,
+ "cost_usd": 0.18436720000000004,
+ "usage": {
+  "input_tokens": 32,
+  "cache_creation_input_tokens": 29987,
+  "cache_read_input_tokens": 347752,
+  "output_tokens": 2958,
+  "output_tokens_details": {
+   "thinking_tokens": 201
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 29987,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 729,
+    "cache_read_input_tokens": 38582,
+    "cache_creation_input_tokens": 570,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 570
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a NULL-pointer dereference in `HandleRequest`. The session was already closed.\n\n- **Where it crashed:** thread 1 died with SIGSEGV in `strlen`, called from `HandleRequest(\"stats\")` at `/src/fabd/app.cpp:455`. The call is `strlen(g_session + 4)`, and `g_session` is NULL in the core (`rdi=0x4`).\n- **Why it is NULL:** `main` allocates the session with `calloc(1, 0x24)` and stores it in `g_session`. It sets the name field at offset 4 to \"operator\". `main` then runs the `ServeSessions` lambdas and `OnDisconnect` as separate threads. `OnDisconnect` calls `CloseSession`, which sets `g_session = NULL`, closes the fd and frees the session. A later `HandleRequest` thread then reads `g_session` without a NULL check.\n- **Why it is a race:** `g_session` is a plain global with no lock or refcount. Nothing orders `HandleRequest` before the disconnect, and nothing stops a request from running after it. `HandleRequest` reads the global twice (the `strlen` call, then `vendor_render`), so even a non-NULL value could be freed between the two reads.\n- **Not the cause:** `libvendor.so` isn't at fault. Its `vendor_render` was never reached, and the crash is in our code.\n\nI couldn't read the source, because `/src/fabd/app.cpp` wasn't available. This comes from the disassembly and the core's state.\n\nRoot cause: `HandleRequest` (`app.cpp:455`) uses the global `g_session` without a NULL check or synchronization. `CloseSession`, called from `OnDisconnect`, sets it to NULL and frees it, so a request that runs after or during the disconnect calls `strlen(NULL+4)` and segfaults.\n\nFix here: in `app.cpp`, protect `g_session` with a mutex or a `shared_ptr`. `HandleRequest` should take a local copy under the lock, return early if it is NULL, and use only that copy. `CloseSession` should null and free the session under the same lock, or after the request threads have finished.",
+ "error": null
+}

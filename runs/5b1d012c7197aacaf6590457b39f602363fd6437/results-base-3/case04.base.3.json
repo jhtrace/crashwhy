@@ -1,0 +1,93 @@
+{
+ "case": "case04",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 66.0,
+ "tool_calls": 24,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case04/core",
+  "set solib-search-path /tmp/cases/case04",
+  "bt 15",
+  "info registers rip rsp rax rdi rsi",
+  "frame 1",
+  "x/12i 0x564d5be31650",
+  "info symbol 0x564d5be349d8",
+  "x/5xb 0x564d5be31674",
+  "info symbol 0x564d5be31674",
+  "shell objdump -d /tmp/cases/case04/fabd --start-address=0x1670 --stop-address=0x1680 | tail -5; ls /tmp/cases/case04",
+  "shell objdump -d /tmp/cases/case04/fabd | grep -A4 '<_Z10ComputeFeeii>:'",
+  "shell objdump -d /tmp/cases/case04/plugin.so | grep -B2 -A12 -i 'ComputeFee\\|RateFor' | head -60; nm -D /tmp/cases/case04/plugin.so /tmp/cases/case04/libvendor.so | head -30",
+  "shell objdump -d --no-show-raw-insn /tmp/cases/case04/plugin.so | sed -n '/<plugin_init>:/,/^$/p;/<plugin_shutdown>:/,/^$/p;/<_Z.*>:/,/^$/p' | head -80; objdump -d --no-show-raw-insn /tmp/cases/case04/plugin.so | grep -c mprotect",
+  "info sharedlibrary",
+  "shell objdump -d --no-show-raw-insn /tmp/cases/case04/libvendor.so | sed -n '/<vendor_checksum>:/,/^$/p;/<vendor_render>:/,/^$/p'; objdump -s -j .rodata /tmp/cases/case04/plugin.so",
+  "info proc mappings",
+  "compare-sections .text",
+  "thread apply all bt 4",
+  "disassemble StatsPoller",
+  "disassemble ControlReader"
+ ],
+ "turns": 25,
+ "cost_usd": 0.20352520000000002,
+ "usage": {
+  "input_tokens": 32,
+  "cache_creation_input_tokens": 29718,
+  "cache_read_input_tokens": 312692,
+  "output_tokens": 5332,
+  "output_tokens_details": {
+   "thinking_tokens": 1421
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 29718,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1177,
+    "cache_read_input_tokens": 37859,
+    "cache_creation_input_tokens": 1026,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1026
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in the program's own machine code, not in its data. The core doesn't show what changed it.\n\n**What the core shows**\n- Thread 1 (LWP 2843) died with SIGSEGV at `0x564d5ba31650`. That address is in no mapping. The call stack is `ServeBilling` lambda \u2192 `ComputeFee(plan=0, units=10)` (app.cpp:347) \u2192 `0x564d5ba31650`.\n- In `ComputeFee`, the instruction at +4 is `call RateFor(int)`. In the core its bytes are `e8 d7 ff bf ff`, so the call goes to `0x564d5ba31650`.\n- In the `fabd` file on disk the same instruction is `e8 d7 ff ff ff`, which targets `RateFor` at `0x564d5be31650`.\n- Only one bit differs, the `0x400000` bit of the call's 32-bit offset. `gdb compare-sections .text` also reports a mismatch between the core and the file.\n- So the in-memory copy of `fabd`'s code was modified after load. The program jumped to an address 4 MB below `RateFor` and crashed. The 4 MB shift is exactly that one bit.\n\n**What I ruled out**\n- `ComputeFee`, `RateFor`, `StatsPoller` and `ControlReader` all look correct. The 64-byte read in `ControlReader` fits its buffer.\n- `libvendor.so` is loaded but isn't in any frame on the crashing path. It has only `vendor_checksum` and `vendor_render`, so I have no evidence against it.\n- `plugin.so` is not mapped in the core at all.\n  - It has no `mprotect` call.\n  - `plugin_init` allocates 68 bytes and writes within them.\n  - `plugin_shutdown` frees `g_state` and sets it to NULL.\n  - `plugin_init` registers `OnFlush` with `RegisterTimer`. If the host kept that callback after unloading the plugin, it would call unmapped code. That would crash at a different address, not at this one.\n\nI can't name the writer from this core. A one-bit change in a read-only code page points to bad RAM or a bit flip on the host, or to something that made the code page writable and then wrote through a bad pointer. A bad pointer on its own can't write to a read-only page. The plugin and the vendor library don't do that in the code I read.\n\n**Checks to run next**\n- Compare the `fabd` file on the crashed host with the build artifact, for example with a checksum. If it differs, the binary was corrupted on disk or in transit.\n- Run a memory test on that host and look for other crashes there.\n- If it keeps happening on healthy hardware, look for anything that calls `mprotect` or `mmap` on `fabd`'s text pages, or patches code at runtime.\n\nRoot cause: The call to `RateFor` in `ComputeFee` was corrupted in memory by a single flipped bit, so the program jumped to the unmapped address `0x564d5ba31650` instead of `0x564d5be31650`. This is not a logic bug in `ComputeFee` or `RateFor`, and I couldn't identify what changed the byte.\nFix here: Replace the `fabd` binary on the crashed host with a verified copy and run a memory test on that host. If it recurs elsewhere, find what makes `fabd`'s code pages writable (`mprotect`, runtime patching). Don't change `ComputeFee` or `RateFor` for this.",
+ "error": null
+}

@@ -1,0 +1,65 @@
+{
+ "case": "case02",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 17.7,
+ "tool_calls": 9,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "list app.cpp:435,470",
+  "info locals",
+  "x/12i $pc-30",
+  "info symbol 0x55681dd2e8de",
+  "thread apply 2 22 bt",
+  "print g_session"
+ ],
+ "turns": 10,
+ "cost_usd": 0.0636318,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 9744,
+  "cache_read_input_tokens": 69218,
+  "output_tokens": 1771,
+  "output_tokens_details": {
+   "thinking_tokens": 110
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 9744,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 871,
+    "cache_read_input_tokens": 16651,
+    "cache_creation_input_tokens": 2259,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2259
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null pointer dereference of `g_session`. I couldn't see which thread cleared it. That thread had already finished or run its course by the time the core was written.\n\n- **Crash site:** Thread 1 took SIGSEGV in `strlen`, called from `HandleRequest(\"stats\")` at `app.cpp:455`. The disassembly shows `mov rax,[g_session]` followed by `lea rdi,[rax+4]` and `call strlen`. So `HandleRequest` passes `g_session->name`, which sits at offset 4, to `strlen`. `g_session` is 0x0 in the core, so the fault address is 0x4.\n- **Who clears it:** The triage found that `CloseSession` (`app.cpp:442`) sets `g_session` to NULL. `OnDisconnect` (`app.cpp:449`) calls `CloseSession`. `main` sets it at `app.cpp:461`.\n- **Race:** `HandleRequest` has no NULL check and takes no lock against `OnDisconnect`. A disconnect that arrives while a \"stats\" request is running leaves `HandleRequest` dereferencing a pointer that is now NULL.\n- **Other threads:** They are not involved. Sixteen pool workers are idle, three `StatsPoller` threads are sleeping, `ControlReader` is blocked in `read`, and `main` is in `join`.\n- **Not checked:** The source files weren't available, so I worked from the disassembly and the triage's line numbers. I also didn't confirm which thread called `OnDisconnect`. `libvendor.so` is loaded, so the disconnect callback may come from it. `plugin.so` isn't loaded in this core.\n\nRoot cause: `HandleRequest` (`app.cpp:455`) reads the global `g_session` and calls `strlen(g_session->name)` without a NULL check or any lock. `OnDisconnect` calls `CloseSession` (`app.cpp:442`), which sets `g_session` to NULL, and it can do so on another thread while a request is in flight. `strlen` then faults at address 0x4.\n\nFix here: In `app.cpp`, protect `g_session` with a mutex or a `shared_ptr` snapshot. `HandleRequest` (line 455) should take a local copy of the session under the lock, return an error if it is NULL, and use only that copy. `CloseSession` (line 442) should clear the global under the same lock. It should free the session only after in-flight requests have finished.",
+ "error": null
+}

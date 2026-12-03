@@ -1,0 +1,87 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 44.5,
+ "tool_calls": 21,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case02/core",
+  "set solib-search-path /tmp/cases/case02",
+  "bt 15",
+  "frame 1",
+  "info registers rdi rsi rip",
+  "list app.cpp:440,460",
+  "disassemble HandleRequest",
+  "print g_session",
+  "info symbol 0x55681dd32128",
+  "thread apply all bt 6",
+  "disassemble ServeSessions",
+  "disassemble ControlReader",
+  "info functions ^[A-Z]",
+  "x/4i 0x55681dd2e8de-0x0",
+  "disassemble CloseSession",
+  "disassemble OnDisconnect",
+  "disassemble 0x55681dd2d024-0x60,0x55681dd2d024+0x20"
+ ],
+ "turns": 22,
+ "cost_usd": 0.1725893,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 29499,
+  "cache_read_input_tokens": 238013,
+  "output_tokens": 3074,
+  "output_tokens_details": {
+   "thinking_tokens": 270
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 29499,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 853,
+    "cache_read_input_tokens": 35822,
+    "cache_creation_input_tokens": 2844,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2844
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-close race on `g_session`. `HandleRequest` read it after `CloseSession` had already set it to NULL. This was a data race in fabd's own code. `libvendor.so` and the plugin were not involved.\n\n**Evidence**\n- Thread 1 died with SIGSEGV in `strlen`, called from `HandleRequest(\"stats\")` at `app.cpp:455`. It is a thread spawned from `ServeSessions`.\n- The disassembly of `HandleRequest` loads `g_session` and calls `strlen(g_session + 4)`, which is the session name. The crash had `rdi=0x4`, so `g_session` was NULL. `print g_session` in the core shows `(Session *) 0x0`.\n- `CloseSession` (`app.cpp:439`, also reached through `OnDisconnect` at `app.cpp:447`) does the following:\n  ```\n  rbx = g_session; g_session = NULL; close(rbx->fd); free(rbx);\n  ```\n  It has no lock.\n- `HandleRequest` has no NULL check and takes no lock. It reads `g_session` directly, so the disconnect handler can clear and free the session in the middle of a request.\n- Every other thread was idle: pool workers waiting on a condition variable, stats pollers sleeping, and the control reader waiting in `read`. The disconnect thread had already finished, so the race had already happened by the time of the dump.\n\nRoot cause: `g_session` is a global shared between request-handling threads and the disconnect path (`CloseSession`/`OnDisconnect`). `CloseSession` NULLs and frees it with no synchronization, and `HandleRequest` (`app.cpp:452-455`) dereferences it without a check. A \"stats\" request that overlapped a disconnect passed NULL+4 to `strlen`.\n\nFix here: `/src/fabd/app.cpp`, `HandleRequest` (line ~455) and `CloseSession` (line ~439). Protect `g_session` with a mutex, or make it a `shared_ptr` that each request copies once at the start. Have `HandleRequest` return an error when the session is gone, and stop `CloseSession` from freeing the session while a request is still using it.",
+ "error": null
+}

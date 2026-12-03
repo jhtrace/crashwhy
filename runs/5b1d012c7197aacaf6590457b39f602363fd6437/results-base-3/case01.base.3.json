@@ -1,0 +1,80 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 41.9,
+ "tool_calls": 18,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case01/core",
+  "set solib-search-path /tmp/cases/case01",
+  "sharedlibrary",
+  "x/6i $pc-8",
+  "info registers rdi rsi rdx rax rcx",
+  "frame 1",
+  "info locals",
+  "list 150,175",
+  "info symbol 0x5618f1c87000",
+  "x/30i $pc-0x60",
+  "info proc mappings",
+  "x/2gx *(long*)0x5618f1c860e8",
+  "thread apply all bt 6"
+ ],
+ "turns": 19,
+ "cost_usd": 0.16222579999999998,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 29563,
+  "cache_read_input_tokens": 137238,
+  "output_tokens": 3021,
+  "output_tokens_details": {
+   "thinking_tokens": 508
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 29563,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1230,
+    "cache_read_input_tokens": 23190,
+    "cache_creation_input_tokens": 13790,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 13790
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free of the shared `g_ring` buffer. The `ResetRing` thread frees it while the `PumpRing` thread is still reading it. Both threads belong to `fabd`; `libvendor.so` is only where the fault lands.\n\n- **Where it crashed:** thread 1 took SIGSEGV in `vendor_checksum`, called from `PumpRing()` at `app.cpp:167`. It faulted on `movzbl (%rdi),%edx` with `rdi=0x5618f1c87000`. That is the first byte past the end of `fabd`'s mapped data, `0x5618f1c86000\u20130x5618f1c87000`, so the read ran off the end of the mapping.\n- **What `PumpRing` passes:** it loads `g_ring` and calls `vendor_checksum(g_ring->data, g_ring->len)`.\n- **State of `g_ring`:** the object at `g_ring` has `data = 0x5618f1c85960` and `len = 0x2f5179aba5a00d7c`. The pointer is not a heap address, and the length is garbage. This looks like freed-chunk metadata, which glibc's tcache allocator writes into the first 16 bytes of a freed block. The checksum then ran over that huge length until it hit unmapped memory.\n- **Who freed it:** `ResetRing()` at `app.cpp` (run from the `ServeRing` lambda thread) calls `free(g_ring->data)` and then `free(g_ring)`. It takes no lock and doesn't null `g_ring`. The core shows `PumpRing` still using the pointer afterwards. The main thread is only joining at `app.cpp:176`.\n- **Why it isn't the vendor's bug:** `vendor_checksum` did what it was asked to do with the pointer and length it received.\n\nRoot cause: `ResetRing()` frees `g_ring->data` and `g_ring` with no synchronization while `PumpRing()` (`app.cpp:167`) is still reading them, so `PumpRing` passes a freed pointer with a garbage length to `vendor_checksum`, which reads off the end of the mapping.\nFix here: `fabd` `app.cpp`, in `ResetRing`/`PumpRing`/`ServeRing`. Guard `g_ring` with a mutex or `shared_ptr`, or join the `PumpRing` thread before `ResetRing` frees the ring. `PumpRing` should also copy the pointer and length under that lock and skip the call when the ring is null.",
+ "error": null
+}

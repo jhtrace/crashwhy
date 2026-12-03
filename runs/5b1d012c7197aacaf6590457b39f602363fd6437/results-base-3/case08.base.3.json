@@ -1,0 +1,92 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 57.8,
+ "tool_calls": 24,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "info sharedlibrary",
+  "info proc mappings",
+  "frame 1",
+  "disassemble RunTimers",
+  "info functions .",
+  "x/18gx &_ZL8g_timers",
+  "info symbol 0x00007f7ab118c160",
+  "info functions Timer|Plugin|dlclose|Unload|Register",
+  "info functions ^_Z[0-9]+[A-Z]",
+  "info line app.cpp:296",
+  "info functions app.cpp",
+  "info functions -n (Timer|Plugin|Serve|Load|Unload|Reg)",
+  "info functions Plugin",
+  "info functions Timer",
+  "disassemble UnloadPlugins",
+  "x/s 0x5576c0800068",
+  "shell objdump -d --no-show-raw-insn /tmp/cases/case08/plugin.so | grep -A25 -E \"<plugin_(shutdown|init)>:\""
+ ],
+ "turns": 25,
+ "cost_usd": 0.14724879999999999,
+ "usage": {
+  "input_tokens": 36,
+  "cache_creation_input_tokens": 19204,
+  "cache_read_input_tokens": 350308,
+  "output_tokens": 3533,
+  "output_tokens_details": {
+   "thinking_tokens": 441
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 19204,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 756,
+    "cache_read_input_tokens": 27338,
+    "cache_creation_input_tokens": 1033,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1033
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've found the cause. The program crashed in a timer callback that pointed into plugin.so after the plugin had been unloaded.\n\n**What the core dump shows**\n- Thread 1 crashed with SIGSEGV at `0x7f7ab118c160`. That address is in no mapped region. The call is `call *%rbp` in `RunTimers` (`/src/fabd/app.cpp:296`), running on a `ServePlugins` worker thread.\n- The mappings in the core contain no `plugin.so`. `libvendor.so` and the system libraries are still mapped.\n- `g_timers[1]` still holds `fn=0x7f7ab118c160` and `arg=0x5576df52dd60`. The offset `0x160` matches `OnFlush` at `0x1160` in `plugin.so`, so this is the plugin's flush callback.\n- `plugin_init` calls `RegisterTimer(OnFlush, g_state, ...)` and never saves the timer ID it gets back.\n- `plugin_shutdown` only frees `g_state`.\n- `UnloadPlugins` (`app.cpp:314`) calls `plugin_shutdown` and then `dlclose(g_plugin)`. Neither step calls `UnregisterTimer`.\n- `RunTimers` copies the function pointer under the lock, releases the lock, and then calls it. The next tick therefore called `OnFlush` in the unmapped region.\n\n`libvendor.so` is not involved.\n\nRoot cause: `UnloadPlugins` calls `dlclose` on `plugin.so` while its `OnFlush` timer is still registered in `g_timers`. The timer thread then calls that dangling function pointer, which now points into an unmapped region. Its `arg` was also freed by `plugin_shutdown`.\n\nFix here: in `plugin.so`, have `plugin_init` keep the ID returned by `RegisterTimer` and have `plugin_shutdown` call `UnregisterTimer(id)` before `free(g_state)`. In `fabd`, make `UnregisterTimer` wait for any callback that is running (or run callbacks while holding the lock), so that `UnloadPlugins` in `app.cpp` can't `dlclose` while `RunTimers` still holds a copy of the pointer.",
+ "error": null
+}

@@ -1,0 +1,76 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 38.0,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case02/core",
+  "set solib-search-path /tmp/cases/case02",
+  "frame 1",
+  "info registers rdi rsi rax",
+  "x/12i $pc-40",
+  "p g_session",
+  "info symbol 0x7efc5a9ebfb0",
+  "thread apply all bt 6",
+  "disassemble /s ServeSessions",
+  "info line *0x55681dd2d024",
+  "disassemble 0x55681dd2cf40,0x55681dd2d040"
+ ],
+ "turns": 17,
+ "cost_usd": 0.1549692,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 27936,
+  "cache_read_input_tokens": 185512,
+  "output_tokens": 2463,
+  "output_tokens_details": {
+   "thinking_tokens": 189
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 27936,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 837,
+    "cache_read_input_tokens": 33432,
+    "cache_creation_input_tokens": 3669,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3669
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null pointer dereference in our code. `HandleRequest` reads `g_session` after `OnDisconnect` has already cleared it.\n\n- **Crash site:** Thread 1 died with SIGSEGV inside `strlen`, called from `HandleRequest(what=\"stats\")` at `/src/fabd/app.cpp:455`.\n- **The pointer:** The instruction before the call is `lea 0x4(%rax),%rdi` with `rax = g_session`. The `strlen` argument was `0x4`, and `p g_session` prints `(Session *) 0x0`. So the code is calling `strlen(g_session->name)`, where `name` sits at offset 4 of a null `Session`.\n- **How it got null:** `ServeSessions()` (inlined in `main`) runs its steps one after another. It starts a thread, joins it, starts `OnDisconnect`, joins it, then starts the `HandleRequest` thread. `OnDisconnect` leaves `g_session` null, and `HandleRequest` then uses it without checking.\n- **Not the cause:** The other 21 threads are idle (pool workers on a condition variable, `StatsPoller` sleeping, `ControlReader` in `read`). `libvendor.so` and `plugin.so` are not on the crashing stack.\n\nI could only read the disassembly, because `/src/fabd/app.cpp` isn't on this machine. I didn't see the code that nulls `g_session`. I inferred that it happens in `OnDisconnect` from the thread order in `ServeSessions`.\n\nRoot cause: `HandleRequest` (`app.cpp:455`) dereferences the global `g_session` without a null check, but `OnDisconnect` has already cleared it. The result is `strlen(g_session->name)` on a null session, which faults at address 4.\n\nFix here: in `app.cpp`, make `HandleRequest` check `g_session` for null at line 455 and return an error when it is null. Also fix the session lifecycle in `ServeSessions` and `OnDisconnect`. Either don't dispatch requests after disconnect, or guard `g_session` with a lock or a `shared_ptr` so it can't be freed or nulled while a request uses it.",
+ "error": null
+}
