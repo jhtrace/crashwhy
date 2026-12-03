@@ -38,4 +38,10 @@ m NILFS2_FS NTFS3_FS JFS_FS HFS_FS HFSPLUS_FS UDF_FS GFS2_FS EXFAT_FS OCFS2_FS F
   VHOST_NET VHOST_VSOCK VSOCKETS VSOCKMON BLK_DEV_NBD ZRAM BLK_DEV_NULL_BLK \
   DRM_VKMS DRM_VGEM SND_DUMMY SND_ALOOP SND_SEQ SND_SEQ_DUMMY MEDIA_SUPPORT VIDEO_VIVID \
   CRYPTO_USER
+# SYZ_KASAN=1: the generic memory checker, so use-after-free and out-of-bounds bugs report
+# (and, with panic_on_warn, panic) where they happen instead of corrupting memory silently.
+if [ "$SYZ_KASAN" = 1 ]; then
+  e KASAN KASAN_GENERIC KASAN_INLINE KASAN_VMALLOC
+  ./scripts/config -d KASAN_OUTLINE
+fi
 make -s olddefconfig

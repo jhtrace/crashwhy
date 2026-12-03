@@ -50,7 +50,9 @@ def cpio_newc(name, data, mode=0o100755):
 def main():
     kernel, base, shard, shards, out = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), Path(sys.argv[5])
     out.mkdir(parents=True, exist_ok=True)
-    extids = (HERE / os.environ.get("CANDIDATES", "candidates.txt")).read_text().split()
+    extids = []
+    for name in os.environ.get("CANDIDATES", "candidates.txt").split():
+        extids += [x for x in (HERE / name).read_text().split() if x not in extids]
     mine = [x for k, x in enumerate(extids) if k % shards == shard]
     if os.environ.get("ONLY"):
         mine = [x for x in mine if x in os.environ["ONLY"].split()]
@@ -91,7 +93,7 @@ def main():
         initrd = d / "initrd.gz"
         initrd.write_bytes(base_bytes + gzip.compress(cpio_newc("repro", (d / "repro").read_bytes())))
         started = time.time()
-        env = dict(os.environ, QEMU_MEM="1024")
+        env = dict(os.environ, QEMU_MEM=os.environ.get("QEMU_MEM", "1024"))
         cap = subprocess.run([sys.executable, str(CAPTURE), kernel, str(initrd), "0", str(d / "vmcore"),
                               os.environ.get("SYZ_TIMEOUT", "120")], capture_output=True, text=True, env=env)
         row["seconds"] = round(time.time() - started)
