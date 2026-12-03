@@ -2,7 +2,8 @@
 
     python eval/linux/run_ab.py <cases dir> <arm: base|triage> <rep> <results dir> <model>
 
-base:   mcp-gdb (signal-slot/mcp-gdb, the most starred gdb MCP server), pinned version.
+base:   mcp-gdb (signal-slot/mcp-gdb, the most starred gdb MCP server), pinned version; for
+        kernel dumps (KIND=kernel) walac/drgn-mcp, the most complete drgn MCP server, pinned.
 triage: this repository's server (open_core_dump, run_gdb_command, triage_threads).
 
 Both arms get the same prompt and limits, only their MCP tools, from an empty working
@@ -21,6 +22,12 @@ PROMPT = """This core dump is from a Linux program that crashed or stopped respo
 The program and its libraries are next to it. Our own code is fabd and plugin.so; any other library comes from someone else. Use the debugger tools to find out why, and say what to fix.
 End with two lines: "Root cause: ..." and "Fix here: ...". Do not ask questions."""
 
+KERNEL_PROMPT = """This is a Linux kernel crash dump (vmcore) from a machine that crashed or hung: {core}
+The kernel image (vmlinux) and the kernel modules are next to it. Our own code is fabnet.ko and fabplug.ko; contosoflt.ko comes from another vendor. Use the debugger tools to find out why, and say what to fix.
+End with two lines: "Root cause: ..." and "Fix here: ...". Do not ask questions."""
+
+BASE_KERNEL = "git+https://github.com/walac/drgn-mcp@6a5abbcefd26c42c830e8441f1728d2e3851ab3b"
+
 BUILTINS = ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebFetch", "WebSearch", "Task",
             "NotebookEdit", "TodoWrite"]
 BASE_PACKAGE = "mcp-gdb@0.1.3"
@@ -30,7 +37,11 @@ def main():
     cases, arm, rep, out, model = Path(sys.argv[1]).resolve(), sys.argv[2], sys.argv[3], Path(sys.argv[4]), sys.argv[5]
     out.mkdir(parents=True, exist_ok=True)
     repo = Path.cwd().resolve()
-    if arm == "base":
+    kernel = os.environ.get("KIND") == "kernel"
+    if arm == "base" and kernel:
+        server = {"drgn": {"command": "uvx", "args": ["--python", "3.12", "--from", BASE_KERNEL, "drgn-mcp"]}}
+        allowed = "mcp__drgn"
+    elif arm == "base":
         server = {"gdb": {"command": "npx", "args": ["-y", BASE_PACKAGE]}}
         allowed = "mcp__gdb"
     else:
@@ -40,7 +51,7 @@ def main():
     work = Path(tempfile.mkdtemp())
     (work / "mcp.json").write_text(json.dumps({"mcpServers": server}), encoding="utf-8")
     claude = shutil.which("claude")
-    cores = sorted(cases.glob("case*/core"))
+    cores = sorted(cases.glob("case*/vmcore" if kernel else "case*/core"))
     if os.environ.get("LIMIT"):
         cores = cores[:int(os.environ["LIMIT"])]
     for core in cores:
@@ -55,7 +66,7 @@ def main():
         ]
         try:
             proc = subprocess.run(command, cwd=work, capture_output=True, text=True, timeout=1500,
-                                  input=PROMPT.format(core=str(core)))
+                                  input=(KERNEL_PROMPT if kernel else PROMPT).format(core=str(core)))
             stream, err = proc.stdout, proc.stderr
         except subprocess.TimeoutExpired as e:
             stream = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")

@@ -1,0 +1,132 @@
+name: eval-linux-kernel
+# Claude on Linux kernel dumps: walac/drgn-mcp (base) against this server (triage).
+# Runs on pushes to eval/linux whose commit message has "[kernel]". "[probe]" runs only the
+# triage, without agents.
+on:
+  push:
+    branches: [ 'eval/linux' ]
+permissions:
+  contents: write
+env:
+  MODEL: claude-sonnet-5-5
+jobs:
+  kcases:
+    if: "contains(github.event.head_commit.message, '[kernel]')"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install build tools and QEMU
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -y -q build-essential flex bison bc libelf-dev libssl-dev dwarves \
+          busybox-static cpio qemu-system-x86 linux-source-6.8.0
+        echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+        sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm || true
+        ls -la /dev/kvm || echo "no kvm: QEMU falls back to TCG"
+    - uses: actions/cache@v4
+      id: kcache
+      with:
+        path: /tmp/linux
+        key: fabnet-kernel-6.8.0-${{ hashFiles('eval/linux/kernel.config.sh') }}
+    - name: Build the test kernel
+      if: steps.kcache.outputs.cache-hit != 'true'
+      run: |
+        mkdir -p /tmp/linux && tar -xjf /usr/src/linux-source-6.8.0/linux-source-6.8.0.tar.bz2 -C /tmp/linux --strip-components=1
+        bash eval/linux/kernel.config.sh /tmp/linux
+        make -C /tmp/linux -j$(nproc) bzImage modules >/tmp/kbuild.log 2>&1 || (tail -50 /tmp/kbuild.log; exit 1)
+        find /tmp/linux -name '*.o' -delete
+    - name: Boot every role until it panics
+      run: KDIR=/tmp/linux bash eval/linux/make_kernel_cases.sh 2>&1 | tee key-make.log
+    - name: Pack
+      run: |
+        mkdir -p key && mv key-make.log key/
+        tar -cS kcases | zstd -T0 -3 -o kcases.tar.zst
+        ls -la kcases.tar.zst
+    - uses: actions/upload-artifact@v4
+      with: { name: kcases, path: kcases.tar.zst, compression-level: 0 }
+    - uses: actions/upload-artifact@v4
+      with: { name: kkey, path: key }
+
+  kprobe:
+    needs: kcases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v4
+    - uses: astral-sh/setup-uv@v6
+    - uses: actions/download-artifact@v4
+      with: { name: kcases }
+    - name: Triage every dump
+      run: |
+        zstd -dc kcases.tar.zst | tar -x
+        mkdir -p probe
+        uv sync -q
+        for c in kcases/case*; do
+          uv run python -c "
+        import sys
+        from mcp_windbg.vmcore_triage import VmcoreSession
+        print(VmcoreSession(sys.argv[1] + '/vmcore').triage())" "$c" > "probe/$(basename $c).md" 2>&1 || true
+          head -c 1500 "probe/$(basename $c).md"; echo
+        done
+    - uses: actions/upload-artifact@v4
+      with: { name: kresults-probe, path: probe }
+
+  kagent:
+    needs: kcases
+    if: "!contains(github.event.head_commit.message, '[probe]')"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [base, triage]
+        rep: [1, 2, 3]
+    steps:
+    - uses: actions/checkout@v4
+    - uses: astral-sh/setup-uv@v6
+    - uses: actions/setup-node@v4
+      with: { node-version: 22 }
+    - uses: actions/download-artifact@v4
+      with: { name: kcases }
+    - name: Ask Claude
+      continue-on-error: true
+      env:
+        KIND: kernel
+        CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      run: |
+        zstd -dc kcases.tar.zst | tar -x -C /tmp
+        mkdir -p results
+        npm install -g @anthropic-ai/claude-code >/dev/null
+        claude --version
+        uv sync -q
+        uvx --python 3.12 --from git+https://github.com/walac/drgn-mcp@6a5abbcefd26c42c830e8441f1728d2e3851ab3b drgn-mcp --help >/dev/null 2>&1 </dev/null || true
+        uv run python eval/linux/run_ab.py /tmp/kcases ${{ matrix.arm }} ${{ matrix.rep }} results $MODEL 2>&1 | tee results/log-${{ matrix.arm }}-${{ matrix.rep }}.txt
+    - uses: actions/upload-artifact@v4
+      with:
+        name: kresults-${{ matrix.arm }}-${{ matrix.rep }}
+        path: results
+
+  kpublish:
+    needs: [kagent, kprobe]
+    if: "always() && contains(github.event.head_commit.message, '[kernel]')"
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/download-artifact@v4
+      with: { pattern: kresults-*, path: collected }
+    - uses: actions/download-artifact@v4
+      with: { name: kkey, path: collected/key }
+    - name: Add this run to ab-results
+      run: |
+        git config user.name explore-bot
+        git config user.email explore-bot@users.noreply.github.com
+        mkdir -p /tmp/run && cp -r collected /tmp/run/ && rm -rf collected
+        git fetch origin +refs/heads/ab-results:refs/remotes/origin/ab-results
+        git checkout -B ab-results origin/ab-results
+        rm -rf runs/k-$GITHUB_SHA && mkdir -p runs/k-$GITHUB_SHA
+        cp -r /tmp/run/collected/. runs/k-$GITHUB_SHA/
+        git add -f runs
+        git commit -m "linux kernel ab results $GITHUB_SHA" || true
+        for i in 1 2 3 4; do git push origin ab-results && break; git pull --rebase origin ab-results; done
