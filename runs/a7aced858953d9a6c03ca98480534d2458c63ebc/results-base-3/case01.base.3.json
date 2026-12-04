@@ -1,0 +1,79 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 33.2,
+ "tool_calls": 18,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "Bash",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case01/",
+  "core-file /tmp/cases/case01/core",
+  "set solib-search-path /tmp/cases/case01",
+  "frame 1",
+  "x/12i $pc-30",
+  "print g_session",
+  "info symbol g_session",
+  "thread apply all bt 6",
+  "disassemble ServeSessions",
+  "disassemble 0x56003c70e024-0x120,0x56003c70e030",
+  "disassemble _Z12OnDisconnectv",
+  "disassemble _Z12CloseSessionv"
+ ],
+ "turns": 19,
+ "cost_usd": 0.17256370000000004,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 30003,
+  "cache_read_input_tokens": 254597,
+  "output_tokens": 2704,
+  "output_tokens_details": {
+   "thinking_tokens": 223
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 30003,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 825,
+    "cache_read_input_tokens": 36852,
+    "cache_creation_input_tokens": 568,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 568
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null-pointer dereference in `HandleRequest`, and it is a race in our own code (fabd).\n\n- **Crash site:** Thread 1 died in `strlen` called from `HandleRequest(\"stats\")` at `app.cpp:455`. The code there is `strlen(g_session->name)`, where `name` sits at offset 4. In the core, `g_session` is `0x0`.\n- **Where the pointer is set:** `main` sets it with `g_session = calloc(1, 0x24)`. It then sets `name = \"operator\"`, which is the `movabs 0x726f74617265706f` store.\n- **Where the pointer is cleared:** `CloseSession()`, which `OnDisconnect` calls, does `tmp = g_session; g_session = nullptr; close(tmp->fd); free(tmp);`.\n- **Why it races:** `ServeSessions` (`main`) starts and joins an `OnDisconnect` thread. Another thread, the `HandleRequest` worker (thread 1), runs at the same time. Nothing orders the two. So `CloseSession` can null and free `g_session` while `HandleRequest` is about to read it.\n- **Missing protection:** `g_session` is a plain global with no lock, no refcount and no null check. The `g_poolLock` mutex exists, but it isn't used for `g_session`.\n- **Not at fault:** The other 21 threads are idle (pool workers on a condition variable, stats pollers sleeping, `ControlReader` in `read`). `libvendor.so` and libc are not involved. I did not find `plugin.so` in the core's loaded libraries.\n\nI couldn't read the source (`/src/fabd/app.cpp` isn't available), so this comes from the disassembly and the core.\n\nRoot cause: `HandleRequest` (`app.cpp:455`) reads the global `g_session` and calls `strlen(g_session->name)` with no synchronization, while `CloseSession()`/`OnDisconnect` sets `g_session = nullptr` and frees it on another thread. This gives a null pointer dereference (and a use-after-free race).\n\nFix here: In fabd `app.cpp`, protect `g_session` between `HandleRequest` (line 455) and `CloseSession`/`OnDisconnect`. Either hold a mutex around the use and the teardown, or hand out a `shared_ptr<Session>` that each handler copies before use. `HandleRequest` should also check for null and return an error when the session is already closed.",
+ "error": null
+}

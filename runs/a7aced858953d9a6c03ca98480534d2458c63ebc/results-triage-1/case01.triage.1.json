@@ -1,0 +1,61 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 14.5,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "list app.cpp:435,470",
+  "info locals",
+  "print g_session",
+  "thread apply 3 22 bt"
+ ],
+ "turns": 8,
+ "cost_usd": 0.062302399999999994,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 10534,
+  "cache_read_input_tokens": 67324,
+  "output_tokens": 1341,
+  "output_tokens_details": {
+   "thinking_tokens": 60
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 10534,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 671,
+    "cache_read_input_tokens": 16651,
+    "cache_creation_input_tokens": 1300,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1300
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null `g_session` being used in `HandleRequest`, in our own `fabd` code.\n\n**Evidence**\n- Thread 1 got SIGSEGV in `strlen`, called from `HandleRequest` (`app.cpp:455`) with `what=\"stats\"`. The fault address is 0x4.\n- `g_session` is `0x0` in the core.\n- The triage says `CloseSession` (`app.cpp:442`) clears `g_session`. It is called from `OnDisconnect` (`app.cpp:449`). `main` sets it at `app.cpp:461`.\n- A request was still in flight on thread 1 when the disconnect cleared the global. `HandleRequest` then read a string member at a small offset from NULL, which `strlen` faulted on.\n- The main thread is just in `join()` at `ServeSessions` (`app.cpp:466`). `libvendor.so` and `plugin.so` are not on the crashing stack.\n\nI couldn't read the source lines because `/src/fabd/app.cpp` isn't on this machine. The disconnect-vs-request race rests on the triage plus the NULL global, not on source I read myself. I also couldn't see which thread called `OnDisconnect`, since no thread in the core is in it.\n\nRoot cause: `CloseSession`, reached from `OnDisconnect`, sets the global `g_session` to NULL (`app.cpp:442`/`449`) while `HandleRequest` is still running. `HandleRequest` has no check and no lifetime protection, so it passes a string from the NULL session to `strlen` at `app.cpp:455`.\n\nFix here: `app.cpp:442-455`. Don't tear down `g_session` while requests can still use it. Either stop or drain the request threads before `CloseSession`, or have `HandleRequest` take a `shared_ptr` or a lock-protected copy of the session and check it for NULL before use.",
+ "error": null
+}

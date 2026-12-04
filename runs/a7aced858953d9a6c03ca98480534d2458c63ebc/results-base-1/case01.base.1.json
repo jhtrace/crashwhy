@@ -1,0 +1,83 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 34.1,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case01/",
+  "core-file /tmp/cases/case01/core",
+  "set solib-search-path /tmp/cases/case01",
+  "frame 1",
+  "x/14i $pc-40",
+  "info registers rdi rsi rax rbx",
+  "info symbol 0x56003c713128",
+  "thread apply all bt 6",
+  "info functions g_session|Session|session",
+  "disassemble ServeSessions",
+  "x/gx 0x56003c713128",
+  "disassemble 0x56003c70dfa0,0x56003c70e040",
+  "info functions ^_Z",
+  "disassemble OnDisconnect",
+  "disassemble CloseSession"
+ ],
+ "turns": 20,
+ "cost_usd": 0.16973600000000003,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 29111,
+  "cache_read_input_tokens": 252700,
+  "output_tokens": 2797,
+  "output_tokens_details": {
+   "thinking_tokens": 289
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 29111,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 702,
+    "cache_read_input_tokens": 35978,
+    "cache_creation_input_tokens": 550,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 550
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null-pointer dereference in `HandleRequest` (`/src/fabd/app.cpp:455`, thread 1). I didn't need `plugin.so` or the vendor library.\n\n**What the core shows**\n- `HandleRequest(\"stats\")` calls `strlen(g_session + 4)`. `g_session` is a static pointer in `.bss`, and it is `0x0` in the core. That makes the `strlen` argument `0x4`, so it faults inside `__strlen_avx2`.\n- `CloseSession()` (reached through `OnDisconnect`) sets `g_session = nullptr`, then closes the fd and frees the struct. It does this without any lock and without checking for a null pointer.\n- The path through `ServeSessions` and `main` calls `OnDisconnect` on a thread and joins it. After that, `ServeSessions` starts and joins another thread, and that thread runs the `HandleRequest` that crashed.\n- So `HandleRequest` ran after the session was torn down. It read the global without a null check, and nothing ties the request's lifetime to the session's.\n- `CloseSession` itself has the same weakness. It dereferences `g_session` without a null check, so a second disconnect would crash it too.\n\nOther threads look normal. Twelve pool workers are idle on a condition variable, and three `StatsPoller` threads are sleeping. `ControlReader` is blocked in `read`.\n\n**Root cause:** `HandleRequest` in `fabd` (app.cpp:455) reads the global `g_session` without a null check or lock. `CloseSession`, called from `OnDisconnect`, had already set it to `nullptr` and freed it, so `strlen(g_session + 4)` ran on address `0x4`.\n\n**Fix here:** In `fabd` `/src/fabd/app.cpp`, at `HandleRequest` (line 455) and `CloseSession`:\n- Take a lock or a `shared_ptr` snapshot of the session before using it.\n- Return early if it is null.\n- Don't free or null the session while requests are still using it.\n- Add a null check in `CloseSession` as well.",
+ "error": null
+}

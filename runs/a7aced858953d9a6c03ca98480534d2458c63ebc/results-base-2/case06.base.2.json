@@ -1,0 +1,81 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 31.4,
+ "tool_calls": 18,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case06/core",
+  "set solib-search-path /tmp/cases/case06",
+  "info sharedlibrary",
+  "bt",
+  "info proc mappings",
+  "frame 1",
+  "list app.cpp:230,335",
+  "info symbol 0x00007f18e01b0160",
+  "x/14i $pc-0x30",
+  "disassemble RunTimers",
+  "info functions Plugin|Unload|Load|Timer",
+  "x/12gx &g_timers",
+  "info functions ^[A-Za-z_]*[a-z]",
+  "thread apply all bt 6"
+ ],
+ "turns": 19,
+ "cost_usd": 0.16353610000000002,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 29602,
+  "cache_read_input_tokens": 164541,
+  "output_tokens": 2863,
+  "output_tokens_details": {
+   "thinking_tokens": 379
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 29602,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 905,
+    "cache_read_input_tokens": 24204,
+    "cache_creation_input_tokens": 14565,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 14565
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a SIGSEGV in thread 1 (`ServePlugins` timer thread). `RunTimers` at `app.cpp:296` made an indirect call to `0x7f18e01b0160`, and that address isn't in any mapping in the core.\n\n- **Backtrace:** frame #0 is `?? ()` and frame #1 is `RunTimers`. The disassembly shows `RunTimers` loading a function pointer and arg from the `g_timers` table under `g_timerLock`. It then drops the lock and runs `call *%rbp`.\n- **Mappings:** the only libraries of ours in the core are `fabd` and `libvendor.so`. `plugin.so` isn't mapped, so it was unloaded (`dlclose`) before the crash. The vendor library isn't the culprit.\n- **Timer table:** `g_timers[1].cb` is `0x7f18e01b0160`, and its arg is `0x55be9d18fd60`, a heap pointer. That callback is a leftover from `plugin.so`. It sits in the gap between libgcc_s and libvendor, where the plugin used to be mapped.\n- **Why it crashed:** `RunTimers` called a function in code that no longer exists.\n- **Threads:** the other 21 threads are idle (pool workers, stats pollers, the control reader and main's `sleep`). None are involved.\n- **Limits:** I couldn't see the source, because `/src/fabd/app.cpp` isn't present. I also didn't find the exact unload call site. The unload and the stale timer entry are inferred from the mappings and the table.\n\nRoot cause: `plugin.so` was unloaded (`dlclose`) while a timer callback it registered was still in `g_timers`. `RunTimers` then called that dangling pointer into unmapped memory.\n\nFix here: in fabd's plugin unload path (`ServePlugins`/`RunTimers`, `app.cpp`), remove or cancel all of the plugin's `g_timers` entries under `g_timerLock` before `dlclose`. Also make `RunTimers` wait for any in-flight callback to finish before the plugin is unloaded. The plugin's own shutdown hook could also unregister its timers.",
+ "error": null
+}

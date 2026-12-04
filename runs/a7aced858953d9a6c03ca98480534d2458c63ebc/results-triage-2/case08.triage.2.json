@@ -1,0 +1,59 @@
+{
+ "case": "case08",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 14.4,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "info line BuildFrame",
+  "list SendHello",
+  "disassemble BuildFrame",
+  "disassemble SendHello"
+ ],
+ "turns": 7,
+ "cost_usd": 0.0547889,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 8500,
+  "cache_read_input_tokens": 69549,
+  "output_tokens": 1381,
+  "output_tokens_details": {
+   "thinking_tokens": 95
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8500,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 733,
+    "cache_read_input_tokens": 16687,
+    "cache_creation_input_tokens": 979,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 979
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption in our own code. `BuildFrame` overran a heap buffer, and a later `free()` in `TrimCache` caught the damage.\n\n- **The abort:** glibc printed \"free(): invalid size\" and aborted in `TrimCache` (app.cpp:120). The block it freed, at 0x7fcc28000bc0, had a corrupted header. The size field held 0x6b6f206e6f3d, which is ASCII text.\n- **The overwriting text:** the text is the `g_banner` string, \"FABNET/2.1 route=EU-WEST-3 \u2026 ok\". It is 79 bytes with its NUL, and it starts at 0x7fcc28000b70, in the block just before the freed one. That block holds only 0x48 bytes, so the text runs over the next block's header.\n- **The copy:** `BuildFrame(char*, char const*)` at app.cpp:99 is a plain byte-by-byte copy loop, as the disassembly shows. It stops only at the NUL and never checks the destination size. `SendHello` (app.cpp:106) calls it with a `g_frames[fd]` buffer and `g_banner`. The buffer is smaller than the banner.\n- **Why the crash is late:** glibc checks a block only when it is freed or reused, so the abort in `TrimCache` came well after the overrun.\n\nI couldn't read the source, because `/src/fabd/app.cpp` isn't on this machine. So I didn't see where the `g_frames` buffers are allocated or what size they are. I worked from the disassembly and the heap contents.\n\nRoot cause: `BuildFrame` copies `g_banner` (79 bytes) into a `g_frames[]` heap buffer of 0x48 bytes with no length limit. The overflow overwrites the next heap block's header, and `free()` in `TrimCache` (app.cpp:120) aborts when it reaches that block.\n\nFix here: `BuildFrame` (app.cpp:99), and its caller `SendHello` (app.cpp:106). Pass the destination size and use a bounded copy that truncates safely. Also make the `g_frames` allocation at least `strlen(g_banner)+1` bytes, or size it from the banner.",
+ "error": null
+}

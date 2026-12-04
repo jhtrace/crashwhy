@@ -1,0 +1,106 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 54.8,
+ "tool_calls": 31,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "frame 9",
+  "x/12gx 0x7fcc28000bb0-0x20",
+  "x/6s 0x7fcc28000b40",
+  "thread apply all bt 8",
+  "x/s 0x7fcc28000b60",
+  "info symbol 0x00005595475c9fbd",
+  "x/20i 0x00005595475c9f60",
+  "disassemble FillCache",
+  "x/8gx &g_cache",
+  "x/40gx 0x7fcc28000b10",
+  "info symbol 0x7fcc28000bb0",
+  "info sharedlibrary",
+  "disassemble /s 0x00007fcc4285d060,0x00007fcc4285d296",
+  "x/s 0x7fcc28000b70",
+  "disassemble /s ServeHello",
+  "info functions Hello|Banner|Build|Render",
+  "info functions fabd|Control|Pool|Stats|Vendor|vendor|Fill|Trim|Serve|Banner",
+  "find /b 0x5595475c8000, 0x5595475cd000, 'F','A','B','N','E','T'",
+  "info line app.cpp:100",
+  "disassemble /s 0x00005595475c9000,0x00005595475c9120",
+  "disassemble BuildFrame",
+  "info functions ^_Z",
+  "disassemble ServeRing",
+  "x/s &g_banner"
+ ],
+ "turns": 32,
+ "cost_usd": 0.3443575,
+ "usage": {
+  "input_tokens": 36,
+  "cache_creation_input_tokens": 58842,
+  "cache_read_input_tokens": 551175,
+  "output_tokens": 5380,
+  "output_tokens_details": {
+   "thinking_tokens": 1271
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 58842,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1241,
+    "cache_read_input_tokens": 67423,
+    "cache_creation_input_tokens": 586,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 586
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`fabd` aborted with `free(): invalid size` in thread 1, in `TrimCache()` at `app.cpp:120`. The cause is a heap buffer overflow from an unbounded string copy in our own code. The vendor library and plugin.so aren't involved.\n\n- **Crash:** `TrimCache()` calls `free(0x7fcc28000bc0)`, the first entry of `g_cache`. glibc rejects it because the chunk's size field at `0x7fcc28000bb8` is `0x00006b6f`. That is the ASCII text `\"ok\\0\\0\\0\\0\"`, not a size.\n- **What overwrote it:** the chunk just before it, user pointer `0x7fcc28000b70`, has a size field of `0x55`, so it holds 72 usable bytes. The memory from `b70` onward is the 78-character banner string, which is stored in `g_banner`:\n\n  `FABNET/2.1 route=EU-WEST-3 stats=on build=2026.11.30-rc4 node=fab-07 tls=on ok`\n\n  With its terminating NUL that is 79 bytes into a 72-byte buffer. The last bytes (`ok\\0`) landed on the next chunk's size field. The heap dump shows the same banner copied into other buffers at `0xc10` and onward.\n- **The copy routine:** `BuildFrame(char *dst, const char *src)` at `0x5595475c9ef0` is a bare byte loop, equivalent to `strcpy`. It copies until it sees a NUL and takes no size argument, so it can't stop at the end of `dst`.\n- **What I did not confirm:** I didn't find the exact call site that allocates the 72-byte buffer and passes `g_banner` to `BuildFrame`. The `ServeHello` and `ServeRing` lambdas are inlined in `main`, and the symbol lookups for them failed. The match between the overflow size, the banner text and the overwritten field is strong evidence, but it is inference.\n- **Why it looks unrelated to `TrimCache`:** the corruption happens earlier. `TrimCache` only trips over it when it frees the neighbouring chunk. `FillCache` (a 0x40-byte malloc with `snprintf` bounded to 0x38) is correct.\n- **The vendor library:** `libvendor.so`'s `vendor_render` checks its size limit.\n\nRoot cause: `BuildFrame()` in `fabd` (`app.cpp:~100`) copies the 79-byte `g_banner` string into a 72-byte heap buffer with no length limit. This overwrites the next malloc chunk's size field, so `free()` in `TrimCache()` (`app.cpp:120`) aborts with `free(): invalid size`.\n\nFix here: `BuildFrame()` in `app.cpp`. Give it a destination size and use `snprintf` or `strlcpy` style truncation, and make the buffer at its call sites (in `ServeHello`/`ServeRing`) at least `strlen(g_banner)+1` bytes. The better option is to use `std::string`.",
+ "error": null
+}

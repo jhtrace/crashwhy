@@ -1,0 +1,88 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 37.5,
+ "tool_calls": 22,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case06/",
+  "core-file /tmp/cases/case06/core",
+  "set solib-search-path /tmp/cases/case06",
+  "info sharedlibrary",
+  "info proc mappings",
+  "frame 1",
+  "disassemble RunTimers",
+  "info functions ^[A-Za-z]",
+  "x/24gx 0x55be92eb81c0",
+  "info symbol 0x55be92eb81c0",
+  "info registers rbx rbp r14",
+  "info functions Timer|Plugin|dlclose|dlopen",
+  "info symbol 0x55be92eb3840",
+  "info functions -n App|Serve|Load|Unload|Reg|Cancel|Timer",
+  "x/s 0x55be92eb50d8",
+  "info functions ServePlugins|Plugin|Timer|Unload",
+  "info threads"
+ ],
+ "turns": 23,
+ "cost_usd": 0.14010920000000002,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 20438,
+  "cache_read_input_tokens": 222552,
+  "output_tokens": 3605,
+  "output_tokens_details": {
+   "thinking_tokens": 591
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 20438,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1033,
+    "cache_read_input_tokens": 26058,
+    "cache_creation_input_tokens": 3548,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3548
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call into code that was no longer mapped: a timer in `fabd` fired a callback that lived in `plugin.so` after `plugin.so` had been unloaded.\n\n- **Crash site:** Thread 1 died with SIGSEGV at `0x7f18e01b0160`. That address is not in any mapping. `info proc mappings` shows the region around `0x7f18e01b0000` is empty, and `plugin.so` isn't in the core's mapped files or shared-library list at all.\n- **Call path:** The call came from `RunTimers()` at `/src/fabd/app.cpp:296`. It runs in a `ServePlugins` worker thread (`app.cpp:328`). `RunTimers` loops over the `g_timers` table. For each slot it takes `g_timerLock`, copies out the function pointer and argument, releases the lock, then calls `fn(arg)`. `rbp` holds `0x7f18e01b0160`, so that was the pointer it called.\n- **The stale timer:** Slot 0 is the `heartbeat` timer, whose callback is `HeartbeatTimer` inside `fabd`. Slot 1 holds the callback `0x7f18e01b0160`, a heap argument, and a name pointer `0x7f18e01b1000`. That name pointer is in the same unmapped region, so it is also in `plugin.so`'s old address range. A `plugin.so` timer was registered in `g_timers` and never removed when the plugin was unloaded. The loader's `dlclose` of `plugin.so` removed the code, and the next `RunTimers` pass jumped into it.\n- **Second hazard:** `RunTimers` drops the lock before it calls the callback. Even if unload removed the timer, a tick that had already copied the pointer could still call into freed code. Unload therefore has to wait for in-flight callbacks.\n- **Limits:** The source file wasn't available and `fabd` has no function symbols for the plugin or unload code. I inferred the `dlclose` from the missing mapping and didn't see the call itself.\n\nRoot cause: `plugin.so` registered a timer callback (and name string) in `fabd`'s `g_timers` table and was then unloaded with `dlclose`. The timer wasn't removed, so `RunTimers` (`app.cpp:296`) called `0x7f18e01b0160` in the now-unmapped plugin code.\n\nFix here: In `fabd`'s plugin unload path and `RunTimers` (`app.cpp`):\n1. Unregister every timer a plugin owns before calling `dlclose` on it.\n2. Make unregistering wait for any callback that is currently running. For example, hold the lock or use a refcount around the call, instead of releasing `g_timerLock` before `fn(arg)`.\n3. Have `plugin.so` cancel its own timers in its shutdown hook.",
+ "error": null
+}

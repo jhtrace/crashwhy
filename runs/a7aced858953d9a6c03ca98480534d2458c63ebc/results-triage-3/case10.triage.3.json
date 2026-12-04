@@ -1,0 +1,55 @@
+{
+ "case": "case10",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 11.0,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "info locals"
+ ],
+ "turns": 5,
+ "cost_usd": 0.0448272,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 7248,
+  "cache_read_input_tokens": 52652,
+  "output_tokens": 1055,
+  "output_tokens_details": {
+   "thinking_tokens": 56
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 7248,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 650,
+    "cache_read_input_tokens": 15999,
+    "cache_creation_input_tokens": 417,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 417
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free of a ring buffer. The memory was freed in fabd's own code, and the crash then showed up inside the vendor library.\n\n- **Where it crashed:** `vendor_checksum` in `libvendor.so` (the vendor's library) hit a SIGSEGV reading address 0x556e80704000. It was called from `PumpRing` (`app.cpp:167`) on thread 1.\n- **Where the address came from:** `g_ring->data`, which was 0x556e80702960. That block now holds a different object. Its first word is the vtable of the `ServeRing()` lambda's `std::thread` state, so the block was freed and reused.\n- **Why the pointer was stale:** `ResetRing` (`app.cpp:160`) frees the ring but doesn't clear `g_ring`. `MapRing` (`app.cpp:151`) sets it. `PumpRing` kept using the stale pointer and passed it to the vendor's checksum routine.\n- **What I didn't check:** The source file isn't on this machine, so the line numbers come from the debugger's triage and I couldn't read the code itself. `info locals` showed nothing for `PumpRing`. `plugin.so` isn't in the stacks, and I didn't look at it separately.\n\nRoot cause: `ResetRing` (`app.cpp:160`) frees the ring buffer while `g_ring` still points to it. `PumpRing` (`app.cpp:167`) then hands the freed `g_ring->data` to `vendor_checksum`, which reads memory that now belongs to another object. The bug is in our code, not the vendor's.\n\nFix here: in `ResetRing` (`app.cpp:160`), set `g_ring = NULL` right after freeing it. Also stop or synchronize `PumpRing` and `ServeRing` before the free, for example with a mutex or by joining them. Have `PumpRing` (`app.cpp:167`) check for NULL before calling the vendor.",
+ "error": null
+}

@@ -1,0 +1,61 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 15.6,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "list app.cpp:435,470",
+  "thread apply 3 22 bt",
+  "info line *0x56003c70f8de",
+  "print g_session"
+ ],
+ "turns": 8,
+ "cost_usd": 0.06319119999999999,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 10408,
+  "cache_read_input_tokens": 67652,
+  "output_tokens": 1477,
+  "output_tokens_details": {
+   "thinking_tokens": 113
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 10408,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 709,
+    "cache_read_input_tokens": 17339,
+    "cache_creation_input_tokens": 486,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 486
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`fabd` crashed with SIGSEGV in `HandleRequest` (`app.cpp:455`) because the global `g_session` was NULL. I couldn't read the source, so I didn't see the code at lines 442\u2013461. This rests on the debugger triage and a few gdb checks.\n\n- **The crash:** thread 1 was running `HandleRequest(\"stats\")`. It passed a field of `g_session` to `strlen`, which faulted at address 0x4 (`__strlen_avx2`). A field at offset 4 of a NULL pointer gives that address. gdb confirms `g_session = 0x0`.\n- **Who cleared it:** per the triage, `CloseSession` (`app.cpp:442`) clears `g_session`, and `OnDisconnect` (`app.cpp:449`) calls it. `main` sets it at `app.cpp:461`.\n- **Not a library problem:** the faulting stack is only `HandleRequest` and libc, so `libvendor.so` and `plugin.so` aren't involved.\n- **Other threads:** the pool workers are idle, the stats pollers are sleeping, `ControlReader` is blocked in `read`, and `main` is waiting in `ServeSessions` (`app.cpp:466`). So the clear and the use are not two threads caught mid-race, and I can't say which path cleared it. It could be an earlier disconnect, or a request that arrived after the disconnect.\n\nRoot cause: `HandleRequest` (`app.cpp:455`) uses the global `g_session` without a check, and `CloseSession` (`app.cpp:442`, called from `OnDisconnect` at `app.cpp:449`) had already set it to NULL. The \"stats\" request ran after the session was torn down.\n\nFix here: in `HandleRequest` at `app.cpp:455`, check that `g_session` is non-NULL and reject the request if it isn't. The better fix is in `CloseSession` and `OnDisconnect` (`app.cpp:442\u2013449`): stop or drain any request handlers before clearing `g_session`. You could also have `HandleRequest` take a `shared_ptr` copy of the session.",
+ "error": null
+}
