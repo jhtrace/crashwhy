@@ -1,0 +1,1 @@
+./BuildFuzzers.sh --oss-fuzz

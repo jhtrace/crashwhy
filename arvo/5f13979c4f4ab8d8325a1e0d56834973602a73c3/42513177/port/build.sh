@@ -1,0 +1,1 @@
+./ossfuzz/ossfuzz.sh
