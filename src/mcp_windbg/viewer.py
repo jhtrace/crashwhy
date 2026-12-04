@@ -117,6 +117,7 @@ class _SourceFinder:
 
 
 _PROMPT_RE = re.compile(r"^\s*(?:\d+:\d+(?::[\w-]+)?|\d+: kd)> ?")
+_PROGRESS_RE = re.compile(r"^\s*Mapping [\w ]+ regions\.\.\.\s*$")
 _DML_NOISE = ("Browse module", "Set bu breakpoint", "Building memory map:")
 
 
@@ -127,7 +128,7 @@ def _clean_windows(lines: Sequence[str]) -> List[str]:
     repeats = 0
     for line in lines:
         line = _PROMPT_RE.sub("", line)
-        if not line.strip() or line.strip().startswith(_DML_NOISE):
+        if not line.strip() or line.strip().startswith(_DML_NOISE) or _PROGRESS_RE.match(line):
             continue
         if line.startswith("Unable to get ") and out and out[-1].startswith("Unable to get "):
             repeats += 1

@@ -160,5 +160,6 @@ def test_windows_output_loses_prompt_and_link_text():
     # The first row carries the prompt; dropping it would shift every byte by 16.
     assert _db_bytes(_clean_windows(db))[:2] == b"MZ"
     lines = _clean_windows(["3: kd> Browse module", "Set bu breakpoint", "3: kd> (fffff800`10a01000)   nt!foo",
-                            "Unable to get a", "Unable to get b", "Unable to get c", "1: kd> done"])
+                            "Mapping PEB regions...", "Unable to get a", "Unable to get b", "Unable to get c",
+                            "1: kd> done"])
     assert lines == ["(fffff800`10a01000)   nt!foo", "Unable to get a", "  (and 2 more like it)", "done"]
