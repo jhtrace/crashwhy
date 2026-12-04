@@ -1,0 +1,97 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 63.2,
+ "tool_calls": 26,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "bt 15",
+  "info sharedlibrary",
+  "frame 1",
+  "x/6i $pc",
+  "info symbol 0x563b967cd650",
+  "x/5i 0x563b96bcd670",
+  "info proc mappings",
+  "x/8xb 0x563b96bcd674",
+  "disassemble /s ComputeFee",
+  "info symbol 0x563b96bcd674",
+  "shell ls -la /tmp/cases/case08; objdump -dr /tmp/cases/case08/fabd --disassemble=_Z10ComputeFeeii | head -20; nm -D /tmp/cases/case08/libvendor.so; ls /tmp/cases/case08/*.so",
+  "shell objdump -d /tmp/cases/case08/plugin.so | head -60; strings -a /tmp/cases/case08/plugin.so | grep -iE 'patch|mprotect|fabd|\\.so' | head",
+  "info proc mappings",
+  "shell objdump -d --no-show-raw-insn /tmp/cases/case08/plugin.so | sed -n '/<.text>/,$p' | grep -vE 'nop|xchg' | head -120; nm /tmp/cases/case08/plugin.so | grep -i ' [TtDdBb] '",
+  "shell objdump -d --no-show-raw-insn -M intel /tmp/cases/case08/plugin.so --start-address=0x1160 --stop-address=0x11f4",
+  "shell cd /tmp/cases/case08 && gdb -batch -ex 'core-file core' -ex 'dump binary memory /tmp/text.bin 0x563b96bcd000 0x563b96bce000' fabd >/dev/null 2>&1; cmp -l /tmp/text.bin <(dd if=fabd bs=1 skip=$((0x5000)) count=4096 2>/dev/null) | head",
+  "shell objdump -d --no-show-raw-insn -M intel /tmp/cases/case08/libvendor.so --start-address=0x1120 --stop-address=0x11c0; strings -a /tmp/cases/case08/libvendor.so | grep -iE 'vendor|/' | head",
+  "thread apply all bt 6",
+  "disassemble StatsPoller",
+  "disassemble ControlReader"
+ ],
+ "turns": 27,
+ "cost_usd": 0.26635420000000004,
+ "usage": {
+  "input_tokens": 38,
+  "cache_creation_input_tokens": 40076,
+  "cache_read_input_tokens": 442642,
+  "output_tokens": 6171,
+  "output_tokens_details": {
+   "thinking_tokens": 2167
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 40076,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1210,
+    "cache_read_input_tokens": 48231,
+    "cache_creation_input_tokens": 1010,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1010
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash comes from a one-byte corruption of `fabd`'s code in memory. I found where it landed but not what wrote it.\n\n**What crashed.** Thread 1 (the `ServeBilling` worker, `app.cpp:371`) took SIGSEGV at `0x563b967cd650`. That address isn't mapped. The caller is `ComputeFee` at `app.cpp:347`, so the \"plan=0\" argument in the backtrace is probably just a stale register.\n\n**The corrupted byte.**\n- `ComputeFee+4` should be `call RateFor`, bytes `e8 d7 ff ff ff`. The file on disk has exactly that.\n- The core has `e8 d7 ff bf ff`. That moves the call target 0x400000 lower, to an unmapped address.\n- I dumped the whole text page from the core and compared it with the file. That one byte (page offset 0x677, `0xff` became `0xbf`) is the only difference.\n- Some code wrote into the read-only code page of `fabd` while the process ran.\n\n**What I checked and ruled out.**\n- `StatsPoller` and `ControlReader` only sleep or call `read` into a stack buffer. They write nothing outside it.\n- `libvendor.so` (`vendor_checksum` and `vendor_render`) is a third-party library. I read the start of `vendor_render` and found no write into `fabd`'s text. I did not read all of it.\n- `plugin.so` is our code but isn't mapped in the core. Its `plugin_shutdown` frees `g_state` without unregistering the `OnFlush` timer, so a later timer call would write 0 through freed memory. That is a real defect. It doesn't match this corruption, because `OnFlush` writes a zero and the changed byte became `0xbf`.\n\nI couldn't identify the writer from this core alone. The remaining candidates are a stray write from our code (`plugin.so` or `fabd`) that landed on the code page, or a hardware or memory fault. `plugin.so` is the strongest suspect.\n\nRoot cause: A single byte in `fabd`'s code page (`ComputeFee+4`, the displacement of the call to `RateFor`) was altered in memory, so the call jumped to unmapped `0x563b967cd650`. The writer isn't proven. The likeliest cause is a stale-pointer write from our `plugin.so`, whose timer callback `OnFlush` keeps running after `plugin_shutdown` frees `g_state`.\n\nFix here: In `plugin.so`, make `plugin_shutdown` unregister the `OnFlush` timer before it frees `g_state`, and null the pointer afterwards. Then run `fabd` under ASan or a watchpoint on that code byte, or compare its text against the file, to confirm the writer. If the corruption still happens, rule out a memory or hardware fault.",
+ "error": null
+}

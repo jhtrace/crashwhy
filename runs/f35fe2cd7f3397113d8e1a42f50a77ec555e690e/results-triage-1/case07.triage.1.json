@@ -1,0 +1,59 @@
+{
+ "case": "case07",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 15.0,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "info symbol 0x7fbda4000b70",
+  "list BuildFrame",
+  "disassemble BuildFrame",
+  "disassemble SendHello"
+ ],
+ "turns": 7,
+ "cost_usd": 0.0565684,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 8357,
+  "cache_read_input_tokens": 86624,
+  "output_tokens": 1445,
+  "output_tokens_details": {
+   "thinking_tokens": 45
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8357,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 801,
+    "cache_read_input_tokens": 17097,
+    "cache_creation_input_tokens": 428,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 428
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption: `SendHello` copies a banner into a heap block that is too small for it, and glibc aborts later when `TrimCache` frees a neighbouring block.\n\n- **The crash:** the process died with SIGABRT in thread 1. glibc printed \"free(): invalid size\" when `TrimCache` (app.cpp:120) freed the block at 0x7fbda4000bc0.\n- **The damage:** that block's header size field holds 0x6b6f206e6f3d, which is ASCII text, not a size. The text \"FABNET/2.1 route=EU-WEST-3 \u2026 ok\" starts at 0x7fbda4000b70 and runs over the header. It is the contents of `g_banner`.\n- **The cause:** `SendHello` (app.cpp:106) takes a buffer from `g_frames[i]` and passes it, with `g_banner`, to `BuildFrame`. The disassembly shows `BuildFrame` is a plain byte-by-byte copy up to the NUL, with no length limit. The banner is 79 bytes with its NUL. The buffer it starts in holds only 0x48 (72) bytes, so the copy overruns it and overwrites the next block's header.\n- **Why it showed up late:** glibc only checks a block's header when the block is freed, so the abort came later, in `TrimCache`. That is why the crash site isn't where the bug is.\n- **Not at fault:** libvendor.so and the other threads. The other threads are idle in `PoolWorker`, `StatsPoller`, `ServeHello` and `ControlReader`.\n\nI didn't have the source (app.cpp isn't on this machine), so the allocation size comes from the triage output and the disassembly. I didn't look at where `g_frames` is allocated.\n\nRoot cause: `BuildFrame` (called from `SendHello`, app.cpp:106) copies the 79-byte `g_banner` into a 72-byte `g_frames[i]` buffer with no bounds check, overwriting the next heap block's header. glibc then aborts when `TrimCache` (app.cpp:120) frees that block.\n\nFix here: in app.cpp, change `BuildFrame` to take the buffer size and truncate at it (`snprintf` or `strncpy` plus a NUL). Also either allocate the `g_frames` buffers at least `strlen(g_banner)+1` bytes (80 or more) or shorten the banner.",
+ "error": null
+}

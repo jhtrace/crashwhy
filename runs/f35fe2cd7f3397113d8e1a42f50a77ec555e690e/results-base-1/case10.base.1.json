@@ -1,0 +1,81 @@
+{
+ "case": "case10",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 29.5,
+ "tool_calls": 18,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file core",
+  "set solib-search-path /tmp/cases/case10",
+  "bt",
+  "info sharedlibrary",
+  "x/12i $pc-30",
+  "info registers",
+  "frame 1",
+  "info locals",
+  "x/14i 0x557a281e20c0",
+  "info proc mappings",
+  "x/30i 0x557a281e20a0",
+  "x/30i 0x557a281e20e8",
+  "x/4gx 0x557a281e60e8",
+  "x/4gx 0x557a30dbee30"
+ ],
+ "turns": 19,
+ "cost_usd": 0.11699599999999999,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 18147,
+  "cache_read_input_tokens": 167840,
+  "output_tokens": 2758,
+  "output_tokens_details": {
+   "thinking_tokens": 337
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 18147,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 762,
+    "cache_read_input_tokens": 26882,
+    "cache_creation_input_tokens": 430,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 430
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've got what I need. The crash is a use-after-free on `g_ring`.\n\n- **Crash site:** thread 1 segfaulted in the vendor library, at `vendor_checksum+24` (`movzbl (%rdi)`). It was called from `PumpRing()` at `app.cpp:167`.\n- **Bad arguments:** `PumpRing` loads `g_ring` and passes `g_ring->data` (field at offset 0) and `g_ring->len` (offset 8) to `vendor_checksum`. The length was `0x29cdbe8b4ce52256`, which is garbage. The data pointer had already run to `0x557a281e7000`, the end of the mapped image.\n- **Freed memory:** the `g_ring` chunk at `0x557a30dbee30` holds glibc tcache metadata. The first qword is a mangled next pointer, and the second, `0x29cd691124c6c8f6`, is the tcache key. That is the signature of a freed chunk.\n- **Who freed it:** `ResetRing()` is the body of a `ServeRing` thread lambda. It calls `free(g_ring->data)` and then `free(g_ring)`. It never sets `g_ring` to null, and nothing synchronises it with `PumpRing`, which runs in another thread.\n- **Not the vendor library:** `vendor_checksum` is a plain FNV-1a loop. It trusted the pointer and length it was given, so the bug is in our code, not in `libvendor.so`.\n\nRoot cause: `ResetRing()` in `fabd` frees `g_ring` and its buffer while `PumpRing()` on another thread is still using the same global without any lock or lifetime guard. `PumpRing` then passes the freed block's garbage pointer and length to `vendor_checksum`, which reads off the end of the mapping and segfaults.\n\nFix here: `fabd`, `app.cpp`. Guard `g_ring` access in `ResetRing` and `PumpRing` with the same mutex, or hold it as a `shared_ptr` that `PumpRing` copies before use. `ResetRing` should also null `g_ring` after freeing it, and `PumpRing` should check for null.",
+ "error": null
+}

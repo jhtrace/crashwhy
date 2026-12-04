@@ -1,0 +1,53 @@
+{
+ "case": "case08",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 11.7,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "disassemble WarmCaches"
+ ],
+ "turns": 4,
+ "cost_usd": 0.049413200000000004,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 8718,
+  "cache_read_input_tokens": 52712,
+  "output_tokens": 925,
+  "output_tokens_details": {
+   "thinking_tokens": 38
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8718,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 620,
+    "cache_read_input_tokens": 16059,
+    "cache_creation_input_tokens": 1827,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1827
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a jump to a bad address in `ComputeFee`. `WarmCaches` corrupted that call by writing to the process's own code.\n\n- **Crash:** thread 1 took SIGSEGV at `0x563b967cd650`, which is not a function. `ComputeFee` (app.cpp:347) called it from `ServeBilling`'s worker thread.\n- **What the call should be:** `RateFor` starts at `0x563b96bcd650`. The bad address differs from it by exactly one bit (bit 22 of the call's offset). The call instruction in memory has `bf` at byte 3, and the file has `ff` there. The binary on disk is fine; only the loaded copy was changed.\n- **What changed it:** `WarmCaches` (app.cpp:352) loads `ComputeFee`'s address and scans its first 0x30 bytes for an `e8` (call) opcode. It then calls `open(\"/proc/self/mem\", O_RDWR)`, which is the `mov esi,0x2` / `open` sequence. It then does `pwrite` of one byte at call+3, XORed with `0x40`, which flips the bit. That patches the call target in the running process. The `pwrite` does not check that the byte is where it expects.\n\nRoot cause: `WarmCaches` (app.cpp:352) uses `/proc/self/mem` to flip bit 6 of the target of the call to `RateFor` inside `ComputeFee`. The call then lands at `0x563b967cd650`, which is not code, and `ComputeFee` (app.cpp:347) faults on it.\nFix here: Delete the code in `WarmCaches` (app.cpp:352) that patches `ComputeFee`'s machine code through `/proc/self/mem` with `open` and `pwrite`. If it exists to warm caches, replace it with a normal call or prefetch that doesn't write to code.",
+ "error": null
+}

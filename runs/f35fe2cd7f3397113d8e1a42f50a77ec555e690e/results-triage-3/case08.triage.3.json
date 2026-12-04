@@ -1,0 +1,55 @@
+{
+ "case": "case08",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 11.8,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "disassemble WarmCaches",
+  "list app.cpp:335,360"
+ ],
+ "turns": 5,
+ "cost_usd": 0.05238519999999999,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 8956,
+  "cache_read_input_tokens": 52712,
+  "output_tokens": 1127,
+  "output_tokens_details": {
+   "thinking_tokens": 57
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8956,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 706,
+    "cache_read_input_tokens": 16059,
+    "cache_creation_input_tokens": 2065,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2065
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a jump into the middle of nowhere. `WarmCaches` wrote to the program's own code in memory.\n\n**What happened**\n- Thread 1 took SIGSEGV at `0x563b967cd650`, which is not a function. It got there from the `call` in `ComputeFee` (app.cpp:347).\n- `RateFor` starts at `0x563b96bcd650`. The call's target differs from that by one bit (`0x400000`).\n- The byte at offset 3 of that `call` instruction is `0xff` in the `fabd` file but `0xbf` in the core. The file on disk is intact. Only the copy in memory was changed.\n- `WarmCaches` (app.cpp:352) did this. It takes the address of `ComputeFee` and scans its first 0x30 bytes for a `0xe8` (call) opcode. It then opens `/proc/self/mem`, reads the byte at offset +3 of that call, XORs it with `0x40`, and writes it back with `pwrite`.\n- The disassembly shows this directly. The code is `cmp [rbp+rbx],0xe8`, then `open`, then `xor eax,0x40`, then `pwrite`.\n- The threads in `libvendor.so` (the vendor library) and the pool, stats and control threads are idle or waiting. None of them are involved.\n\nI couldn't read the source, because `/src/fabd/app.cpp` isn't on this machine. The diagnosis comes from the disassembly and the memory comparison.\n\nRoot cause: `WarmCaches` (app.cpp:352) patches `ComputeFee`'s own machine code through `/proc/self/mem`. It flips a bit in the displacement of the call to `RateFor`. After that, `ComputeFee` (app.cpp:347) calls an address that isn't code, and the process gets SIGSEGV.\nFix here: Remove the self-modifying code in `WarmCaches` (app.cpp:352), meaning the `/proc/self/mem` open and `pwrite` on `ComputeFee`'s bytes. If it was meant to warm a cache, have it touch data instead of writing to code.",
+ "error": null
+}

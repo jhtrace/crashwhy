@@ -1,0 +1,71 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 25.1,
+ "tool_calls": 13,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set solib-search-path /tmp/cases/case05",
+  "core-file /tmp/cases/case05/core",
+  "frame 1",
+  "info registers rdi rsi rax",
+  "x/25i 0x00005654efc948de-80",
+  "info symbol 0x00005654efc948de",
+  "x/12i CloseSession",
+  "info threads",
+  "thread apply 20 18 bt 6"
+ ],
+ "turns": 14,
+ "cost_usd": 0.1000981,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 15717,
+  "cache_read_input_tokens": 160361,
+  "output_tokens": 2115,
+  "output_tokens_details": {
+   "thinking_tokens": 217
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15717,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 603,
+    "cache_read_input_tokens": 23767,
+    "cache_creation_input_tokens": 1118,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1118
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a NULL pointer dereference in our code. `fabd` died with SIGSEGV on thread 1, in `strlen`, called from `HandleRequest(\"stats\")` at `app.cpp:455`.\n\n- **Faulting instruction:** `HandleRequest` loads the global `g_session` and computes `strlen(g_session + 4)`. The crash register shows `rdi = 4`, so `g_session` was NULL.\n- **Where it was cleared:** `CloseSession()` (also reached from `OnDisconnect()`) copies `g_session`, sets the global to NULL, then closes the fd and frees the memory. `HandleRequest` doesn't check `g_session` for NULL.\n- **Locking:** I saw no lock or reference count around `g_session` in the disassembly of either function. So a request handler running on a worker thread can run at the same time as a disconnect.\n- **Not shown in the dump:** I didn't see which thread called `CloseSession` or `OnDisconnect`. `plugin.so` isn't among the libraries loaded in the core, and vendor code isn't involved in the crash. `vendor_render` in `libvendor.so` was never reached.\n\nRoot cause: `g_session` is a global that `CloseSession`/`OnDisconnect` set to NULL and free with no synchronization. `HandleRequest` (`app.cpp:455`) reads it without a NULL check, so a disconnect that races with a \"stats\" request makes it run `strlen(NULL + 4)`.\n\nFix here: In `app.cpp`, protect `g_session` with a mutex or a `shared_ptr` snapshot. `HandleRequest` should take a local copy under the lock and return early if it is NULL. `CloseSession` should clear and free the session under the same lock, and the free should wait until no handler still uses it.",
+ "error": null
+}

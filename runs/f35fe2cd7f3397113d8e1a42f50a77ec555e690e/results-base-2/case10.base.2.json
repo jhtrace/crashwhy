@@ -1,0 +1,80 @@
+{
+ "case": "case10",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 31.4,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "thread apply all bt full",
+  "core-file /tmp/cases/case10/core",
+  "set solib-search-path /tmp/cases/case10",
+  "info sharedlibrary",
+  "bt 15",
+  "x/12i $pc-24",
+  "info registers",
+  "frame 1",
+  "info locals",
+  "list app.cpp:140,175",
+  "x/30i $pc-90",
+  "info proc mappings",
+  "x/4gx *(long*)0x557a281e60e8",
+  "thread apply all bt 6"
+ ],
+ "turns": 18,
+ "cost_usd": 0.1618694,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 28602,
+  "cache_read_input_tokens": 161674,
+  "output_tokens": 3125,
+  "output_tokens_details": {
+   "thinking_tokens": 490
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 28602,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1329,
+    "cache_read_input_tokens": 24213,
+    "cache_creation_input_tokens": 13557,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 13557
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "PumpRing reads `g_ring` after ResetRing has freed it, so `vendor_checksum` is handed a garbage length and runs off the end of a mapped page. This comes from the core and disassembly only. `/src/fabd/app.cpp` isn't available, so I couldn't read the source.\n\n- **Crash site:** thread 1 (LWP 3065) took SIGSEGV in `vendor_checksum` in `libvendor.so`. It was inside the FNV-1a byte loop, at `movzbl (%rdi),%edx`. The caller is `PumpRing` at `app.cpp:167`.\n- **Bad arguments:** `rdi` is `0x557a281e7000`, the first address past the end of the fabd image mapping, so the read faults. The end pointer `rsi` is `0x29cd\u2026`, which implies a length of roughly 2^61. The loop was bound to run off the buffer.\n- **Where the arguments came from:** `PumpRing` loads the global `g_ring`, then reads `g_ring->data` from offset 0 and `g_ring->len` from offset 8. It calls `vendor_checksum(data, len)` and stores the result in `g_ringSum`. It takes no lock.\n- **Contents of `g_ring`:** at `0x557a30dbee30` the data field holds `0x557a281e5960` and the len field holds `0x29cd691124c6c8f6`. That length is garbage, not a real size.\n- **The race:** `ResetRing` is a separate function, run on its own thread from a lambda in `ServeRing`. It calls `free(g_ring->data)` and then `free(g_ring)`, and it never sets `g_ring` to null. `ServeRing` joins thread 1, which is running `PumpRing`.\n- **Why the length is wrong:** `PumpRing` dereferenced `g_ring` while or after `ResetRing` freed it, so it read recycled heap memory.\n- **Not the cause:** the other threads in the core are idle pool workers, stats pollers and the control reader. `vendor_checksum` is a plain loop that trusts its arguments, and the bad length came from our code, so the vendor library isn't at fault.\n\nRoot cause: a use-after-free data race in our `fabd`. `ResetRing` frees `g_ring->data` and `g_ring` without nulling the pointer and without synchronisation, while `PumpRing` (`app.cpp:167`) reads `g_ring->data` and `g_ring->len` and passes them to `vendor_checksum`. `vendor_checksum` then ran off the end of a mapped page.\n\nFix here: in `fabd`'s `app.cpp`, protect `g_ring` with a mutex or shared ownership. Hold the lock in `PumpRing` around the read and the checksum call, and in `ResetRing` around the free. Set `g_ring = nullptr` after freeing, and have `PumpRing` check for null and a sane length before calling `vendor_checksum`. Alternatively, join the `PumpRing` thread before `ResetRing` runs.",
+ "error": null
+}

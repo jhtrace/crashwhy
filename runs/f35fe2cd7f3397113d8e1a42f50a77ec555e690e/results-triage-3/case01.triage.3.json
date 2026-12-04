@@ -1,0 +1,55 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 12.7,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "thread 13",
+  "bt 14"
+ ],
+ "turns": 5,
+ "cost_usd": 0.054924,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 9882,
+  "cache_read_input_tokens": 50660,
+  "output_tokens": 1031,
+  "output_tokens_details": {
+   "thinking_tokens": 16
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 9882,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 663,
+    "cache_read_input_tokens": 16098,
+    "cache_creation_input_tokens": 1201,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1201
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "fabd aborted because its own watchdog fired, and the watchdog fired because a thread had deadlocked on itself inside a signal handler.\n\n**What the dump shows**\n- Thread 1 called `abort()` from `WatchdogExpired` (app.cpp:70), which `Watchdog` (app.cpp:76) calls. This was the watchdog's deliberate stop, not a memory fault.\n- Thread 13 is the main thread, running `ServeLogs` \u2192 `main` (app.cpp:254, 533). It is stuck in `pthread_mutex_lock` on `g_logLock` at app.cpp:229.\n- That thread was already inside `LogWrite(\"rotating logs\")` at app.cpp:233. It was in `usleep` there, and it still held `g_logLock`.\n- A reload signal arrived during that sleep. The `OnReload` handler ran on the same thread and called `LogWrite(\"reload requested\")`, which tries to take `g_logLock` again.\n- The mutex is not recursive, so the thread waits for itself and never wakes. The watchdog then sees no progress and aborts.\n- The other threads are idle: 16 pool workers waiting on a condition variable, 3 stats pollers sleeping, and 1 control reader blocked in a read. `libvendor.so` isn't involved.\n\nRoot cause: The `OnReload` signal handler calls `LogWrite`, which locks the non-recursive `g_logLock`. The signal interrupted `LogWrite` at app.cpp:233 while it held that lock (during `usleep`), so the main thread deadlocked on itself and the watchdog aborted the process.\n\nFix here: Change `OnReload` (installed in `main`, app.cpp:249, and calling `LogWrite` at app.cpp:229) so it only sets a `volatile sig_atomic_t` flag or writes to a pipe, and log \"reload requested\" from normal code. Also move the `usleep` at app.cpp:233 outside the `g_logLock` critical section.",
+ "error": null
+}

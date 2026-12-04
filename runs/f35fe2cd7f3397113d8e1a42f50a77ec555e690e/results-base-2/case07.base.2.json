@@ -1,0 +1,113 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 57.9,
+ "tool_calls": 34,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case07/core",
+  "set solib-search-path /tmp/cases/case07",
+  "bt 15",
+  "frame 9",
+  "info source",
+  "x/12gx 0x7fbda4000bc0-16",
+  "x/s 0x7fbda4000b90",
+  "info sharedlibrary",
+  "x/24gx 0x7fbda4000b40",
+  "disassemble /s 0x00007fbdc027b060,0x00007fbdc027b296",
+  "info symbol 0x00007fbdc027b060",
+  "info functions -n",
+  "find /b 0x7fbda4000000, +0x100000, \"FABNET/2.1\"",
+  "info functions vendor|Build|Render|Banner|Status",
+  "thread apply all bt 6",
+  "disassemble /s ServeHello",
+  "info line app.cpp:100",
+  "info symbol 0x000055f81251707e",
+  "disassemble /s BuildFrame",
+  "disassemble /s TrimCache",
+  "disassemble /s 0x55f812517fb8-0x0,+1",
+  "info line app.cpp:60",
+  "disassemble /s 0x55f812516f00,0x55f812517090",
+  "info functions ServeHello",
+  "info functions BuildFrame",
+  "disassemble /s 'std::thread::_State_impl<std::thread::_Invoker<std::tuple<ServeHello()::<lambda()> > > >::_M_run'",
+  "print (long)g_frameSize",
+  "disassemble /s SendHello",
+  "x/s g_banner",
+  "info symbol 0x55f8125195c0"
+ ],
+ "turns": 35,
+ "cost_usd": 0.3727807,
+ "usage": {
+  "input_tokens": 44,
+  "cache_creation_input_tokens": 60985,
+  "cache_read_input_tokens": 733027,
+  "output_tokens": 5545,
+  "output_tokens_details": {
+   "thinking_tokens": 1176
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 60985,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1024,
+    "cache_read_input_tokens": 69700,
+    "cache_creation_input_tokens": 453,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 453
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap overflow in our own `fabd` code. Four 64-byte frame buffers are filled with an 83-byte banner string, and the overflow corrupts a neighbouring heap chunk. `libvendor.so` and `plugin.so` are not involved.\n\n**Evidence from the core**\n- The abort is `free(): invalid size`. The call chain is `TrimCache()` at `app.cpp:120`, which calls `free()`, which calls `malloc_printerr()`, which calls `abort()`. The crashing thread is a pool thread (LWP 2952).\n- The heap around the freed pointer `0x7fbda4000bc0` holds ASCII text instead of an allocator size field. The text is `...node=fab-07 tls=on ok`, which is the tail of `g_banner`. The size field of the chunk next to the freed one was overwritten.\n- `ServeHello`'s thread lambda, at `app.cpp:129-133`, does the following:\n  - It `malloc`s four frames of `g_frameSize` bytes each, and `g_frameSize` is 64 in the core.\n  - It calls `SendHello(0..3)`, and each call goes to `BuildFrame(g_frames[i], g_banner)`.\n  - It then calls `TrimCache()`, which frees the buffers.\n- `BuildFrame` at `app.cpp:98-101` is a plain unbounded copy loop, equivalent to `strcpy`. It has no length check.\n- `g_banner` is `\"FABNET/2.1 route=EU-WEST-3 stats=on build=2026.11.30-rc4 node=fab-07 tls=on ok\"`. That is 82 characters plus the terminator, so 83 bytes go into a 64-byte buffer. The last 19 bytes land in the next heap chunk's header and data.\n\nGlibc catches the bad size field when `TrimCache` frees the chunk, so the abort happens later than the overflow that caused it. The banner is also long because it includes build and node details, so it probably grew over time. A frame size of 64 was likely fine for an earlier, shorter banner.\n\nRoot cause: `BuildFrame` in `fabd/app.cpp` (lines 98-101) copies the 83-byte `g_banner` into 64-byte `g_frames[]` buffers (`g_frameSize` = 64, allocated at `app.cpp:130`) with no bounds check, which overwrites the next heap chunk's header and makes `free()` in `TrimCache` (`app.cpp:120`) abort.\n\nFix here: In `fabd/app.cpp`, change `BuildFrame` to take the destination size and use a bounded copy such as `snprintf` or `strlcpy`-style truncation. Size the `g_frames` allocation at `app.cpp:130` from `strlen(g_banner) + 1` instead of the fixed `g_frameSize` of 64.",
+ "error": null
+}

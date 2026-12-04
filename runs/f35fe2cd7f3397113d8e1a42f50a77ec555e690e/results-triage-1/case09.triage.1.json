@@ -1,0 +1,55 @@
+{
+ "case": "case09",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 10.8,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "print g_timers",
+  "list UnloadPlugins"
+ ],
+ "turns": 5,
+ "cost_usd": 0.046094,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 7605,
+  "cache_read_input_tokens": 52740,
+  "output_tokens": 1038,
+  "output_tokens_details": {
+   "thinking_tokens": 49
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 7605,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 629,
+    "cache_read_input_tokens": 16087,
+    "cache_creation_input_tokens": 686,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 686
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call into code that has been unloaded. `RunTimers` called a function inside `plugin.so` after `UnloadPlugins` had already unloaded that library.\n\n- **Crash:** Thread 1 took SIGSEGV at `0x7f1d41a52160`, called from `RunTimers` (app.cpp:296). That address isn't in any loaded module.\n- **Timer table:** `g_timers[0]` is fabd's own `HeartbeatTimer`, which is fine. `g_timers[1]` has `fn=0x7f1d41a52160`, and its `name` pointer (`0x7f1d41a53000`) can't be read from the core. Both pointers sit in the same address range, which is no longer mapped. I'm inferring that `plugin.so` registered this timer. The core doesn't show who registered it.\n- **Unload:** `UnloadPlugins` (app.cpp:318) calls `dlclose()` on the plugin. It never removes that plugin's timer entry first (`UnregisterTimer`, app.cpp:283). The timer thread keeps running and calls the stale pointer.\n\nI couldn't read the source for `UnloadPlugins` because app.cpp isn't on this machine. The triage and the `g_timers` contents support this reading.\n\nRoot cause: `plugin.so` registered a timer callback in `g_timers`, and `UnloadPlugins` (app.cpp:318) called `dlclose()` on it without unregistering that entry, so `RunTimers` (app.cpp:296) called a function in unmapped memory.\n\nFix here: Call `UnregisterTimer` for each of the plugin's timers, either in the plugin's shutdown code or in `UnloadPlugins` just before `dlclose()` (app.cpp:318). Also make sure the timer thread isn't in `RunTimers` while the entry is removed, for example by taking the same lock in both places.",
+ "error": null
+}

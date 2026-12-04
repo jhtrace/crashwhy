@@ -1,0 +1,63 @@
+{
+ "case": "case05",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 13.5,
+ "tool_calls": 8,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "info locals",
+  "list app.cpp:435,470",
+  "print g_session",
+  "x/12i $pc-30",
+  "thread apply 2 20 bt"
+ ],
+ "turns": 9,
+ "cost_usd": 0.0596995,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 9505,
+  "cache_read_input_tokens": 69255,
+  "output_tokens": 1473,
+  "output_tokens_details": {
+   "thinking_tokens": 61
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 9505,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 675,
+    "cache_read_input_tokens": 16670,
+    "cache_creation_input_tokens": 2003,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2003
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null pointer dereference in our own code. `HandleRequest` (app.cpp:455) read `g_session` after another thread had cleared it.\n\n- **Crash:** Thread 1 took SIGSEGV inside `strlen`. It was called from `HandleRequest(\"stats\")` at app.cpp:455. The disassembly shows `rax = g_session; lea rdi,[rax+4]; call strlen`. `g_session` is `0x0` in the core, so `strlen` was handed address `0x4` (`g_session->name`) and faulted there.\n- **Where it was cleared:** `OnDisconnect` (app.cpp:449) calls `CloseSession` (app.cpp:442), which sets `g_session` to NULL. `main` sets it at app.cpp:461.\n- **The race:** The disconnect path can run while `HandleRequest` is still handling a request. Nothing guards `g_session` against that. The code doesn't check it for NULL. It also doesn't hold a lock or a reference across the use.\n- **Other threads:** They are not involved. The pool workers are idle, the stats pollers are sleeping, and `ControlReader` is in `read`. The main thread is in `join`.\n- **Limits of this analysis:** The source files aren't available here, so I worked from the disassembly and the triage line numbers. I didn't confirm which thread ran `CloseSession`.\n\nRoot cause: `g_session` is cleared by `CloseSession`/`OnDisconnect` (app.cpp:442/449) with no synchronization against `HandleRequest`. `HandleRequest` read it as NULL and passed `g_session->name` (address 0x4) to `strlen`.\n\nFix here: app.cpp:455 in `HandleRequest`, and `CloseSession` at app.cpp:442. Take a lock or a `shared_ptr` copy of the session once at the start of `HandleRequest`, and return if it is NULL. `CloseSession` should clear the pointer under the same lock, or only after in-flight requests have drained.",
+ "error": null
+}

@@ -1,0 +1,81 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 30.1,
+ "tool_calls": 18,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case05/",
+  "core-file /tmp/cases/case05/core",
+  "set solib-search-path /tmp/cases/case05",
+  "frame 1",
+  "info locals",
+  "info registers rdi rip",
+  "disassemble HandleRequest",
+  "print g_session",
+  "info functions session",
+  "thread apply all bt 6",
+  "disassemble /s ServeSessions",
+  "disassemble 0x5654efc92ee0,0x5654efc93040",
+  "disassemble OnDisconnect",
+  "disassemble CloseSession"
+ ],
+ "turns": 19,
+ "cost_usd": 0.17063779999999998,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 29390,
+  "cache_read_input_tokens": 278318,
+  "output_tokens": 2519,
+  "output_tokens_details": {
+   "thinking_tokens": 173
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 29390,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 669,
+    "cache_read_input_tokens": 38004,
+    "cache_creation_input_tokens": 551,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 551
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null-pointer read in our own `fabd` code. The vendor library `libvendor.so` and `plugin.so` aren't involved.\n\n- **Crash site:** Thread 1 died with SIGSEGV in `strlen`, called from `HandleRequest(\"stats\")` at `app.cpp:455`. The instruction before the call is `lea 0x4(%rax),%rdi`, and `rdi` was `0x4` at the crash. That means `g_session` was NULL and the code was reading `g_session->name`, which sits at offset 4.\n- **Where the session is set up:** `ServeSessions` (in `main`) allocates the session with `calloc(36)`, stores it in `g_session`, and sets `name` to \"operator\". It then starts and joins a worker thread. After that it starts and joins a thread running `OnDisconnect`, which calls `CloseSession`. `CloseSession` sets `g_session = NULL`, closes the fd and frees the struct. It then starts a third thread, which is the one that runs `HandleRequest`.\n- **What went wrong:** `HandleRequest` ran after the session had been torn down. It reads the global `g_session` with no NULL check and no lock. The `g_session` global is also written by one thread and read by others with no synchronization.\n\nRoot cause: `HandleRequest` (`app.cpp:455`) dereferences the global `g_session` without a NULL check. By then `CloseSession`, run via `OnDisconnect`, had already set it to NULL and freed it. The `strlen(g_session->name)` call therefore read address 0x4.\n\nFix here: In `app.cpp`, make `HandleRequest` check `g_session` for NULL, under a lock, before using it, and have it return an error if the session is gone. Also fix the `ServeSessions` ordering (around `app.cpp:466`) so the disconnect and close step can't run before requests that still need the session. Better still, pass the session into `HandleRequest` as a `shared_ptr` or an argument instead of reading the global.",
+ "error": null
+}

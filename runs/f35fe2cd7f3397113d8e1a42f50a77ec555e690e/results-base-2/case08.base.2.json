@@ -1,0 +1,91 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 64.4,
+ "tool_calls": 24,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "info sharedlibrary",
+  "frame 1",
+  "x/6i 0x0000563b967cd650",
+  "disassemble ComputeFee",
+  "info proc mappings",
+  "info symbol 0x563b967cd650",
+  "x/12i 0x563b96bcd670-0x20",
+  "info functions .",
+  "x/8xb 0x563b96bcd674",
+  "shell objdump -d --start-address=0x1670 --stop-address=0x1680 /tmp/cases/case08/fabd; ls -la /tmp/cases/case08",
+  "shell objdump -d /tmp/cases/case08/fabd | grep -A3 '<_Z10ComputeFeeii>:'",
+  "shell cd /tmp/cases/case08; nm -D plugin.so libvendor.so | grep -iE ' U |T '; objdump -d libvendor.so | grep -iE 'and +\\$0x|or +\\$0x|btr|mprotect' | head",
+  "shell nm -D /tmp/cases/case08/libvendor.so",
+  "shell objdump -d --no-show-raw-insn -j .text /tmp/cases/case08/libvendor.so | sed -n '1,120p'",
+  "shell nm -D /tmp/cases/case08/plugin.so; nm -D /tmp/cases/case08/fabd | grep -iE 'mprotect|vendor|Register|dlopen'; readelf -lW /tmp/cases/case08/fabd | grep -E 'LOAD'",
+  "shell objdump -d --no-show-raw-insn -j .text /tmp/cases/case08/libvendor.so | sed -n '120,200p'"
+ ],
+ "turns": 25,
+ "cost_usd": 0.1736994,
+ "usage": {
+  "input_tokens": 34,
+  "cache_creation_input_tokens": 22562,
+  "cache_read_input_tokens": 329434,
+  "output_tokens": 5044,
+  "output_tokens_details": {
+   "thinking_tokens": 1507
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 22562,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1024,
+    "cache_read_input_tokens": 30456,
+    "cache_creation_input_tokens": 1274,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1274
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm wrapping up. The crash comes from a single corrupted byte in `fabd`'s code. I could not identify what wrote that byte.\n\n**Findings**\n- Thread 1 died with SIGSEGV at `0x563b967cd650`. That address is outside every mapping, so the CPU was fetching an instruction from memory that doesn't exist.\n- The crashing call is in `ComputeFee(plan=0, units=10)` at `app.cpp:347`. It is the first instruction after the prologue, called from the `ServeBilling` lambda on a worker thread.\n- In the core, that instruction is `call` with bytes `e8 d7 ff bf ff`. Its target is `0x563b967cd650`.\n- In the on-disk `fabd`, the same instruction is `e8 d7 ff ff ff`, which is `call RateFor` at `0x563b96bcd650`.\n- One bit differs: byte `0xff` became `0xbf`, which moves the target by exactly 0x400000.\n- `fabd`'s code segment is mapped read-only and executable. The running process's code therefore no longer matches the file. Something wrote into it, or the memory was flipped by hardware.\n\n**What I couldn't determine**\n- `libvendor.so` and `plugin.so` both export `plugin_init`, `plugin_shutdown` and import `RegisterTimer` from `fabd`. I only skimmed the `libvendor.so` disassembly, and `plugin.so` not at all.\n- I did not find a code path that patches `fabd`'s text. I also can't rule out a hardware bit flip.\n- The `plan=0` argument is a red herring. `ComputeFee` doesn't use it as a pointer.\n\nRoot cause: A single bit in `fabd`'s own `ComputeFee` code was corrupted in memory at runtime. The `call RateFor` offset changed from `0xffffffd7` to `0xffbfffd7`, so the call jumped to unmapped address `0x563b967cd650`. I couldn't confirm who wrote it. A write from the plugin side (`plugin.so` or the vendor's `libvendor.so`, which share the `plugin_init`/`RegisterTimer` interface) is the main suspect. A hardware memory fault is the alternative.\n\nFix here: Start with `plugin.so`'s `plugin_init`, `plugin_shutdown` and timer callbacks, since those are our code in the plugin path. Look for out-of-bounds writes, a use-after-free, or an `mprotect` that makes `fabd`'s text writable. In parallel, check the host's ECC/memory logs. To catch the writer, run `fabd` with the text mapping verified (for example, checksum `.text` periodically) or under a watchpoint on `0x563b96bcd677`.",
+ "error": null
+}
