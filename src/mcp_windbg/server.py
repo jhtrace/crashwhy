@@ -921,28 +921,40 @@ def _create_server(
 
     def _handle_draw_crash_map(args: DrawCrashMap, server_timeout) -> list[TextContent]:
         record = _sessions.get(args.session_id, {})
-        if record and record.get("kind") != "cdb":
-            raise MCPError(INVALID_PARAMS, (
-                "draw_crash_map works on user-mode sessions (open_cdb_dump, open_cdb_remote) for now; "
-                f"{args.session_id} is a {record.get('kind')} session."))
-        session = _require_session(args.session_id, "cdb")
-        triage = record.get("last_triage")
-        if triage is None:
-            effective = _effective_timeout(args.timeout_seconds, CDB_COMMAND_TIMEOUT, server_timeout)
-            pending = record.pop("pending_init", None)
-            if pending:
-                _init_sections(session, pending, effective)
-            triage = thread_triage.run_triage(session, effective)
-            record["last_triage"] = triage
+        kind = record.get("kind", "cdb")
+        story = [step.model_dump() for step in args.story]
+        if kind == "cdb":
+            session = _require_session(args.session_id, "cdb")
+            triage = record.get("last_triage")
+            if triage is None:
+                effective = _effective_timeout(args.timeout_seconds, CDB_COMMAND_TIMEOUT, server_timeout)
+                pending = record.pop("pending_init", None)
+                if pending:
+                    _init_sections(session, pending, effective)
+                triage = thread_triage.run_triage(session, effective)
+                record["last_triage"] = triage
+            model = crash_map.build_model(triage, story=story, source_dirs=args.source_dirs)
+        else:
+            session = _require_session(args.session_id, kind)
+            if kind == "kd":
+                effective = _effective_timeout(args.timeout_seconds, CDB_COMMAND_TIMEOUT, server_timeout)
+                picture = kernel_triage.picture(*kernel_triage.run_kernel_triage(session, effective))
+            elif kind == "gdb":
+                effective = _effective_timeout(args.timeout_seconds, CORE_OPEN_TIMEOUT, server_timeout)
+                picture = session.triage_picture(effective)
+            else:
+                picture = session.picture()
+            model = crash_map.build_picture_model(picture, story=story, source_dirs=args.source_dirs)
         path = args.output_path
         if not path:
             label = record.get("label", "")
-            dump = label[5:] if label.startswith("dump ") else ""
+            dump = label.split(" ", 1)[1] if label.startswith(("dump ", "core ", "vmcore ", "kernel dump ")) else ""
+            if label.startswith("kernel dump "):
+                dump = label[len("kernel dump "):]
             folder = os.path.dirname(dump) if dump and os.path.isdir(os.path.dirname(dump) or ".") else ""
             folder = folder or tempfile.gettempdir()
             path = os.path.join(folder, f"crash-map-{args.session_id}.html")
-        story = [step.model_dump() for step in args.story]
-        written, model = crash_map.write_map(triage, path, story=story, source_dirs=args.source_dirs)
+        written = crash_map.write_model(model, path)
         found = len(model["sources"])
         wanted = len({s["source"].rsplit(":", 1)[0] for s in model["steps"] if s.get("source")})
         lines = [

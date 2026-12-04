@@ -823,6 +823,7 @@ class Triage:
         self.report = Report()
         self.pid = gdb.selected_inferior().pid
         self.flagged = {}  # thread num -> why it matters
+        self.memory = None  # what the crash map draws as memory (see picture)
         self.cycle = []    # lock cycle: (thread, [(mutex, frame that took it)], mutex it waits for)
 
     # ---------------------------------------------------------------- analyses
@@ -948,17 +949,42 @@ class Triage:
                                             % (self._name(w.waits_on), t.num))
 
     def lock_line(self, mutex, fr):
-        """file:line where fr's function locks mutex, from the code."""
+        """file:line where fr's function locks mutex, from the code. An inlined
+        std::mutex::lock sits on header lines, so the line of ours is found between the
+        lines around it, as the one that names the mutex."""
         fn = self.code.function_at(fr.pc) if fr is not None else None
+        name = self._name(mutex).strip("`")
         for f, insn in self._lock_sites(mutex) if fn else ():
-            if f[0] == fn[0]:
-                # An inlined std::mutex::lock sits on header lines: the line of ours just
-                # before it is the lock_guard that called it.
-                for addr in range(insn.addr, f[0] - 1, -1):
-                    sal = gdb.find_pc_line(addr)
-                    if sal and sal.symtab and sal.line and \
-                            not sal.symtab.filename.startswith(("/usr/include", "/usr/lib/gcc")):
-                        return "%s:%d" % (sal.symtab.fullname(), sal.line)
+            if f[0] != fn[0]:
+                continue
+            lines = []
+            for addr in (insn.addr, f[0]):
+                sal = gdb.find_pc_line(addr)
+                if sal and sal.symtab and sal.line and \
+                        not sal.symtab.filename.startswith(("/usr/include", "/usr/lib/gcc")):
+                    lines.append((sal.symtab.fullname(), sal.line))
+            for addr in range(insn.addr, f[1]):
+                sal = gdb.find_pc_line(addr)
+                if sal and sal.symtab and sal.line and \
+                        not sal.symtab.filename.startswith(("/usr/include", "/usr/lib/gcc")):
+                    lines.append((sal.symtab.fullname(), sal.line))
+                    break
+            if not lines:
+                continue
+            path = lines[0][0]
+            lo, hi = min(n for p, n in lines if p == path), max(n for p, n in lines if p == path)
+            if lo == hi:
+                return "%s:%d" % (path, lo)
+            try:
+                with open(path, encoding="utf-8", errors="replace") as src:
+                    text = src.read().splitlines()
+            except OSError:
+                return None
+            short = name.split("::")[-1]
+            for n in range(hi, lo - 1, -1):
+                if 0 < n <= len(text) and re.search(r"\b%s\b" % re.escape(short), text[n - 1]):
+                    return "%s:%d" % (path, n)
+            return None
         return None
 
     def _lock_frame(self, t):
@@ -1267,6 +1293,18 @@ class Triage:
             users = " It is the text of %s, used by %s%s." % (
                 "`%s`" % source[1] if source[1] else _hex(source[0]), ", ".join(funcs) or "?",
                 " (which passes it to %s)" % ", ".join("`%s`" % c for c in sorted(calls)) if calls else "")
+        if block and block[2]:
+            size_field = text_addr + block[0] - 8   # the next chunk's size word
+            self.memory = {
+                "kind": "overrun", "base": _hex(text_addr),
+                "block": {"offset": 0, "size": block[0] - 8, "label": "the block the text starts in"},
+                "header": {"offset": block[0] - 8, "size": 8, "address": _hex(size_field),
+                           "label": "next block's size field", "damaged": True},
+                "next": {"offset": block[0], "size": 32, "label": "next block"},
+                "write": {"offset": 0, "size": len(text) + 1, "text": text[:80],
+                          "evidence": "dump", "label": "the text of `%s`" % source[1] if source and source[1]
+                          else "the text found in memory"},
+            }
         self.report.cause(
             "**What overwrote it:** the text \"%s\" runs from %s over the block's header.%s%s Fix "
             "the copy so it stops at the size of the block it writes into." % (
@@ -1486,6 +1524,10 @@ class Triage:
                     break
         self.report.cause("**Null pointer:** %s reading %s in `%s`.%s" % (
             signame, _hex(addr), ours.label(), detail))
+        g = re.search(r"reads `([^`]+)`, which is NULL", detail)
+        self.memory = {"kind": "null", "base": "0x0", "address": _hex(addr),
+                       "pointer": g.group(1) if g else None, "function": ours.label().split(" (")[0],
+                       "access": "read" if signame == "SIGSEGV" else signame}
 
     def _stores_zero(self, f, insn):
         if "," not in insn.ops:
@@ -1662,20 +1704,26 @@ def picture(tr):
     the report's sentences, as plain JSON-ready data."""
     def frame(f):
         name = f.label().split(" (")[0]
-        return {"name": name, "source": f.path or f.line, "user": f.ours}
+        return {"name": name, "source": f.path or f.line, "user": f.ours,
+                "module": f.module.name if f.module else None}
 
     def plain(name):
         return name.strip("`")
 
+    # A watchdog that aborts on purpose is not where it broke: draw it as the thread that
+    # stopped the process, and let the cause's threads take the red.
+    on_request = any("on purpose" in n for n in tr.report.notes)
     threads, index = [], {}
     ordered = ([tr.event_thread] if tr.event_thread else []) + \
         [t for t in tr.threads if t.num in tr.flagged and t is not tr.event_thread]
     for t in ordered:
         index[t.num] = len(threads)
         threads.append({"ids": [t.num], "aliases": ["lwp %d" % t.lwp], "title": "thread %d" % t.num,
-                        "label": ("got %s" % SIGNALS.get(tr.signo, "the signal")) if t is tr.event_thread and tr.signo
+                        "label": ("stopped the process on purpose (%s)" % SIGNALS.get(tr.signo, "signal")
+                                  if on_request else "got %s" % SIGNALS.get(tr.signo, "the signal"))
+                        if t is tr.event_thread and tr.signo
                         else tr.flagged.get(t.num, WAIT_WORDS.get(t.state, t.state)),
-                        "event": t is tr.event_thread and bool(tr.signo), "important": True,
+                        "event": t is tr.event_thread and bool(tr.signo) and not on_request, "important": True,
                         "frames": [frame(f) for f in t.frames[:40]]})
     groups = {}
     for t in tr.threads:
@@ -1729,7 +1777,7 @@ def picture(tr):
         facts.append("glibc said: \"%s\"." % tr.abort_msg)
     sig = SIGNALS.get(tr.signo, "signal %s" % tr.signo) if tr.signo else "hang"
     return {
-        "title": "%s, %s" % (exe, sig),
+        "title": "%s, %s" % (exe, "hang (stopped on purpose with %s)" % sig if on_request else sig),
         "platform": "linux-core",
         "thread_count": len(tr.threads),
         "user_modules": [m.name for m in tr.modules if m.ours],
@@ -1740,6 +1788,10 @@ def picture(tr):
         "threads": threads,
         "links": links,
         "sequence": sequence,
+        "memory": tr.memory,
+        "process": {"name": exe, "pid": tr.pid},
+        "modules": [{"name": m.name, "kind": "yours" if m.ours else ("system" if m.system else "vendor"),
+                     "side": "user"} for m in tr.modules],
     }
 
 

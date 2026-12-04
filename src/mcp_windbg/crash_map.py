@@ -204,7 +204,8 @@ class _Builder:
 
     def _frame(self, pos: int, name: str, info: Optional[tt.Frame],
                variables: Dict[int, List[str]], user: bool) -> Dict[str, Any]:
-        entry: Dict[str, Any] = {"pos": pos, "name": name, "short": _short(name), "user": user}
+        entry: Dict[str, Any] = {"pos": pos, "name": name, "short": _short(name), "user": user,
+                                 "module": name.split("!", 1)[0] if "!" in name else None}
         if info is not None and info.source:
             entry["source"] = info.source
             # Below the innermost frame, a stack line is a return point: the
@@ -258,6 +259,7 @@ class _Builder:
         if source:
             self.want_source(source)
         text = text[:1].upper() + text[1:] if text else text
+        text = _ADDR_TICK_RE.sub(r"\1\2", text) if text else text
         self.steps.append({
             "evidence": evidence, "title": title, "text": text,
             "frames": list(dict.fromkeys(f for f in frames if f)), "objects": list(dict.fromkeys(objects)),
@@ -719,7 +721,145 @@ class _Builder:
             "links": self.links,
             "steps": self.steps,
             "sources": self.embed_sources(),
+            "system": _system(self.towers, self.steps, "windows-user", self.process(),
+                              [{"name": m, "kind": "yours"} for m in t.user_modules]
+                              + [{"name": m, "kind": "vendor"} for m in t.third_party], t.findings),
+            "memory": self.memory(),
         }
+
+    def process(self) -> Optional[Dict[str, Any]]:
+        for text in self.t.module_details.values():
+            m = re.search(r"([^\\/\s]+\.exe)\s*$", text, re.I)
+            if m:
+                return {"name": m.group(1), "pid": None}
+        return None
+
+    def memory(self) -> Optional[Dict[str, Any]]:
+        """What to draw as memory: the heap block a write ran past, or the null page a read hit."""
+        facts = " ".join(self.t.event_facts)
+        damaged = re.search(r"damaged block: (?:0x)?([0-9a-fA-F`]{6,})", facts)
+        before = re.search(r"block before it starts at (?:0x)?([0-9a-fA-F`]{6,})", facts)
+        crash_tower = next((tw for tw in self.towers if tw["event"]), None)
+        crash = self.top_user_frame(crash_tower) if crash_tower else None
+        if damaged and before:
+            hi, lo = (int(x.group(1).replace("`", ""), 16) for x in (damaged, before))
+            header = 2 * 8
+            buffers = [r.target for r in (self.t.refs.reports if self.t.refs else []) if r.target.kind == "buffer"]
+            cap = next((b.capacity for b in buffers if b.capacity), None) or hi - lo - header
+            text = re.search(r'Text found across the damaged header: "([^"]+)"', facts)
+            copy = None
+            for r in self.t.refs.reports if self.t.refs else []:
+                for tc in r.touchers:
+                    call = next((a for a in tc.actions if a.startswith("call ")), None)
+                    if r.target.kind == "buffer" and call:
+                        copy = f"{call.split(' ', 1)[1]} in {_short(tc.function)}"
+            return {
+                "kind": "overrun", "base": f"0x{lo + header:x}",
+                "block": {"offset": 0, "size": cap,
+                          "label": (buffers[0].label.split("!")[-1] + "'s block") if buffers else "the block before"},
+                "header": {"offset": cap, "size": header, "address": f"0x{hi:x}", "label": "next block's header",
+                           "damaged": True},
+                "next": {"offset": cap + header, "size": 32, "label": "next block"},
+                "write": {"offset": 0, "size": cap + header, "text": text.group(1) if text else None,
+                          "evidence": "inferred", "at_least": True,
+                          "label": f"the copy ({copy})" if copy else "a write past the end"},
+            }
+        null = re.search(r"tried to (read|write|execute) address (?:0x)?([0-9a-fA-F`]+)", facts)
+        if null:
+            addr = int(null.group(2).replace("`", ""), 16)
+            if addr < 0x10000:
+                pointer = next((r.target.label for r in (self.t.refs.reports if self.t.refs else [])
+                                if r.target.kind == "pointer"), None)
+                return {"kind": "null", "base": "0x0", "address": f"0x{addr:x}",
+                        "pointer": _short(pointer) if pointer else None,
+                        "function": crash["short"] if crash else None, "access": null.group(1)}
+        return None
+
+
+def _system(towers: List[Dict[str, Any]], steps: List[Dict[str, Any]], platform: str,
+            process: Optional[Dict[str, Any]], modules: Sequence[Dict[str, Any]],
+            findings: Sequence[str]) -> Dict[str, Any]:
+    """The whole-system strip at the top of the page: kernel and process side, the modules on
+    them, the threads, and where the problem sits."""
+    kernel_dump = platform.endswith("kernel")
+    known = {m["name"].lower(): dict(m) for m in modules}
+    used: Dict[str, Dict[str, Any]] = {}
+    for tw in towers:
+        for f in tw["frames"]:
+            name = f.get("module")
+            if not name:
+                continue
+            entry = used.setdefault(name.lower(), {"name": name, "towers": [], "user": False})
+            entry["user"] = entry["user"] or bool(f.get("user"))
+            if tw["id"] not in entry["towers"]:
+                entry["towers"].append(tw["id"])
+    out: Dict[str, Dict[str, Any]] = {}
+    for key, m in list(known.items()) + [(k, v) for k, v in used.items() if k not in known]:
+        u = used.get(key, {})
+        kind = m.get("kind") or ("yours" if u.get("user") else "system")
+        side = m.get("side") or ("kernel" if kernel_dump else "user")
+        out[key] = {"name": m["name"], "kind": kind, "side": side, "towers": u.get("towers", []),
+                    "hot": False, "involved": False}
+    event = next((tw for tw in towers if tw["event"]), None)
+    crash = None
+    if event is not None:
+        crash = next((f for f in event["frames"] if f["id"] == event.get("crash")), None) or \
+            next((f for f in event["frames"] if f.get("user")), None) or (event["frames"][0] if event["frames"] else None)
+    frame_by_id = {f["id"]: f for tw in towers for f in tw["frames"]}
+    for step in steps:
+        if step["evidence"] in ("inferred", "ai"):
+            for fid in step["frames"]:
+                mod = (frame_by_id.get(fid) or {}).get("module")
+                if mod and mod.lower() in out:
+                    out[mod.lower()]["involved"] = True
+    hot_towers = [event["id"]] if event else []
+    for step in steps:
+        if (step["title"] or "").startswith(("Likely order", "Most likely cause")):
+            hot_towers += [t for t in step["towers"] if t not in hot_towers]
+    hot_module = crash.get("module") if crash else None
+    crashed_in = None
+    if event is not None and event["frames"]:
+        # The innermost frame of a module that is not the system's: where it actually faulted.
+        for f in event["frames"]:
+            mod = (f.get("module") or "").lower()
+            if mod and out.get(mod, {}).get("kind") in ("vendor", "yours"):
+                crashed_in = f.get("module")
+                break
+    if crashed_in and hot_module and crashed_in.lower() != hot_module.lower():
+        out[crashed_in.lower()]["crashed"] = True
+    if hot_module and out.get(hot_module.lower(), {}).get("kind") == "system" and not (crash or {}).get("user"):
+        hot_module = None
+    if hot_module is None:
+        # A hang: the module of the first frame of yours in the threads the cause names.
+        for tid in hot_towers:
+            tw = next((t for t in towers if t["id"] == tid), None)
+            f = next((f for f in tw["frames"] if f.get("user") and f.get("module")), None) if tw else None
+            if f:
+                hot_module = f["module"]
+                break
+    if hot_module and hot_module.lower() in out:
+        out[hot_module.lower()]["hot"] = True
+    order = {"yours": 0, "vendor": 1, "system": 2}
+    mods = sorted(out.values(), key=lambda m: (order.get(m["kind"], 3), not m["hot"], not m["towers"], m["name"].lower()))
+    # A process loads dozens of system libraries: show the ones on the stacks.
+    vendors = [m for m in mods if m["kind"] == "vendor"]
+    mods = [m for m in mods if m["towers"] or m["hot"] or m["kind"] == "yours"
+            or (m["kind"] == "vendor" and len(vendors) <= 6)][:24]
+    verdict = (findings[0] if findings else None) or \
+        next((s["text"] for s in steps if (s["title"] or "").startswith("Most likely cause")), None)
+    return {
+        "platform": platform,
+        "process": process,
+        "kernel_in_dump": kernel_dump,
+        "user_in_dump": not kernel_dump,
+        "modules": mods,
+        "threads": [{"tower": tw["id"], "title": tw["title"], "label": tw["label"], "event": tw["event"],
+                     "row": tw["row"], "count": max(1, len(tw["threads"]))} for tw in towers],
+        "hot": {"tower": event["id"] if event else None, "frame": crash["id"] if crash else None,
+                "module": hot_module, "side": "kernel" if kernel_dump else "user",
+                "towers": hot_towers},
+        "verdict": verdict,
+    }
 
 
 # --- Other dump kinds ----------------------------------------------------------------
@@ -742,6 +882,8 @@ class _Builder:
 
 _SENTENCE_RE = re.compile(r"(?<=[.;])\s+(?=[A-Z`(*])")
 _TICK_RE = re.compile(r"`([^`]{1,80})`")
+#: WinDbg writes 64-bit addresses as ffff9781`d55b4000: that backtick is not markup.
+_ADDR_TICK_RE = re.compile(r"\b([0-9a-fA-F]{8})`([0-9a-fA-F]{8})\b")
 _VERBS = (("frees", "frees"), ("free", "frees"), ("stores 0", "stores null"), ("null", "nulls"),
           ("clears", "clears"), ("writes", "writes"), ("stores", "writes"), ("copies", "copies into"),
           ("overr", "overruns"), ("unlock", "unlocks"), ("holds", "holds"), ("owns", "holds"),
@@ -785,6 +927,10 @@ class _PictureBuilder(_Builder):
             self.is_user = lambda name, _flags={n: u for n, u in zip(frames, user_flags)}: _flags.get(name, False)
             built = self._frames(frames, detail, variables)
             self.is_user = saved
+            for entry in built:
+                pf = th.get("frames", [])[entry["pos"]] if entry["pos"] < len(th.get("frames", [])) else {}
+                if pf.get("module"):
+                    entry["module"] = pf["module"]
             tower = {
                 "id": "", "threads": list(th.get("ids", [])), "title": th.get("title", "?"),
                 "label": th.get("label", ""), "state": th.get("label", ""), "score": 100 if th.get("event") else 50,
@@ -846,6 +992,7 @@ class _PictureBuilder(_Builder):
             plain = _plain(token)
             after = text[m.end():m.end() + 40]
             if re.match(r"\s*\([^)]*:\d+\)", after) or re.match(r"^\w+\(\)$", token) or \
+                    re.search(r"\+0x[0-9a-fA-F]+$", token) or \
                     (re.match(r"^(?!g_)[A-Z][a-z]+[A-Z]\w*$", plain) and not re.search(r"lock$", plain, re.I)):
                 kind = "function"
             elif re.search(r"(lock|mutex|spinlock|sem|section)$", plain, re.I):
@@ -856,6 +1003,7 @@ class _PictureBuilder(_Builder):
         return found
 
     def sentence_step(self, evidence: str, sentence: str, title: Optional[str] = None) -> None:
+        sentence = _ADDR_TICK_RE.sub(r"\1\2", sentence)
         towers = self.towers_named(sentence)
         frames = self.frames_named(sentence, towers)
         objects = self.objects_named(sentence, frames)
@@ -964,6 +1112,10 @@ class _PictureBuilder(_Builder):
             "warnings": self.p.get("warnings", []),
             "towers": self.towers, "objects": list(self.objects.values()), "links": self.links,
             "steps": self.steps, "sources": self.embed_sources(),
+            "system": _system(self.towers, self.steps, self.p.get("platform") or "", self.p.get("process"),
+                              self.p.get("modules") or [{"name": m, "kind": "yours"} for m in self.p.get("user_modules", [])],
+                              self.p.get("findings", [])),
+            "memory": self.p.get("memory"),
         }
 
 

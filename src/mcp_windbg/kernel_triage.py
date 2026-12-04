@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from . import code_refs
 from .code_refs import Instruction, parse_instructions, call_arguments
@@ -288,6 +288,8 @@ class Kernel:
         self.stacks: Dict[str, List[Frame]] = {}
         #: A lock cycle an analysis found: (thread, lock it holds, lock it waits for).
         self.cycle: List[Tuple[str, Optional[str], str]] = []
+        #: What the crash map draws as memory, when an analysis measured it.
+        self.memory: Optional[Dict[str, Any]] = None
         self._uf: Dict[str, List[Instruction]] = {}
         self._entry: Dict[str, Optional[int]] = {}
         self._loaded: set = set()
@@ -714,6 +716,16 @@ def analyze_pool(k: Kernel) -> Optional[Report]:
                 + f", {over} past the end of that block." +
                 ("" if tag or start < 0x10 else " Its own header is text too, so the same overrun happened to the "
                  "block before it: every block of this kind overruns its neighbour."))
+            k.memory = {
+                "kind": "overrun", "base": f"0x{block - wide + start:x}",
+                "block": {"offset": 0, "size": capacity,
+                          "label": "the block in front" + (f" (tag '{tag}')" if tag else "")},
+                "header": {"offset": capacity, "size": 0x10, "address": f"0x{block - 0x10:x}",
+                           "label": "freed block's pool header", "damaged": True},
+                "next": {"offset": capacity + 0x10, "size": 0x20, "label": "the freed block"},
+                "write": {"offset": 0, "size": len(text) + (1 if terminated else 0), "text": shown,
+                          "evidence": "dump", "label": "the text found in memory"},
+            }
             if tag:
                 owner = None
                 for m in k.modules:
@@ -1049,6 +1061,12 @@ def triage_kernel(session, timeout: int) -> str:
     return render(*run_kernel_triage(session, timeout))
 
 
+def _from_symbol_cache(m: Module) -> bool:
+    """A private PDB the debugger fetched into its symbol cache is Microsoft's (Wdf01000 ships
+    one), not the driver being debugged."""
+    return bool(re.search(r"symcache|symbolcache|[\\/]sym[\\/]|symstore", m.path or "", re.I))
+
+
 def picture(k: Kernel, report: Optional[Report]) -> dict:
     """What the crash map draws: the faulting stack, the stacks an analysis read, and the
     report's sentences (see :mod:`crash_map`)."""
@@ -1056,10 +1074,13 @@ def picture(k: Kernel, report: Optional[Report]) -> dict:
     code = f"0x{k.code:x}" if k.code is not None else "?"
 
     def frames(stack: Sequence[Frame]) -> list:
-        return [{"name": f.site, "source": f.source, "user": k.yours(f)} for f in stack[:40]]
+        return [{"name": f.site, "source": f.source, "user": k.yours(f), "module": f.module} for f in stack[:40]]
 
-    threads = [{"ids": [], "aliases": [], "title": "faulting stack", "label": name or "bug check",
-                "event": True, "frames": frames(k.frames)}]
+    # In a hang the bug check was asked for (a watchdog, a manual crash): its stack is not
+    # where it broke, the lock cycle is.
+    threads = [{"ids": [], "aliases": [], "title": "bug check stack" if k.cycle else "faulting stack",
+                "label": (name or "bug check") + (": the machine was stopped, the hang is elsewhere" if k.cycle else ""),
+                "event": not k.cycle, "important": True, "frames": frames(k.frames)}]
     for thread, stack in k.stacks.items():
         threads.append({"ids": [], "aliases": [f"thread {thread}".lower()], "title": f"thread {thread}",
                         "label": "named by the analysis", "important": True, "frames": frames(stack)})
@@ -1112,6 +1133,10 @@ def picture(k: Kernel, report: Optional[Report]) -> dict:
         "threads": threads,
         "links": links,
         "sequence": sequence,
+        "memory": k.memory,
+        "process": None,
+        "modules": [{"name": m.name, "kind": "yours" if m.yours and not _from_symbol_cache(m) else "vendor" if m.vendor else "system",
+                     "side": "kernel"} for m in k.modules],
     }
 
 

@@ -2311,6 +2311,88 @@ class Triage:
         return "\n".join(out)
 
 
+def picture(tr: "Triage") -> dict:
+    """What the crash map draws (see crash_map): the crashing task's stack, the tasks the
+    analyses flagged, and the report's sentences."""
+    def path_line(addr):
+        try:
+            loc = list(tr.prog.source_location(addr))
+        except (LookupError, AttributeError, ValueError, TypeError):
+            return None
+        best = next((f for f in loc if f.filename and not f.filename.endswith(".h")
+                     and "/include/" not in f.filename), loc[0] if loc else None)
+        return "%s:%d" % (best.filename, best.line) if best and best.filename else None
+
+    def frames(fs):
+        out = []
+        for k, f in enumerate(fs[:40]):
+            ms = None if _fname(f) else tr.module_symbol(f.pc)
+            name = _fname(f) or ("%s+0x%x" % ms if ms else _hex(f.pc))
+            mod = tr.module_of(f.pc)
+            ours = mod in tr.ours_by_name
+            out.append({"name": name if not mod or mod == "kernel" else "%s!%s" % (mod, name),
+                        "source": path_line(f.pc - (0 if k == 0 else 1)) if ours else None, "user": ours,
+                        "module": mod or "vmlinux"})
+        return out
+
+    def pid(t):
+        try:
+            return int(t.pid)
+        except Exception:
+            return None
+
+    def comm(t):
+        try:
+            return t.comm.string_().decode("utf-8", "replace")
+        except Exception:
+            return "?"
+
+    threads = []
+    crashed = tr.crashed.object if tr.crashed is not None else None
+    hang = bool(re.search(r"blocked for more than|soft lockup|hard LOCKUP", tr.oops or ""))
+    if crashed is not None:
+        try:
+            fs = tr.fault_frames() if not hang else list(tr.prog.stack_trace(crashed))
+        except Exception:
+            fs = []
+        threads.append({"ids": [pid(crashed)], "aliases": ["pid %d" % pid(crashed), "`%s`" % comm(crashed)],
+                        "title": "%s (pid %d)" % (comm(crashed), pid(crashed)),
+                        "label": "panicking task", "event": True, "frames": frames(fs)})
+    for t, why in tr.focus[:8]:
+        if crashed is not None and t.value_() == crashed.value_():
+            threads[0]["label"] = why
+            continue
+        try:
+            fs = list(tr.prog.stack_trace(t))
+        except Exception:
+            fs = []
+        threads.append({"ids": [pid(t)], "aliases": ["pid %d" % pid(t)],
+                        "title": "%s (pid %d)" % (comm(t), pid(t)), "label": why, "important": True,
+                        "frames": frames(fs)})
+    facts = []
+    first = (tr.oops or "").splitlines()[0].split("]", 1)[-1].strip() if tr.oops else ""
+    if first:
+        facts.append("The kernel log says: `%s`" % first.replace("`", "'"))
+    panic = tr.panic_line()
+    if panic and panic not in first:
+        facts.append("Then: `%s`" % panic.replace("`", "'"))
+    if crashed is not None:
+        facts.append("The panicking task is %s." % tr.task_label(crashed))
+    return {
+        "title": "Linux %s, %s" % (tr.release, (first or panic or "kernel dump")[:80]),
+        "platform": "linux-kernel",
+        "thread_count": len(tr.tasks),
+        "user_modules": [k.name for k in tr.ours],
+        "facts": facts,
+        "findings": list(tr.report.causes),
+        "notes": [],
+        "warnings": [],
+        "threads": threads,
+        "links": [],
+        "sequence": [],
+    }
+
+
 def _swap(v, tn):
     """drgn reads __le/__be typedefs as plain integers in host (little-endian) order."""
     if tn.startswith("__be"):
@@ -2414,6 +2496,19 @@ def triage(prog: drgn.Program, kos: List[str], folder: str) -> str:
     return Triage(prog, ours, folder, others).run()
 
 
+def triage_picture(prog: drgn.Program, kos: List[str], folder: str) -> dict:
+    ours, others = [], []
+    for path in kos:
+        try:
+            ko = KoFile(path)
+        except OSError:
+            continue
+        (ours if ko.has_debug_info() else others).append(ko)
+    tr = Triage(prog, ours, folder, others)
+    tr.run()
+    return picture(tr)
+
+
 def main(argv=None):  # pragma: no cover - manual use
     import sys
     argv = argv or sys.argv[1:]
@@ -2441,6 +2536,9 @@ class VmcoreSession:
 
     def triage(self) -> str:
         return triage(self.prog, self.kos, self.folder)
+
+    def picture(self) -> dict:
+        return triage_picture(self.prog, self.kos, self.folder)
 
     def dmesg(self, lines: int = 80) -> str:
         """The kernel log's last `lines` lines (all of it for 0), as text."""

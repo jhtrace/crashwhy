@@ -20,6 +20,12 @@
   --ai: #c03b8a;
   --hit: #fff3c4;
   /* The map sits on its own dark backdrop in both themes. */
+  --bad: #d23c4b;
+  --bad-bg: #fde8ea;
+  --warn-bg: #fff1e0;
+  --chip: #f1f1ee;
+  --user-side: #eef6fb;
+  --kernel-side: #f3f0fb;
   --map-bg: #070a14;
   --map-glow: #16203d;
 }
@@ -37,6 +43,12 @@
     --inferred: #ffa040;
     --ai: #ff6fbf;
     --hit: #4a3f12;
+    --bad: #ff6b78;
+    --bad-bg: #3a1a1e;
+    --warn-bg: #3a2a14;
+    --chip: #242529;
+    --user-side: #16222b;
+    --kernel-side: #1f1b2c;
   }
 }
 * { box-sizing: border-box; }
@@ -117,6 +129,32 @@ pre.src .ln { display: inline-block; width: 3.2em; color: var(--muted); user-sel
 .detail ul { margin: 4px 0 0; padding-left: 18px; font-size: 13px; }
 .below { margin-top: 16px; display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
 .note { font-size: 12.5px; color: var(--muted); }
+.overview { margin-bottom: 16px; }
+.verdict { display: flex; gap: 10px; align-items: flex-start; font-size: 15px; margin-bottom: 12px; }
+.verdict .pin { flex: none; margin-top: 4px; width: 12px; height: 12px; border-radius: 50%; background: var(--bad); box-shadow: 0 0 0 4px var(--bad-bg); }
+.os { display: grid; gap: 8px; }
+.layer { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 10px; align-items: start; }
+@media (max-width: 700px) { .layer { grid-template-columns: minmax(0, 1fr); } }
+.layer.kernel { background: var(--kernel-side); }
+.layer.user { background: var(--user-side); }
+.layer.absent { background: transparent; border-style: dashed; color: var(--muted); }
+.layer.hot { border-color: var(--bad); border-width: 2px; }
+.layer .name { font-weight: 600; font-size: 13px; }
+.layer .name small { display: block; font-weight: 400; color: var(--muted); }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.chips .group { font-size: 11.5px; color: var(--muted); margin: 0 2px 0 6px; }
+.chips .group:first-child { margin-left: 0; }
+.chip { font: inherit; font-size: 12.5px; padding: 2px 9px; border-radius: 999px; border: 1.5px solid var(--line); background: var(--panel); color: var(--text); cursor: pointer; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.chip.yours { border-color: var(--dump); }
+.chip.vendor { border-color: var(--code); }
+.chip.system { color: var(--muted); }
+.chip.quiet { color: var(--muted); border-style: dashed; }
+.chip.involved { background: var(--warn-bg); border-color: var(--inferred); }
+.chip.hot { background: var(--bad-bg); border-color: var(--bad); font-weight: 600; }
+.chip.lit { outline: 2px solid var(--inferred); outline-offset: 1px; }
+.chip .tag { font-size: 11px; font-weight: 600; color: var(--bad); margin-left: 4px; }
+.memory svg { width: 100%; max-width: 920px; height: auto; display: block; }
+.memory .cap { font-size: 13.5px; margin: 6px 0 0; }
 </style>
 </head>
 <body>
@@ -133,6 +171,16 @@ pre.src .ln { display: inline-block; width: 3.2em; color: var(--muted); user-sel
       <span id="legend-ai" hidden><i class="swatch dashed" style="border-color: var(--ai)"></i>AI's reasoning</span>
     </div>
   </div>
+
+  <section class="panel overview" id="overview">
+    <div class="verdict" id="verdict" hidden><span class="pin"></span><div id="verdict-text"></div></div>
+    <div class="os" id="os"></div>
+  </section>
+  <section class="panel memory" id="memory" hidden style="margin-bottom:16px">
+    <h2 id="memory-title">Memory</h2>
+    <div id="memory-svg"></div>
+    <p class="cap" id="memory-cap"></p>
+  </section>
 
   <div class="layout">
     <div>
@@ -191,7 +239,8 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? "" : s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 // Full source paths are long; the step text names just the file and line.
 const shortPaths = s => String(s == null ? "" : s).replace(/(?:[A-Za-z]:)?(?:[\\/][^\s()\\/:]+)+[\\/]([^\s()\\/:]+:\d+)/g, "$1");
-const rich = s => esc(shortPaths(s)).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>");
+// WinDbg writes 64-bit addresses as ffff9781`d55b4000; that backtick is not markup.
+const rich = s => esc(shortPaths(String(s == null ? "" : s).replace(/\b([0-9a-fA-F]{8})`([0-9a-fA-F]{8})\b/g, "$1$2"))).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>");
 const KIND_LABEL = { dump: "Dump", code: "Code", inferred: "Inferred", ai: "AI" };
 
 // ---- Colors on the dark map ----
@@ -364,7 +413,7 @@ function stepPoints(step) {
 let current = -1, selected = null, hover = null, dirty = true, playing = null, dash = 0;
 
 function lit() {
-  const s = D.steps[current];
+  const s = current >= 0 ? D.steps[current] : spot;
   if (!s) return null;
   return { frames: new Set(s.frames), objects: new Set(s.objects), links: new Set(s.links), towers: new Set(s.towers), evidence: s.evidence };
 }
@@ -610,7 +659,9 @@ function renderSteps() {
 function go(i) {
   if (!D.steps.length) return;
   current = Math.max(0, Math.min(D.steps.length - 1, i));
+  spot = null;
   const s = D.steps[current];
+  markOverview(s);
   $("step-title").textContent = s.title || "Step";
   const badge = $("step-badge");
   badge.className = "badge " + s.evidence;
@@ -744,8 +795,155 @@ function setMode(three) {
 }
 $("b2d").onclick = () => setMode(false);
 $("b3d").onclick = () => setMode(true);
-$("bfit").onclick = () => { stopPlay(); current = -1; renderSteps(); fitAll(); };
+$("bfit").onclick = () => { stopPlay(); current = -1; spot = null; markOverview(null); renderSteps(); fitAll(); };
 $("bbg").onclick = () => { showBack = !showBack; $("bbg").classList.toggle("on", showBack); fitAll(); };
+
+// ---- Overview: the whole system, and where the problem sits ----
+const SYS = D.system || null;
+const PLATFORM = { "windows-user": "Windows", "windows-kernel": "Windows", "linux-core": "Linux", "linux-kernel": "Linux" };
+function towerChipLabel(t) {
+  const tw = towerById[t.tower];
+  return `${t.title}${t.count > 1 && !/^threads? /.test(t.title) ? ` (${t.count})` : ""}`;
+}
+function renderOverview() {
+  if (!SYS) { $("overview").hidden = true; return; }
+  if (SYS.verdict) { $("verdict").hidden = false; $("verdict-text").innerHTML = rich(SYS.verdict); }
+  const os = PLATFORM[SYS.platform] || "";
+  const hotTowers = new Set((SYS.hot && SYS.hot.towers) || []);
+  const mods = SYS.modules || [];
+  const chip = (m) => {
+    const cls = ["chip", m.kind, m.hot ? "hot" : m.involved || m.crashed ? "involved" : "", m.towers.length ? "" : "quiet"].join(" ");
+    const tip = `${m.name}: ${m.kind === "yours" ? "your code" : m.kind === "vendor" ? "another vendor's module" : "system module"}` +
+      (m.towers.length ? `, on ${m.towers.length} stack${m.towers.length > 1 ? "s" : ""}` : ", on no stack shown");
+    return `<button class="${cls}" data-mod="${esc(m.name)}" title="${esc(tip)}">${esc(m.name)}${m.hot ? '<span class="tag">problem</span>' : m.crashed ? '<span class="tag">crashed in</span>' : ""}</button>`;
+  };
+  const groups = side => {
+    const list = mods.filter(m => (m.side || "user") === side);
+    const parts = [["yours", "Your code"], ["vendor", "Other vendors"], ["system", "System, on these stacks"]]
+      .map(([k, label]) => { const xs = list.filter(m => m.kind === k); return xs.length ? `<span class="group">${label}</span>` + xs.map(chip).join("") : ""; });
+    return parts.join("");
+  };
+  const threads = (SYS.threads || []).filter(t => t.row === 0 || hotTowers.has(t.tower));
+  const quiet = (SYS.threads || []).filter(t => t.row !== 0 && !hotTowers.has(t.tower));
+  const threadChips = threads.map(t => {
+    const hot = t.event || (hotTowers.has(t.tower) && !SYS.hot.tower);
+    const cls = ["chip", hot ? "hot" : hotTowers.has(t.tower) ? "involved" : ""].join(" ");
+    return `<button class="${cls}" data-tower="${esc(t.tower)}" title="${esc(t.label)}">${esc(towerChipLabel(t))}${t.event ? '<span class="tag">crashed</span>' : ""}</button>`;
+  }).join("") + (quiet.length ? `<button class="chip quiet" id="quiet-chip">${quiet.reduce((n, t) => n + t.count, 0)} quiet threads</button>` : "");
+  const hotSide = SYS.hot ? SYS.hot.side : "user";
+  const kernelHot = hotSide === "kernel";
+  let html = "";
+  const kernelMods = groups("kernel");
+  if (SYS.kernel_in_dump) {
+    html += `<div class="layer kernel${kernelHot ? " hot" : ""}"><div class="name">${os} kernel<small>kernel mode</small></div><div class="chips">${kernelMods || '<span class="muted">no module named</span>'}</div></div>`;
+    html += `<div class="layer kernel${kernelHot ? " hot" : ""}"><div class="name">Threads in the dump<small>${SYS.platform === "linux-kernel" ? "tasks" : "the stacks the triage read"}</small></div><div class="chips">${threadChips}</div></div>`;
+    html += `<div class="layer absent"><div class="name">User mode<small>processes</small></div><div class="note">Not drawn: a kernel dump holds the kernel's side of the story.</div></div>`;
+  } else {
+    const proc = SYS.process ? `${SYS.process.name}${SYS.process.pid ? ` (pid ${SYS.process.pid})` : ""}` : "The process";
+    html += `<div class="layer absent"><div class="name">${os} kernel<small>kernel mode</small></div><div class="note">Not in this dump: a user-mode dump holds one process. If the cause is in a driver, a kernel dump is needed.</div></div>`;
+    html += `<div class="layer user${!kernelHot ? " hot" : ""}"><div class="name">${esc(proc)}<small>modules loaded</small></div><div class="chips">${groups("user")}</div></div>`;
+    html += `<div class="layer user"><div class="name">Threads<small>${SYS.threads.reduce((n, t) => n + t.count, 0)} in the dump</small></div><div class="chips">${threadChips}</div></div>`;
+  }
+  $("os").innerHTML = html;
+  for (const b of $("os").querySelectorAll("[data-tower]")) b.onclick = () => spotlight({ towers: [b.dataset.tower] });
+  for (const b of $("os").querySelectorAll("[data-mod]")) b.onclick = () => {
+    const m = mods.find(x => x.name === b.dataset.mod);
+    if (m && m.towers.length) {
+      const frames = [];
+      for (const id of m.towers) for (const f of towerById[id].frames) if (f.module === m.name && !f.fold) frames.push(f.id);
+      spotlight({ towers: m.towers, frames });
+    }
+  };
+  const q = $("quiet-chip");
+  if (q) q.onclick = () => { if (!showBack) $("bbg").click(); spotlight({ towers: quiet.map(t => t.tower) }); };
+}
+let spot = null;
+function spotlight(s) {
+  stopPlay();
+  spot = { frames: s.frames || [], objects: [], links: [], towers: s.towers || [], evidence: "dump" };
+  current = -1; renderSteps(); markOverview(spot);
+  const back = spot.towers.some(id => towerById[id] && towerById[id].row === 1);
+  if (back && !showBack) $("bbg").click();
+  const pts = stepPoints(spot);
+  if (pts.length) fitTo(pts, true);
+  $("map").scrollIntoView({ block: "nearest", behavior: "smooth" });
+  dirty = true;
+}
+function markOverview(s) {
+  const towersLit = new Set(s ? s.towers : []);
+  const modsLit = new Set();
+  if (s) for (const id of s.frames) { const f = frameById[id]; if (f && f.module) modsLit.add(f.module); }
+  for (const b of $("os").querySelectorAll("[data-tower]")) b.classList.toggle("lit", towersLit.has(b.dataset.tower));
+  for (const b of $("os").querySelectorAll("[data-mod]")) b.classList.toggle("lit", modsLit.has(b.dataset.mod));
+}
+
+// ---- Memory, drawn as memory ----
+const SVGNS = "http://www.w3.org/2000/svg";
+function hexAdd(base, off) {
+  try { return "0x" + (BigInt(base) + BigInt(off)).toString(16); } catch (e) { return ""; }
+}
+function renderMemory() {
+  const M = D.memory;
+  if (!M) return;
+  const css = getComputedStyle(document.documentElement);
+  const col = n => css.getPropertyValue(n).trim();
+  const C = { text: col("--text"), muted: col("--muted"), line: col("--line"), block: col("--dump"), bad: col("--bad"),
+    badBg: col("--bad-bg"), write: col("--inferred"), chip: col("--chip"), panel: col("--panel") };
+  let svg = "", cap = "", title = "";
+  const T = (x, y, s, o = {}) => `<text x="${x}" y="${y}" font-size="${o.size || 13}" fill="${o.fill || C.text}" text-anchor="${o.anchor || "start"}" font-family="${o.mono ? "ui-monospace, Menlo, Consolas, monospace" : "system-ui, sans-serif"}"${o.bold ? ' font-weight="600"' : ""}>${esc(s)}</text>`;
+  if (M.kind === "overrun") {
+    title = "Memory around the damaged heap block";
+    const end = Math.max(M.next.offset + M.next.size, M.write.offset + M.write.size + 8);
+    const L = 30, R = 970, x = o => L + (o / end) * (R - L);
+    const y = 70, h = 54;
+    svg += `<defs><pattern id="hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="8" height="8" fill="${C.badBg}"/><line x1="0" y1="0" x2="0" y2="8" stroke="${C.bad}" stroke-width="3"/></pattern>
+      <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="${C.write}"/></marker></defs>`;
+    const cell = (c, fill, stroke, dashed) => `<rect x="${x(c.offset)}" y="${y}" width="${Math.max(6, x(c.offset + c.size) - x(c.offset))}" height="${h}" rx="4" fill="${fill}" stroke="${stroke}" stroke-width="2"${dashed ? ' stroke-dasharray="6 4"' : ""}/>`;
+    svg += cell(M.block, C.chip, C.block) + cell(M.header, "url(#hatch)", C.bad) + cell(M.next, C.chip, C.line, true);
+    svg += T(x(M.block.offset) + 8, y - 26, M.block.label, { bold: true });
+    svg += T(x(M.block.offset) + 8, y - 9, `${M.block.size} bytes`, { fill: C.muted, size: 12 });
+    svg += T(x(M.header.offset) + (x(M.header.offset + M.header.size) - x(M.header.offset)) / 2, y - 26, M.header.label + (M.header.damaged ? ", damaged" : ""), { bold: true, fill: C.bad, anchor: "middle" });
+    svg += T(x(M.header.offset) + (x(M.header.offset + M.header.size) - x(M.header.offset)) / 2, y - 9, `${M.header.size} bytes`, { fill: C.muted, size: 12, anchor: "middle" });
+    svg += T(x(M.next.offset) + 8, y + h / 2 + 5, M.next.label, { fill: C.muted });
+    svg += T(x(0), y + h + 18, M.base, { mono: true, size: 11.5, fill: C.muted });
+    svg += T(x(M.header.offset), y + h + 18, M.header.address || hexAdd(M.base, M.header.offset), { mono: true, size: 11.5, fill: C.muted, anchor: "middle" });
+    const wy = y + h + 44, wx0 = x(M.write.offset), wx1 = x(M.write.offset + M.write.size);
+    const dashed = M.write.evidence !== "dump";
+    svg += `<line x1="${wx0}" y1="${wy}" x2="${wx1}" y2="${wy}" stroke="${C.write}" stroke-width="4"${dashed ? ' stroke-dasharray="10 6"' : ""} marker-end="url(#arrow)"/>`;
+    svg += `<line x1="${x(M.header.offset)}" y1="${y}" x2="${x(M.header.offset)}" y2="${wy + 10}" stroke="${C.bad}" stroke-width="1.5" stroke-dasharray="3 3"/>`;
+    svg += T(wx0, wy + 24, `${M.write.label}: ${M.write.at_least ? "at least " : ""}${M.write.size} bytes`, { fill: C.write, bold: true });
+    if (M.write.text) svg += T(wx0, wy + 44, `"${M.write.text.length > 90 ? M.write.text.slice(0, 90) + "…" : M.write.text}"`, { mono: true, size: 12, fill: C.muted });
+    const over = M.write.offset + M.write.size - M.header.offset;
+    svg = `<svg viewBox="0 0 1000 ${wy + 60}" role="img" aria-label="${esc(title)}">${svg}</svg>`;
+    cap = `The block holds ${M.block.size} bytes. ${M.write.evidence === "dump" ? "The bytes found in memory" : "The write"} run${M.write.evidence === "dump" ? "" : "s"} ${over > 0 ? `${M.write.at_least ? "at least " : ""}${over} bytes` : ""} past its end, over the next block's header (red). The heap reads that header only later, when a block is freed or allocated, which is why the crash is somewhere else.`;
+  } else if (M.kind === "null") {
+    title = "Memory the faulting read went to";
+    const addr = parseInt(M.address, 16);
+    const span = Math.max(64, Math.ceil((addr + 16) / 16) * 16);
+    const L = 300, R = 970, x = o => L + (o / span) * (R - L);
+    const y = 60, h = 50;
+    svg += `<defs><pattern id="hatch2" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="8" height="8" fill="${C.chip}"/><line x1="0" y1="0" x2="0" y2="8" stroke="${C.line}" stroke-width="3"/></pattern>
+      <marker id="arrow2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="${C.text}"/></marker></defs>`;
+    svg += `<rect x="20" y="${y}" width="200" height="${h}" rx="6" fill="${C.panel}" stroke="${C.block}" stroke-width="2"/>`;
+    svg += T(30, y - 10, M.pointer ? `pointer ${M.pointer}` : "the pointer", { bold: true });
+    svg += T(120, y + h / 2 + 5, "0x0  (null)", { mono: true, anchor: "middle", fill: C.bad, bold: true });
+    svg += `<line x1="220" y1="${y + h / 2}" x2="${L - 6}" y2="${y + h / 2}" stroke="${C.text}" stroke-width="1.5" marker-end="url(#arrow2)"/>`;
+    svg += `<rect x="${L}" y="${y}" width="${R - L}" height="${h}" rx="4" fill="url(#hatch2)" stroke="${C.line}" stroke-width="2"/>`;
+    svg += T(L + 8, y - 10, "Address 0 onward: page 0, never mapped", { bold: true });
+    svg += T(L, y + h + 18, "0x0", { mono: true, size: 11.5, fill: C.muted });
+    svg += T(R, y + h + 18, "0x" + span.toString(16) + " …", { mono: true, size: 11.5, fill: C.muted, anchor: "end" });
+    const mx = x(addr);
+    svg += `<line x1="${mx}" y1="${y - 2}" x2="${mx}" y2="${y + h + 26}" stroke="${C.bad}" stroke-width="3"/>`;
+    svg += `<circle cx="${mx}" cy="${y + h / 2}" r="7" fill="${C.bad}"/>`;
+    svg += T(Math.min(mx, R - 260), y + h + 44, `${M.function ? M.function + " " : ""}${M.access || "read"}s ${M.address} (field at +${M.address})`, { fill: C.bad, bold: true });
+    svg = `<svg viewBox="0 0 1000 ${y + h + 60}" role="img" aria-label="${esc(title)}">${svg}</svg>`;
+    cap = `${M.pointer ? M.pointer : "The pointer"} is null, so the field at offset ${M.address} sits at address ${M.address}, inside page 0. Nothing is ever mapped there, so the ${M.access || "read"} faults.`;
+  } else return;
+  $("memory").hidden = false;
+  $("memory-title").textContent = title;
+  $("memory-svg").innerHTML = svg;
+  $("memory-cap").textContent = cap;
+}
 
 window.addEventListener("resize", resize);
 resize();
@@ -772,6 +970,9 @@ draw = function () { rowShift(); baseDraw(); };
 rowShift();
 fitAll();
 view.zoom = goal.zoom; view.focus = { ...goal.focus };
+renderOverview();
+renderMemory();
+window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", renderMemory);
 renderSteps();
 if (D.steps.length) go(0);
 requestAnimationFrame(frame);
