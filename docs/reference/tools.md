@@ -13,7 +13,7 @@ one from your request, but this is the precise contract for each.
 | [`run_cdb_command`](#run_cdb_command) | Run a command on a user-mode (cdb) session. |
 | [`run_kd_command`](#run_kd_command) | Run a command on a kernel (kd) session. |
 | [`triage_threads`](#triage_threads) | Summarize every thread of a user-mode session (grouped, ranked, with lock owners), or explain a kernel dump. |
-| [`draw_crash_map`](#draw_crash_map) | Draw a user-mode session's triage as one offline HTML page, with a step-by-step story. |
+| [`draw_crash_map`](#draw_crash_map) | Draw a session's triage as one offline HTML page: where the problem sits, memory, stacks and a step-by-step story. |
 | [`close_cdb_session`](#close_cdb_session) | Close a user-mode session. |
 | [`close_kd_session`](#close_kd_session) | Close a kernel session. |
 | [`send_ctrl_break`](#send_ctrl_break) | Break into a running target. |
@@ -297,32 +297,41 @@ vendor, and reports:
 
 ## draw_crash_map
 
-Write the triage of a user-mode session as one HTML page for a person to look at. It needs no
-network and no install: open it in a browser.
+Write the triage of a session as one HTML page for a person to look at. It works on every
+kind of session: Windows user-mode dumps (mini or full) and remote targets, Windows kernel dumps
+and live kernel targets, Linux core dumps and Linux kernel dumps (vmcore). It needs no network
+and no install: open it in a browser.
 
+- At the top, the whole system in layers: the kernel, the process and its modules (yours, other
+  vendors', system), and the threads. The module and the threads the cause points at are
+  marked in red, so the eye goes there first; the side a dump does not hold (the kernel in a
+  user-mode dump, processes in a kernel dump) is shown as such. Clicking a module or a thread
+  shows it on the stacks below.
+- When the triage measured memory, it is drawn as memory: for an overrun, the block, the header
+  after it and the write that ran past the block's end, with addresses and sizes; for a null
+  pointer, the pointer, page 0 and the offset the read went to.
 - Each group of threads is a column of its stack frames, the frame it is stopped in on top.
   Quiet groups (idle pools, ordinary waits) can be shown in a second row.
 - The variables, locks and heap blocks the triage followed sit above the columns, joined by a
   line to each frame that reads, writes, holds or waits for them.
 - A story walks through the evidence step by step. Each step is marked by where it comes from:
   read from the dump, read from the code, or inferred. Inferred steps (the likely order of
-  events, such as "thread 44 stores null, then thread 45 reads it") are the part to check
-  against the source.
+  events, such as "thread 44 stores null, then thread 45 reads it", or the order two threads
+  took two locks in) are the part to check against the source.
 - Clicking a frame shows its source line, parameters and locals. A frame below the innermost
   one records a return point, so the page also marks the line above it, where the call usually is.
 - 2D by default; 3D is one click away.
 
-It uses the result of the last `triage_threads` on the session, or runs it.
+A user-mode Windows session reuses the result of the last `triage_threads`, or runs it; other
+sessions run their triage again.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
-| `session_id` | yes | A session from `open_cdb_dump` or `open_cdb_remote`. |
+| `session_id` | yes | A session from any `open_*` tool. |
 | `output_path` | no | Where to write the page. Default: `crash-map-<session_id>.html` next to the dump, or in the temp folder. |
 | `source_dirs` | no | Folders to find source files in when the paths in the PDB are from another machine (a build server's `D:\a\...`). Files match by name and trailing path. |
 | `story` | no | The assistant's own account of what happened, in order: each step has `text` and optionally `threads`, `functions`, `objects`, `source` (`file:line`) and `title`. Drawn as AI reasoning, after the triage's steps. |
 | `timeout_seconds` | no | Override the per-command timeout if the triage has to run. |
-
-Kernel and Linux sessions are not drawn yet.
 
 ## close_cdb_session
 

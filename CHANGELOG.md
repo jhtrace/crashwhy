@@ -9,12 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `draw_crash_map` writes a user-mode session's triage as one offline HTML
-  page: each thread group a column of its frames, the variables and locks the
-  triage followed joined by lines to the frames that touch them, and a
-  step-by-step story where each step says whether it was read from the dump,
-  read from the code, or inferred. The assistant can add its own steps. Source
-  lines show next to each step when the source is on the machine; 2D by
+- `draw_crash_map` writes a session's triage as one offline HTML page, for
+  every kind of dump: Windows user-mode (mini or full), Windows kernel, Linux
+  core and Linux vmcore. At the top, the whole system in layers (kernel,
+  process, modules, threads) with the module and threads the cause points at
+  in red; below it, memory drawn as memory when the triage measured it (the
+  block, the damaged header and the write past its end, or the null page a
+  read hit). Then each thread group as a column of its frames, the variables
+  and locks the triage followed joined by lines to the frames that touch them,
+  and a step-by-step story where each step says whether it was read from the
+  dump, read from the code, or inferred. The assistant can add its own steps.
+  Source lines show next to each step when the source is on the machine; 2D by
   default, 3D on a click.
 - `triage_threads` summarizes every thread of a user-mode session in one short
   report: the faulting thread's stack at the exception first, identical stacks
