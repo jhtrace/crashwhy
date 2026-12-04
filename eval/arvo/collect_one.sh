@@ -25,11 +25,14 @@ timeout 2400 docker run --rm --ulimit core=-1 -v $d/cores:/cores $img bash -c '
     cp "$bin" /cores/case/
     for l in $(ldd "$bin" | grep -o "/[^ ]*"); do mkdir -p /cores/case/sysroot$(dirname $l); cp -L $l /cores/case/sysroot$l; done
     mv /cores/core.* /cores/case/core
+    # for a Windows build of the same bug later: the input and the harness sources
+    mkdir -p /cores/port; cp /tmp/poc /cores/port/poc
+    cp /src/build.sh /cores/port/ 2>/dev/null; find /src -maxdepth 1 -type f \( -name "*.c" -o -name "*.cc" -o -name "*.cpp" -o -name "*.h" -o -name "*.sh" \) -exec cp {} /cores/port/ \;
   fi' > $d/log.txt 2>&1
 docker rmi -f $img >/dev/null 2>&1; docker system prune -af >/dev/null 2>&1
 sudo chown -R $(id -u) $d
 if [ -f $d/cores/case/core ]; then
-  mv $d/cores/case $d/case; mv $d/cores/run.log $d/ 2>/dev/null
+  mv $d/cores/case $d/case; mv $d/cores/port $d/port 2>/dev/null; mv $d/cores/run.log $d/ 2>/dev/null
   zstd -q --rm -T0 -3 $d/case/core
   echo "$id crash $(tail -1 $d/log.txt)"
 else
