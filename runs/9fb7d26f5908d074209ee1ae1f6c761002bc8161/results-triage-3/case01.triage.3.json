@@ -1,0 +1,53 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 11.8,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "list app.cpp:145,180"
+ ],
+ "turns": 4,
+ "cost_usd": 0.050150600000000004,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 8776,
+  "cache_read_input_tokens": 50766,
+  "output_tokens": 995,
+  "output_tokens_details": {
+   "thinking_tokens": 0
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8776,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 698,
+    "cache_read_input_tokens": 16026,
+    "cache_creation_input_tokens": 167,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 167
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Source isn't available, so I'm relying on the triage's reading of the code.\n\nThe crash is a use-after-free in our code, not a bug in the vendor library.\n\n**What happened**\n- Thread 1 crashed with SIGSEGV inside `vendor_checksum` in `libvendor.so`, which is the vendor's code. It was reading address 0x56187af6f000.\n- `PumpRing` (app.cpp:167) called it with a pointer taken from `g_ring->data`, which was 0x56187af6d960.\n- That block had already been freed and reused. Its first word is now the vtable of a `std::thread` state object, `ServeRing()::{lambda()#3}`.\n- So `g_ring` is a dangling pointer. The vendor function ran past the end of the memory it was handed, because the memory now holds another object.\n- `MapRing` (app.cpp:151) sets `g_ring`. `ResetRing` (app.cpp:160) frees it and never clears `g_ring`.\n- `PumpRing` can still run after the free, because nothing stops or waits for the users of the ring before `ResetRing` frees it.\n\n**Limits of this analysis:** I couldn't read the source, because `/src/fabd/app.cpp` isn't on this machine. The line numbers and the `ResetRing` and `MapRing` behaviour come from the debugger's triage, which read that code. I confirmed the freed-and-reused block from the core. I didn't check the code by hand.\n\nRoot cause: `ResetRing` (app.cpp:160) frees the ring but leaves `g_ring` pointing at it. `PumpRing` (app.cpp:167) then passes the stale `g_ring->data` to `vendor_checksum`, and the block has been reused by another object, so the vendor function faults.\n\nFix here: in `ResetRing` (app.cpp:160), stop or wait for `PumpRing` and `ServeRing` before freeing the ring. Then set `g_ring = nullptr` under the same lock that `PumpRing` uses, and have `PumpRing` (app.cpp:167) check for null before calling the vendor.",
+ "error": null
+}

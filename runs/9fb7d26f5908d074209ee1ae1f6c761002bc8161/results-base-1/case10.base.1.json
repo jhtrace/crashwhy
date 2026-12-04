@@ -1,0 +1,77 @@
+{
+ "case": "case10",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 27.9,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file core",
+  "set solib-search-path /tmp/cases/case10",
+  "info sharedlibrary",
+  "bt 15",
+  "info proc mappings",
+  "list app.cpp:270,330",
+  "frame 1",
+  "disassemble /s RunTimers",
+  "info functions Plugin|Timer|dlclose|Unload",
+  "x/24gx &g_timers",
+  "thread apply all bt 6",
+  "info symbol 0x00007fb884417160"
+ ],
+ "turns": 17,
+ "cost_usd": 0.1561198,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 28759,
+  "cache_read_input_tokens": 143438,
+  "output_tokens": 2670,
+  "output_tokens_details": {
+   "thinking_tokens": 360
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 28759,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 916,
+    "cache_read_input_tokens": 23726,
+    "cache_creation_input_tokens": 14200,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 14200
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call into code that was already unloaded. A timer thread called a callback inside plugin.so after plugin.so had been unmapped.\n\n**Evidence**\n- Thread 1 died with SIGSEGV at `0x7fb884417160`. That address is in no mapped module, and gdb has no symbol for it.\n- The memory map has a hole at `0x7fb884411000\u20130x7fb88441b000`, and the crash address is inside it. The libraries around the hole are all still mapped, so the missing mapping is almost certainly plugin.so. It is not in the core's mapping list at all, which is consistent with a `dlclose`. The core gives no direct sign of when or where that happened.\n- The stack is `RunTimers` (app.cpp:296), called from the lambda in `ServePlugins` (app.cpp:328), running on its own thread.\n- The disassembly shows `RunTimers` locking `g_timerLock`, copying `fn` and `arg` out of the `g_timers` slot, unlocking, and only then calling `fn(arg)`.\n- `g_timers[1]` still holds `fn=0x7fb884417160, arg=0x5573113b2d60`. That is the dead address, so the plugin's timer was never removed when it was unloaded. `g_timers[0]` points at a valid function inside fabd.\n- The main thread is in `ServePlugins` (app.cpp:334, sleeping), so plugin loading and unloading and the timer thread run concurrently.\n\n**Why it happens**\nUnloading a plugin doesn't unregister its timers. Even with unregistration, `RunTimers` copies the function pointer and calls it after releasing the lock. A timer thread that has already copied the pointer can still call into the plugin while another thread unloads it.\n\nRoot cause: `ServePlugins` unloads plugin.so while its timer callback is still registered in `g_timers`, and `RunTimers` (app.cpp:296) then calls that stale pointer into unmapped memory, causing the SIGSEGV.\n\nFix here: In fabd's `ServePlugins` and `RunTimers` (app.cpp, around lines 290\u2013334), remove all of a plugin's timers under `g_timerLock` before the plugin is unloaded. Wait for any in-flight callback to finish, for example by running callbacks under the lock or with a per-timer refcount. Only then should `dlclose` run.",
+ "error": null
+}

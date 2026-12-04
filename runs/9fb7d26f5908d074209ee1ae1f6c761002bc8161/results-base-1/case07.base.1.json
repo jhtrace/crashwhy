@@ -1,0 +1,78 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 27.8,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case07/core",
+  "set solib-search-path /tmp/cases/case07",
+  "frame 1",
+  "info source",
+  "x/12i $pc-30",
+  "p g_session",
+  "info symbol g_session",
+  "thread apply all bt 6",
+  "disassemble /s ServeSessions",
+  "info functions Session",
+  "disassemble /s CloseSession",
+  "info functions Handle|Init|Open|Start"
+ ],
+ "turns": 18,
+ "cost_usd": 0.14462589999999997,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 25317,
+  "cache_read_input_tokens": 184339,
+  "output_tokens": 2488,
+  "output_tokens_details": {
+   "thinking_tokens": 162
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25317,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 800,
+    "cache_read_input_tokens": 33485,
+    "cache_creation_input_tokens": 999,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 999
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a race on `g_session`. `CloseSession()` sets it to null while another thread is still using it.\n\n**Evidence**\n- Thread 1 died with SIGSEGV in `strlen`, called from `HandleRequest(\"stats\")` at `app.cpp:455`.\n- The disassembly shows the call: `mov g_session,%rax; lea 0x4(%rax),%rdi; call strlen`. It computes `strlen(g_session->name)`, where the string sits at offset 4 in `Session`.\n- In the core, `g_session` is `0x0`, so `strlen` read address 0x4.\n- `CloseSession()` (`app.cpp:439-445`) does `tmp = g_session; g_session = nullptr; close(tmp->fd); free(tmp);`. It takes no lock, and `HandleRequest` doesn't check for null or take a lock.\n- The process runs 22 threads: a pool of workers, several `StatsPoller` threads, a `ControlReader` and the `ServeSessions` threads. Any of them can run `HandleRequest` while another closes the session.\n- The session is also freed immediately. Even a thread that had already read the pointer would be reading freed memory.\n\nI couldn't confirm which thread called `CloseSession()`, because it had already returned by the time of the crash. I also didn't look inside `plugin.so` or `libvendor.so`. `libvendor.so` has no symbols and doesn't appear in the crashing stack.\n\nRoot cause: `g_session` is a global raw pointer that `CloseSession()` nulls and frees with no synchronization. `HandleRequest` (`app.cpp:455`) reads it without a null check or lock, so it called `strlen(g_session->name)` on a null `g_session` and crashed.\n\nFix here: `app.cpp`, `CloseSession()` and `HandleRequest`. Guard `g_session` with a mutex, or make it a `std::shared_ptr<Session>` that each caller copies atomically. `HandleRequest` should take a local copy and return early if it is null. `CloseSession` should only close and free the session after the other threads have released it.",
+ "error": null
+}

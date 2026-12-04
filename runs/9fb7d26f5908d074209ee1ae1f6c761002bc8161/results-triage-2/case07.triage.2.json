@@ -1,0 +1,59 @@
+{
+ "case": "case07",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 14.2,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "list app.cpp:430,470",
+  "thread apply 4 19 bt",
+  "p g_session"
+ ],
+ "turns": 7,
+ "cost_usd": 0.053347,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 8507,
+  "cache_read_input_tokens": 68950,
+  "output_tokens": 1240,
+  "output_tokens_details": {
+   "thinking_tokens": 23
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8507,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 658,
+    "cache_read_input_tokens": 16356,
+    "cache_creation_input_tokens": 1318,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1318
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null-pointer dereference in our own code. `HandleRequest` read the global `g_session` after another thread had cleared it.\n\n- **The crash:** Thread 1 took SIGSEGV in `strlen`, called from `HandleRequest` at `app.cpp:455`. The fault address was 0x4, a small offset from null. In the core, `g_session` is `0x0`. The code reads a string member of the session and passes it to `strlen`.\n- **Who cleared it:** `CloseSession` (`app.cpp:442`) sets `g_session` to null. `OnDisconnect` (`app.cpp:449`) calls it, and `main` sets the pointer at `app.cpp:461`. This is the triage's reading; I couldn't check the source because `app.cpp` isn't in the dump.\n- **The race:** There is no synchronization between the disconnect path and the request-handling thread. A disconnect can null `g_session` after the thread has started handling a request, or between its check and its use.\n- **Other threads:** They look healthy. The pool workers are idle, and `main` is blocked joining the crashing thread in `ServeSessions` at `app.cpp:466`. `libvendor.so` isn't in the crashing stack.\n\nRoot cause: `HandleRequest` (`app.cpp:455`) uses the global `g_session` with no lock or lifetime guarantee. `OnDisconnect` calls `CloseSession` (`app.cpp:442`/`449`), which sets it to NULL while a request is in flight, so `strlen` reads a member at offset 4 of a null pointer.\n\nFix here: In `app.cpp`, stop `CloseSession` from clearing `g_session` while requests can still use it. Either guard `g_session` and its use with a mutex, or make it a `std::shared_ptr<Session>` and have `HandleRequest` copy it locally and check for null once at the top. Also make `OnDisconnect` stop or drain the request handlers before it tears the session down.",
+ "error": null
+}

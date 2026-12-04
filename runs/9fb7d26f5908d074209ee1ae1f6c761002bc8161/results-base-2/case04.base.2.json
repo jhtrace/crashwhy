@@ -1,0 +1,88 @@
+{
+ "case": "case04",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 53.8,
+ "tool_calls": 22,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case04/core",
+  "set solib-search-path /tmp/cases/case04",
+  "info sharedlibrary",
+  "frame 1",
+  "x/12i 0x562821117679-40",
+  "info proc mappings",
+  "x/8xb 0x562821117674",
+  "info symbol 0x562820d17650",
+  "frame 2",
+  "shell objdump -d --start-address=0x1670 --stop-address=0x1680 /tmp/cases/case04/fabd | tail -6; readelf -lW /tmp/cases/case04/fabd | grep -E \"LOAD\"; readelf -rW /tmp/cases/case04/fabd | head -20",
+  "shell objdump -d --start-address=0x5650 --stop-address=0x56a0 /tmp/cases/case04/fabd | tail -18; ls -la /tmp/cases/case04",
+  "shell objdump -d /tmp/cases/case04/libvendor.so | head -80; nm -D /tmp/cases/case04/libvendor.so",
+  "shell objdump -d --start-address=0x1120 --stop-address=0x1230 /tmp/cases/case04/libvendor.so | tail -60",
+  "thread apply all bt 4",
+  "shell nm -D /tmp/cases/case04/fabd | grep -iE \"mprotect|mmap|dlopen|memcpy\"; objdump -d /tmp/cases/case04/fabd --no-show-raw-insn | grep -E \"call.*(mprotect|mmap|memcpy|dlopen)\"; strings -n 6 /tmp/cases/case04/fabd | grep -iE \"patch|plugin|hot|/src|role\"",
+  "dump binary memory /tmp/text.bin 0x562821115000 0x562821118000",
+  "shell dd if=/tmp/cases/case04/fabd bs=4096 skip=3 count=3 2>/dev/null | cmp -l - /tmp/text.bin"
+ ],
+ "turns": 23,
+ "cost_usd": 0.22052519999999998,
+ "usage": {
+  "input_tokens": 32,
+  "cache_creation_input_tokens": 33651,
+  "cache_read_input_tokens": 346372,
+  "output_tokens": 5122,
+  "output_tokens_details": {
+   "thinking_tokens": 1549
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 33651,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1165,
+    "cache_read_input_tokens": 42530,
+    "cache_creation_input_tokens": 288,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 288
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`fabd` crashed because one bit in its in-memory machine code was flipped. I could not find a software cause for the flip, so the evidence points to a memory fault.\n\n**What the core shows**\n- Thread 1 (LWP 2911, the billing thread) died with SIGSEGV at `0x562820d17650`. That address is not mapped and has no symbol.\n- The call stack is `ComputeFee(plan=0, units=10)` at `app.cpp:347`, called from the `ServeBilling` lambda at `app.cpp:371`.\n- The jump happens at `ComputeFee+4`, which is `call RateFor`. In the core this instruction is `e8 d7 ff bf ff`. The `fabd` binary on disk has `e8 d7 ff ff ff`, which is a correct call to `RateFor` at `0x...7650`.\n- The flipped byte moves the call target 4 MB below the binary, to `0x562820d17650`. That is how the thread jumped into unmapped memory.\n- I dumped the three text pages from the core and compared them with the file on disk. Exactly one byte differs: file offset `0x5677`, `0xff` in the file and `0xbf` in memory. That is a single cleared bit.\n- Nothing in our code writes to the text segment. `fabd` has no `mprotect` or `mmap` calls, and its only `memcpy` and `dlopen` uses are in the plugin loader. `plugin.so` isn't loaded in the core, which was a `--role 6` process. `libvendor.so` is loaded, but I found nothing in it that writes to `fabd`'s code.\n- The other 21 threads are idle (waiting on a pool condition variable, in `usleep`, or in `read`), and the main thread is in `pthread_join`. None of them is involved.\n\n**Limits of this finding**\n- I only disassembled part of `libvendor.so`. A stray write from it can't be fully ruled out.\n- A clean single-bit flip in a read-only code page is the typical sign of a hardware memory error. A software stray write would normally damage more than one byte.\n- The `plan=0` argument is probably a red herring. `ComputeFee` calls `RateFor(int)` and `plan` isn't used the way the stack suggests, but I couldn't read the source to confirm.\n\nRoot cause: A single bit in the loaded `fabd` code page (file offset `0x5677`, the displacement of the `call RateFor` in `ComputeFee`) was corrupted in memory, probably by a hardware memory fault. The call then jumped to unmapped `0x562820d17650` and the process crashed with SIGSEGV.\n\nFix here: There is no code bug to patch in `fabd` or `plugin.so`. Check the host's memory first (ECC/EDAC and `mcelog` or `dmesg` logs, then a memtest) and replace the faulty DIMM or move the service to another host. If it happens again on healthy hardware, look for a stray writer, starting with `libvendor.so` (`vendor_render` and `vendor_checksum`).",
+ "error": null
+}

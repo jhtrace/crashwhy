@@ -1,0 +1,102 @@
+{
+ "case": "case04",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 48.6,
+ "tool_calls": 28,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case04/",
+  "core-file /tmp/cases/case04/core",
+  "set solib-search-path /tmp/cases/case04",
+  "bt 15",
+  "info sharedlibrary",
+  "frame 1",
+  "list app.cpp:330,350",
+  "info symbol 0x562820d17650",
+  "x/3i 0x562821117679-5",
+  "disassemble ComputeFee",
+  "info proc mappings",
+  "info functions .",
+  "frame 2",
+  "x/8i 0x7fed16ddf060",
+  "x/6i 0x4000+0",
+  "info line app.cpp:347",
+  "x/8xb 0x562821117674",
+  "info files",
+  "info symbol 0x562821117674",
+  "info functions vendor|Rate|rate|Plan",
+  "x/12i 0x562821117600",
+  "thread apply all bt 6",
+  "x/s 0x562821118068",
+  "p g_plugin",
+  "x/40i LoadPlugins"
+ ],
+ "turns": 29,
+ "cost_usd": 0.2799335,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 49265,
+  "cache_read_input_tokens": 328835,
+  "output_tokens": 4993,
+  "output_tokens_details": {
+   "thinking_tokens": 1468
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 49265,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1102,
+    "cache_read_input_tokens": 55850,
+    "cache_creation_input_tokens": 2582,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2582
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "ComputeFee calls into plugin code after UnloadPlugins has already dlclosed it. I could not read the source, because `/src/fabd/app.cpp` isn't on this machine. I also couldn't confirm the unload sequence by replaying it, so that part is inferred from the core.\n\n**Evidence**\n- The crash is SIGSEGV on thread 1, the billing worker thread. The program was started as `fabd --role 6`.\n- The crash stack is `ComputeFee(plan=0, units=10)` at `app.cpp:347`, called from the `ServeBilling` lambda at `app.cpp:371`. The program counter is `0x562820d17650`.\n- That address isn't in any mapping and isn't in `fabd`.\n- `ComputeFee+4` is `call 0x562820d17650`. It is the first call in the function, and its result is used as the rate in `rax`, which is then multiplied by `units`. The `ComputeFee` code runs from `0x562821117670`, in the `fabd` text mapping.\n- `plugin.so` isn't in the core's mappings, and the global `g_plugin` is `0x0`.\n- `UnloadPlugins` at `0x562821117610` calls `dlsym(g_plugin, \"plugin_shutdown\")`, then `dlclose`, then sets `g_plugin = NULL`.\n- The main thread is blocked in `std::thread::join()` at `ServeBilling` `app.cpp:373`. It is waiting on this same crashed thread.\n- The other threads are an idle worker pool, stats pollers and a control reader. None of them is involved.\n\n**Why this is the cause**\n- The billing thread was still calling plugin code (the rate lookup) after the plugin had been unloaded.\n- The plugin's address range was gone, so the call went to unmapped memory and faulted.\n- `plan` is also `0`, so the billing thread was never given a valid plan or plugin object.\n- Nothing in `libvendor.so` or libstdc++ is on the crash stack.\n\nRoot cause: `UnloadPlugins` calls `dlclose(g_plugin)` and sets `g_plugin = NULL` while the billing thread is still running. `ComputeFee` (`app.cpp:347`) then calls the unloaded plugin's rate function with `plan=0`. The call lands in unmapped memory and faults with SIGSEGV.\n\nFix here: in `fabd`'s `UnloadPlugins` (`app.cpp`) and `ServeBilling` (`app.cpp:371-373`), join or stop the billing thread before `dlclose`. In `ComputeFee` (`app.cpp:347`), check that `g_plugin` and `plan` are non-null before calling the plugin.",
+ "error": null
+}

@@ -1,0 +1,89 @@
+{
+ "case": "case04",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 44.4,
+ "tool_calls": 22,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case04/core",
+  "set solib-search-path /tmp/cases/case04",
+  "info sharedlibrary",
+  "bt",
+  "frame 1",
+  "x/12i 0x562821117679-30",
+  "info symbol 0x562820d17650",
+  "info proc mappings",
+  "x/8i 0x562821117650",
+  "info symbol 0x562821117650",
+  "info registers rip rsp rax rdi",
+  "x/8xb 0x562821117674",
+  "x/6i 0x562821117670",
+  "x/8gx 0x7fed025eae98-16",
+  "shell objdump -d --no-show-raw-insn /tmp/cases/case04/fabd | grep -A4 \"<_Z10ComputeFeeii>:\"; ls /tmp/cases/case04; cmp -l /tmp/cases/case04/fabd /opt/fabd/fabd | head",
+  "dump binary memory /tmp/mem_text.bin 0x562821115000 0x562821118000",
+  "shell dd if=/tmp/cases/case04/fabd bs=4096 skip=5 count=3 of=/tmp/file_text.bin 2>/dev/null; cmp -l /tmp/mem_text.bin /tmp/file_text.bin | head -20",
+  "shell dd if=/tmp/cases/case04/fabd bs=4096 skip=3 count=3 of=/tmp/file_text.bin 2>/dev/null; cmp -l /tmp/mem_text.bin /tmp/file_text.bin | head -20"
+ ],
+ "turns": 23,
+ "cost_usd": 0.1384522,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 17599,
+  "cache_read_input_tokens": 219742,
+  "output_tokens": 4603,
+  "output_tokens_details": {
+   "thinking_tokens": 1380
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 17599,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1063,
+    "cache_read_input_tokens": 26346,
+    "cache_creation_input_tokens": 420,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 420
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash isn't a bug in `fabd`'s logic. One bit of the program's own code was flipped in memory.\n\n- **Crash site:** thread 1 took SIGSEGV at `0x562820d17650`. That address isn't mapped, and no code lives there. The caller is `ComputeFee(plan=0, units=10)` at `app.cpp:347`, reached from the `ServeBilling` lambda at `app.cpp:371`.\n- **Bad call:** the first instruction in `ComputeFee` is `call RateFor`. In the core, its bytes are `e8 d7 ff bf ff`. In the on-disk `fabd`, the same call is `e8 d7 ff ff ff`, which is a correct call to `RateFor` at `0x\u20267650`. The corrupted displacement sends the call 0x400000 bytes too low, to `0x562820d17650`.\n- **Only difference:** I dumped the three code pages from the core (`0x562821115000`\u2013`0x562821118000`) and compared them with the file. Exactly one byte differs, at `0x562821117677`: `0xff` became `0xbf`. That is a single flipped bit, bit 6.\n- **Not the cause:** `plugin.so` isn't mapped in this process, and `libvendor.so` and the system libraries aren't in the crashing stack. `RateFor` itself is fine: it masks its argument with `& 3` and indexes an 8-byte table.\n\nI can't tell from the core what flipped the bit. A single flipped bit in read-only code looks like a hardware memory fault such as bad RAM. A stray write after something made the page writable, such as an `mprotect` call or a live patcher, is the other possibility. Nothing in the core points to a writer.\n\nRoot cause: A single bit in `fabd`'s own code was flipped at runtime (byte `0x562821117677`, `0xff` \u2192 `0xbf`). That corrupted the `call RateFor` in `ComputeFee` so it jumped to an unmapped address. This points to a memory or hardware fault or a stray write into the code page, not a logic bug in the source.\n\nFix here: First, check the host that produced this core. Run a memory test and check ECC/MCE logs, then move the service off that machine if they show errors. Second, rule out anything that makes `fabd`'s text writable (`mprotect` with write on code pages, or a patcher or injector). If the crash recurs on healthy hardware, capture another core and diff its code pages against the binary again.",
+ "error": null
+}

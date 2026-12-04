@@ -1,0 +1,59 @@
+{
+ "case": "case03",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 14.8,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "list SendHello",
+  "list BuildFrame",
+  "x/s 0x7fd720000b70",
+  "info line BuildFrame"
+ ],
+ "turns": 7,
+ "cost_usd": 0.0526008,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 7967,
+  "cache_read_input_tokens": 69488,
+  "output_tokens": 1376,
+  "output_tokens_details": {
+   "thinking_tokens": 88
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 7967,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 733,
+    "cache_read_input_tokens": 16608,
+    "cache_creation_input_tokens": 527,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 527
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The core dump shows heap corruption in our own `fabd` code. It does not show a bug in `libvendor.so` or `plugin.so`.\n\n- **The crash:** `fabd` aborted with SIGABRT. glibc printed \"free(): invalid size\" when `TrimCache` (app.cpp:120) freed the block at 0x7fd720000bc0. That block's size field holds 0x6b6f206e6f3d. This is ASCII text, not a size.\n- **The overwrite:** The string \"FABNET/2.1 route=EU-WEST-3 stats=on build=2026.11.30-rc4 node=fab-07 tls=on ok\" sits at 0x7fd720000b70. It is 79 bytes with its NUL, and it runs past the end of its 0x48-byte block into the next block's header. This string matches `g_banner`. `SendHello` (app.cpp:106) passes `g_banner` to `BuildFrame(char*, const char*)` (app.cpp:99), which copies it without a length limit.\n- **Why it crashed late:** glibc only checks a block's header when the block is freed. `TrimCache` hit the damage later, so its stack points at the victim and not at the code that overran the block.\n- **What I couldn't check:** The source isn't on this machine, so I didn't read the copy loop itself. The conclusion comes from the memory contents and the `SendHello` and `BuildFrame` frames.\n- **Other threads:** They look normal. Sixteen are idle pool workers, three are sleeping pollers, and the rest are waiting.\n\nRoot cause: `BuildFrame` (app.cpp:99), called from `SendHello` (app.cpp:106), copies the 79-byte `g_banner` into a 0x48-byte heap buffer with no bounds check. The overflow wrote over the next block's malloc header, and `TrimCache` (app.cpp:120) aborted when it freed that block.\n\nFix here: In `BuildFrame` (app.cpp:99), pass the destination size and truncate the copy to it, for example with `snprintf` or `strlcpy`. Alternatively, make the buffer `SendHello` allocates at least `strlen(g_banner)+1` bytes.",
+ "error": null
+}

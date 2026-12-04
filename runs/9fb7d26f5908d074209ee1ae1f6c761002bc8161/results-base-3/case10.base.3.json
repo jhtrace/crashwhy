@@ -1,0 +1,82 @@
+{
+ "case": "case10",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 28.4,
+ "tool_calls": 18,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "thread apply all bt full",
+  "core-file /tmp/cases/case10/core",
+  "set solib-search-path /tmp/cases/case10",
+  "info sharedlibrary",
+  "bt",
+  "info proc mappings",
+  "frame 1",
+  "info locals",
+  "info symbol 0x00005572e52fd2fd",
+  "info functions RegisterTimer|Unload|Plugin|Timer",
+  "info variables timers|g_",
+  "info functions .",
+  "shell ls -la /tmp/cases/case10; strings /tmp/cases/case10/fabd | grep -i -E \"plugin|dl|timer|/\"|head -30",
+  "shell objdump -d --no-show-raw-insn -C /tmp/cases/case10/plugin.so | grep -A40 -E \"<plugin_(init|shutdown)>:\"; nm -D /tmp/cases/case10/plugin.so",
+  "disassemble UnloadPlugins"
+ ],
+ "turns": 19,
+ "cost_usd": 0.1073808,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 16215,
+  "cache_read_input_tokens": 164268,
+  "output_tokens": 2605,
+  "output_tokens_details": {
+   "thinking_tokens": 281
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 16215,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 539,
+    "cache_read_input_tokens": 23365,
+    "cache_creation_input_tokens": 2017,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2017
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Confirming the pattern now. `UnloadPlugins` calls `plugin_shutdown` and then `dlclose`. Neither call unregisters the timer that `plugin_init` registered.\n\nRoot cause: `plugin.so`'s `plugin_init` registers the timer callback `OnFlush` with `RegisterTimer`. `plugin_shutdown` only frees `g_state` and never calls `UnregisterTimer`. `UnloadPlugins` in fabd then runs `dlclose` on the plugin. The timer entry in `g_timers` still holds `fn=0x7fb884417160`, which is `OnFlush` in the now-unmapped `plugin.so`, along with a `ctx` pointer to the freed state. Meanwhile the timer thread (`RunTimers`, app.cpp:296, called from the `ServePlugins` lambda) jumps to that address and crashes with SIGSEGV at an unmapped PC.\n\nRoot cause: the timer callback registered by `plugin.so` (`OnFlush`) stays in fabd's `g_timers` after the plugin is shut down and `dlclose`d. The timer thread then calls into unmapped code.\n\nFix here: in `plugin.so`'s `plugin_shutdown`, call `UnregisterTimer` for the `OnFlush` timer before freeing `g_state`. `UnloadPlugins` and `RunTimers` in fabd (app.cpp) should also make sure no timer thread is running the callback when `dlclose` happens. `UnregisterTimer` should take the same lock as `RunTimers` and wait for any in-flight call.",
+ "error": null
+}

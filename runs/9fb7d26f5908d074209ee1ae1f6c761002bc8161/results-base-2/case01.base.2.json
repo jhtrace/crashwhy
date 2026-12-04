@@ -1,0 +1,90 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 40.8,
+ "tool_calls": 23,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case01/core",
+  "set solib-search-path /tmp/cases/case01",
+  "info sharedlibrary",
+  "x/12i $pc-30",
+  "info registers",
+  "frame 1",
+  "info locals",
+  "list app.cpp:150,175",
+  "disassemble /s PumpRing",
+  "x/2gx *(long*)&g_ring",
+  "info proc mappings",
+  "x/12gx 0x56189ff07e00",
+  "info symbol 0x56187af6d960",
+  "info address g_ring",
+  "disassemble /s ServeRing",
+  "info functions Ring",
+  "disassemble /s ResetRing",
+  "disassemble /s MapRing"
+ ],
+ "turns": 24,
+ "cost_usd": 0.13724909999999999,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 19230,
+  "cache_read_input_tokens": 250491,
+  "output_tokens": 3522,
+  "output_tokens_details": {
+   "thinking_tokens": 371
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 19230,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 972,
+    "cache_read_input_tokens": 24709,
+    "cache_creation_input_tokens": 1938,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1938
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free of the global `g_ring` in `fabd`. The crash itself is inside the vendor library, but the vendor code is not at fault.\n\n**What the dump shows**\n- Thread 1 died with SIGSEGV in `vendor_checksum`, which is in `libvendor.so` (frame #0). It was called from `PumpRing()` at `app.cpp:167` (frame #1). The faulting instruction is a byte read, `movzbl (%rdi)`.\n- `PumpRing` runs `g_ringSum = vendor_checksum(g_ring->data, g_ring->len)`. It loads both arguments from `g_ring`, which points to a heap chunk.\n- That chunk (`0x56189ff07e30`) now holds `{0x56187af6d960, 0x2b774b725fe36098, 1, \u2026}`. The first word is the vtable of `std::thread::_State_impl<\u2026ServeRing()::{lambda()#3}>`. That is a live thread-state object, not a ring.\n- The \"length\" is therefore garbage (`0x2b77\u2026`), so the checksum loop ran off the end of the mapping and faulted.\n- `ResetRing()` at `app.cpp:157` frees `g_ring->data` and then frees `g_ring`. It never sets `g_ring = nullptr`, and nothing stops `PumpRing` from running at the same time. After the free, malloc handed that 0x20-byte chunk to a new `std::thread` created by `ServeRing`. `PumpRing` then read the stale `g_ring` and used the thread object's bytes as `{data, len}`.\n- `MapRing` allocates the ring with `malloc(0x18)` plus `calloc(1, len)` and publishes it through the global with no lock.\n\n**Why it isn't the vendor's bug:** `vendor_checksum` is a plain FNV-1a loop. It was given a bad pointer and length, and it read exactly what it was told to.\n\nI couldn't read the source (`/src/fabd/app.cpp` isn't on this machine), so I worked from the disassembly. I didn't find where `ResetRing` is called from, so I haven't confirmed which thread frees the ring while `PumpRing` runs.\n\nRoot cause: `ResetRing()` frees `g_ring` and its data without clearing the pointer or synchronising with `PumpRing()`. The freed chunk was reused by a `ServeRing` thread object, so `PumpRing` passed a garbage pointer and length to `vendor_checksum`, which crashed.\n\nFix here: `fabd` `app.cpp`, `ResetRing`/`MapRing`/`PumpRing` (lines ~149\u2013168). Protect `g_ring` with a mutex, or use a `shared_ptr` or an atomic swap. Set `g_ring = nullptr` when freeing. Have `PumpRing` take a reference or the lock, and skip when the ring is null.",
+ "error": null
+}

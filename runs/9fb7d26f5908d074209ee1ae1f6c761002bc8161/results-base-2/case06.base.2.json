@@ -1,0 +1,70 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 26.3,
+ "tool_calls": 13,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case06/core",
+  "set solib-search-path /tmp/cases/case06",
+  "thread apply all bt 8",
+  "print g_statsLock.__data.__owner",
+  "print g_routeLock.__data.__owner",
+  "thread apply 24 25 28 bt -frame-info short-location 12",
+  "x/6dw 0x55c260a7c400",
+  "info line app.cpp:191"
+ ],
+ "turns": 14,
+ "cost_usd": 0.1564829,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 29279,
+  "cache_read_input_tokens": 172569,
+  "output_tokens": 2207,
+  "output_tokens_details": {
+   "thinking_tokens": 203
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 29279,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 707,
+    "cache_read_input_tokens": 37887,
+    "cache_creation_input_tokens": 559,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 559
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The process aborted itself because of a deadlock in our own code. A watchdog thread called `abort()` after two threads stopped making progress.\n\n- **Abort:** Thread 1 is the watchdog. `Watchdog()` at `app.cpp:76` calls `WatchdogExpired()` at `app.cpp:70`, which calls `abort()`. The process was running as `fabd --role 3`.\n- **Deadlock:** Two threads each hold one lock and wait for the other's.\n  - Thread 24 (`UpdateRoutes`, LWP 2988) owns `g_routeLock`. It is blocked at `app.cpp:191` trying to take `g_statsLock`.\n  - Thread 25 (`PublishStats`, LWP 2989) owns `g_statsLock`. The mutex's owner field is 2989. It is blocked at `app.cpp:201` trying to take `g_routeLock`.\n- **Knock-on blocking:** Several `ReadStats` threads wait on `g_statsLock` at `app.cpp:208`: threads 7, 26, 27 and 28. They can't proceed either.\n- **Not the cause:** The pool workers are idle on a condition variable. The `StatsPoller` threads are sleeping. `ControlReader` is blocked in a read. `libvendor.so` has no frames in any stuck thread.\n\nThe two paths take the same two locks in opposite orders (`UpdateRoutes` takes route then stats, `PublishStats` takes stats then route). That is a classic lock-order inversion.\n\nRoot cause: `UpdateRoutes` (`app.cpp:191`) and `PublishStats` (`app.cpp:201`) take `g_routeLock` and `g_statsLock` in opposite orders. This deadlocks the two threads, and the watchdog then aborts the process.\nFix here: In `/src/fabd/app.cpp`, make `UpdateRoutes` and `PublishStats` take the locks in one consistent order. Alternatively, lock both together with `std::scoped_lock(g_routeLock, g_statsLock)`, or release one lock before taking the other.",
+ "error": null
+}

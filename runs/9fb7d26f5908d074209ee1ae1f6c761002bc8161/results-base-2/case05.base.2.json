@@ -1,0 +1,85 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 41.2,
+ "tool_calls": 20,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case05/core",
+  "set solib-search-path /tmp/cases/case05",
+  "thread apply all bt",
+  "print g_cfgLock",
+  "list /src/fabd/app.cpp:470,545",
+  "disassemble SpawnHelper",
+  "info functions App|Config|Helper|Lock|fork|atfork",
+  "disassemble ServeHelpers",
+  "disassemble 0x55df2bbac4a0,0x55df2bbac4d0",
+  "info symbol 0x55df2bbad940",
+  "info sharedlibrary",
+  "find /b 0x55df2bbab000, 0x55df2bbae000, 0x00, 0x00",
+  "info functions .",
+  "x/70i 0x00007f829493b060",
+  "info symbol 0x00007f829493b060",
+  "disassemble ReadConfig"
+ ],
+ "turns": 21,
+ "cost_usd": 0.1351306,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 18589,
+  "cache_read_input_tokens": 251246,
+  "output_tokens": 3559,
+  "output_tokens_details": {
+   "thinking_tokens": 692
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 18589,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 820,
+    "cache_read_input_tokens": 26617,
+    "cache_creation_input_tokens": 1139,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1139
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The process didn't crash on its own. It was killed by its own watchdog, because a forked child deadlocked on a mutex.\n\n- **Thread 1 (LWP 2950)** is the watchdog. `Watchdog()` \u2192 `WatchdogExpired()` (app.cpp:70\u201376) called `abort()`. That is the SIGABRT.\n- **Thread 2 (LWP 2949)** is the forked child's only worker thread. It is stuck in `pthread_mutex_lock(&g_cfgLock)` inside `ReadConfig()` (app.cpp:486). It got there from `SpawnHelper()` (app.cpp:498), which runs in the child right after `fork()` and `StartWatchdog()`.\n- **The lock owner is a thread that doesn't exist in this process.** `g_cfgLock` shows `__lock=2` and `__owner=2948`. The core has only threads 2949 and 2950. Thread 2948 is in the parent, so it was holding `g_cfgLock` at the moment of `fork()`.\n- **Nothing in the child can release the lock.** `fork()` copies the locked mutex into the child, but not the thread that owns it. The child's `ReadConfig()` therefore blocks forever, and the watchdog aborts the process.\n- **`libvendor.so` and the C++ runtime are not involved.** `ReadConfig` is just lock, `snprintf` of `g_cfgText`, unlock. I did not find anything in the vendor library that touches `g_cfgLock`.\n\nI had no source files, so I couldn't see what the parent's thread 2948 was doing while it held the lock. I inferred that from the owner field and the disassembly.\n\nRoot cause: `SpawnHelper()` calls `fork()` while another thread in the parent holds `g_cfgLock`. The child inherits the locked mutex with no owner thread left, so its `ReadConfig()` deadlocks and the watchdog calls `abort()`.\n\nFix here: in `fabd` `SpawnHelper()` (app.cpp:~498) and `ReadConfig()` (app.cpp:486), don't take `g_cfgLock` in the child after `fork()`. Either read the config before forking and pass it in, or hold `g_cfgLock` across the `fork()` and unlock it in both parent and child. The `pthread_atfork` handlers can do that. Alternatively, use `posix_spawn`/`exec` for the helper instead of a bare `fork()`.",
+ "error": null
+}

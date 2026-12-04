@@ -1,0 +1,57 @@
+{
+ "case": "case10",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 11.9,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "print g_timers",
+  "info sharedlibrary"
+ ],
+ "turns": 6,
+ "cost_usd": 0.0497598,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 8077,
+  "cache_read_input_tokens": 52718,
+  "output_tokens": 1216,
+  "output_tokens_details": {
+   "thinking_tokens": 85
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8077,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 716,
+    "cache_read_input_tokens": 16070,
+    "cache_creation_input_tokens": 1174,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1174
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "fabd crashed because it called a timer callback inside `plugin.so` after `plugin.so` had been unloaded.\n\n- **Crash:** Thread 1 got SIGSEGV in `RunTimers` (`app.cpp:296`). It called `0x7fb884417160`, which is in no loaded module.\n- **Stale entry:** `g_timers[1]` still held that function pointer. Its `ctx` is `0x5573113b2d60`, and its `name` pointer is `0x7fb884418000`, which can't be read. Both the function and the name string lived in the plugin's mapping. Slot 0, the `HeartbeatTimer`, is fine.\n- **Loaded libraries:** `info sharedlibrary` lists `libvendor.so`, libstdc++, libgcc_s, libc, libm and ld.so, but not `plugin.so`.\n- **Unload path:** `UnloadPlugins` (`app.cpp:318`) calls `dlclose()` while the timer is still registered. `RunTimers` runs on another thread (`app.cpp:328`), and nothing stops it from firing the stale entry.\n- **Not the vendor library:** `libvendor.so` is still loaded, and none of the stale pointers fall inside its address range.\n\nI read the unload path from the triage report and didn't step through `plugin.so`'s own shutdown code. The registration that created slot 1 is therefore inferred from the stale pointers.\n\nRoot cause: `plugin.so` registered a timer in `g_timers` and was `dlclose()`d without unregistering it. `RunTimers` then called the dangling function pointer in the unmapped library.\nFix here: Call `UnregisterTimer` for the plugin's timer before `dlclose()` in `UnloadPlugins` (`app.cpp:318`), or from `plugin.so`'s shutdown hook. Also make `UnregisterTimer` and `RunTimers` (`app.cpp:283` and `app.cpp:290`) take the same lock, so a timer can't fire while its library is being unloaded.",
+ "error": null
+}

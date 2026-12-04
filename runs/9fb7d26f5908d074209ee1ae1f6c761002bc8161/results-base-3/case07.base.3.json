@@ -1,0 +1,85 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 35.7,
+ "tool_calls": 20,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set solib-search-path /tmp/cases/case07",
+  "core-file /tmp/cases/case07/core",
+  "frame 1",
+  "info registers rdi rsi rax",
+  "list app.cpp:440,460",
+  "x/14i 0x55e5561148de-45",
+  "info symbol 0x00007fd4855fb060",
+  "x/gx 0x55e556118128",
+  "thread apply all bt 6",
+  "disassemble /s ServeSessions",
+  "info line app.cpp:466",
+  "info functions Session|Reset|Close|Teardown",
+  "disassemble /s 'ServeSessions()'",
+  "x/60i 0x55e556112fc0",
+  "info symbol 0x55e556113024",
+  "x/50i 0x55e556114800"
+ ],
+ "turns": 21,
+ "cost_usd": 0.18856790000000004,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 31464,
+  "cache_read_input_tokens": 307519,
+  "output_tokens": 3190,
+  "output_tokens_details": {
+   "thinking_tokens": 435
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 31464,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 885,
+    "cache_read_input_tokens": 37605,
+    "cache_creation_input_tokens": 3026,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3026
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "**Status:** I have enough from the core to name the cause. I did not trace which thread called `CloseSession`.\n\n**What the core shows**\n- Thread 1 (LWP 3032) died with SIGSEGV inside `strlen`. The process was running `fabd --role 9`, which is the ServeSessions role.\n- The frame above it is `HandleRequest(\"stats\")` at `app.cpp:455`. The disassembly there loads the global `g_session` and calls `strlen(g_session + 4)`.\n- At the crash `rdi` was 4, and `g_session` in the core is `0x0`. So `strlen` was handed `NULL + 4`.\n- `CloseSession()` sets `g_session = NULL` and then calls `close()` and `free()` on the old pointer. `OnDisconnect()` is only a jump to `CloseSession()`.\n- `HandleRequest` loads `g_session` and dereferences it with no NULL check. It takes no lock either, so the load and the use are not atomic against `CloseSession`.\n- The main thread is blocked in `join()` on this worker thread (`ServeSessions`, `app.cpp:466`). Other threads are idle: the pool workers wait on a condition variable, and three `StatsPoller` threads are sleeping.\n\n**Why it happens:** the disconnect handler tears down the global session while another thread is handling a request that still reads it. This is a race on a global with no synchronization. The same code would crash even without a race if a request arrived after a disconnect.\n\n**Not confirmed:** the core doesn't show which thread ran `CloseSession`, or whether the disconnect callback came from `libvendor.so` or from our own code. The fix is on our side either way, because both `HandleRequest` and `CloseSession` are in fabd.\n\nRoot cause: `CloseSession`/`OnDisconnect` set the global `g_session` to NULL and free it while `HandleRequest` (`app.cpp:455`) reads it with no NULL check or lock. That produced `strlen(NULL+4)`, a SIGSEGV.\n\nFix here: in fabd's `app.cpp`, guard `g_session` with a mutex, or hold it through a `shared_ptr`. `HandleRequest` should take the lock or a local copy and return an error if the session is NULL. `CloseSession` should clear and free the session under the same lock.",
+ "error": null
+}
