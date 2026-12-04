@@ -1,0 +1,69 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 27.3,
+ "tool_calls": 12,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set solib-search-path /tmp/cases/case08",
+  "core-file /tmp/cases/case08/core",
+  "thread apply all bt 8",
+  "list /src/fabd/app.cpp:183,212",
+  "print g_statsLock.__data.__owner",
+  "print g_routeLock.__data.__owner",
+  "print g_statsLock._M_mutex.__data.__owner",
+  "info symbol 0x0000561740aa3eb6"
+ ],
+ "turns": 13,
+ "cost_usd": 0.1572449,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 29170,
+  "cache_read_input_tokens": 177149,
+  "output_tokens": 2281,
+  "output_tokens_details": {
+   "thinking_tokens": 221
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 29170,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 829,
+    "cache_read_input_tokens": 37833,
+    "cache_creation_input_tokens": 505,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 505
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The process was not stuck. It was killed on purpose: the watchdog thread (`Watchdog` \u2192 `WatchdogExpired`, `app.cpp:70`) called `abort()` after a deadlock.\n\nThe deadlock is a lock-order inversion between two of our mutexes in `fabd`:\n- Thread 27 (`UpdateRoutes`) holds `g_routeLock` (owner LWP 3063). It is blocked on `g_statsLock` at `app.cpp:191`.\n- Thread 11 (`PublishStats`) holds `g_statsLock` (owner LWP 3064). It is blocked on `g_routeLock` at `app.cpp:201`.\n- Threads 28, 17, 14 and 5 (`ReadStats`, `app.cpp:208`) are also queued on `g_statsLock`. The pool workers are idle, and `libvendor.so` and `plugin.so` are not involved.\n\nI couldn't read the source lines, because `/src/fabd/app.cpp` isn't on this machine. The lock order comes from the backtraces and the mutex owner fields.\n\nRoot cause: `UpdateRoutes` (`app.cpp:191`) locks `g_routeLock` and then `g_statsLock`. `PublishStats` (`app.cpp:201`) locks `g_statsLock` and then `g_routeLock`. Two threads each hold one lock and wait forever for the other, so the watchdog aborts the process.\n\nFix here: in `fabd/app.cpp`, make `UpdateRoutes` (~line 191) and `PublishStats` (~line 201) take the two locks in the same order. The simplest way is `std::scoped_lock lk(g_routeLock, g_statsLock);` in both. Alternatively, copy the stats out under `g_statsLock` and release it before taking `g_routeLock`. Check `ReadStats` (~line 208) for the same nesting.\n\nRoot cause: lock-order inversion in `fabd`. `UpdateRoutes` takes `g_routeLock` then `g_statsLock`, and `PublishStats` takes `g_statsLock` then `g_routeLock`. That deadlocks, and the watchdog calls `abort()`.\nFix here: `fabd/app.cpp` lines ~191 and ~201 (`UpdateRoutes` and `PublishStats`). Acquire both mutexes in one fixed order, for example with `std::scoped_lock(g_routeLock, g_statsLock)`.",
+ "error": null
+}

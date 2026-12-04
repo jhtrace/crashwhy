@@ -1,0 +1,53 @@
+{
+ "case": "case07",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 11.4,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "list app.cpp:145,180"
+ ],
+ "turns": 4,
+ "cost_usd": 0.043368000000000004,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 7028,
+  "cache_read_input_tokens": 52660,
+  "output_tokens": 997,
+  "output_tokens_details": {
+   "thinking_tokens": 38
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 7028,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 694,
+    "cache_read_input_tokens": 16007,
+    "cache_creation_input_tokens": 189,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 189
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash was a use-after-free of the global `g_ring`. It happened in `libvendor.so`, but the bad pointer came from our code. I couldn't read the source, because `/src/fabd/app.cpp` isn't on this machine. The diagnosis below comes from the stacks and heap contents in the core dump.\n\n- **Crash:** Thread 1 took SIGSEGV in `vendor_checksum` (`libvendor.so`, a third-party library). It was reading address 0x55d7853c3000. `PumpRing` (app.cpp:167) called it.\n- **Where the pointer came from:** `PumpRing` passed `g_ring->data` (0x55d7853c1960) to the vendor function. `g_ring` was set in `MapRing` (app.cpp:151) and freed in `ResetRing` (app.cpp:160). `ResetRing` never clears it afterwards.\n- **Evidence it was freed:** The block now holds a different object. Its first word is the vtable of the `std::thread` state for the `ServeRing()` lambda #3. The memory was reused, so `PumpRing` was reading freed memory that now belonged to something else.\n- **Why the vendor library isn't at fault:** It only received a stale pointer from our code.\n- **Other threads:** Nothing else looks wrong. The pool workers are waiting on a condition variable, the stats pollers are sleeping, and `ServeRing` is waiting at app.cpp:176 for another thread to exit.\n\nRoot cause: `ResetRing` (app.cpp:160) frees the ring but leaves the global `g_ring` pointing at it. `PumpRing` (app.cpp:167) then passed the stale `g_ring->data` to `vendor_checksum`, and that call crashed.\n\nFix here: In `ResetRing` (app.cpp:160), stop or synchronize `PumpRing` and `ServeRing` before freeing the ring, then set `g_ring = nullptr`. `PumpRing` (app.cpp:167) should check for null, or hold a lock or `shared_ptr` while it uses the ring.",
+ "error": null
+}

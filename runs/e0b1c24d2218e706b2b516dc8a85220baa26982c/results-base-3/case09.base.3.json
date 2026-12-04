@@ -1,0 +1,91 @@
+{
+ "case": "case09",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 42.8,
+ "tool_calls": 24,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_list_source",
+  "gdb_examine",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set solib-search-path /tmp/cases/case09",
+  "core-file /tmp/cases/case09/core",
+  "x/s 0x7f7170000b60",
+  "thread apply all bt 6",
+  "info sharedlibrary",
+  "info functions vendor",
+  "x/s 0x7f7170000b90-0x30",
+  "x/24gx 0x7f7170000b00",
+  "x/s 0x7f7170000b70",
+  "disassemble vendor_render",
+  "info line app.cpp:120",
+  "info functions ^[A-Z]",
+  "disassemble /s TrimCache",
+  "disassemble /s SendHello",
+  "disassemble /s FillCache",
+  "disassemble /s BuildFrame",
+  "x/s g_banner",
+  "x/8gx &g_frames"
+ ],
+ "turns": 25,
+ "cost_usd": 0.21958729999999999,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 36763,
+  "cache_read_input_tokens": 318693,
+  "output_tokens": 4061,
+  "output_tokens_details": {
+   "thinking_tokens": 794
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 36763,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 913,
+    "cache_read_input_tokens": 44649,
+    "cache_creation_input_tokens": 1282,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1282
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption from our own code: an unbounded string copy overran a heap buffer, and a later `free()` hit the damaged chunk header.\n\n- **Crash:** thread 1 hit SIGABRT with glibc's `free(): invalid size`. The call came from `TrimCache()` at `app.cpp:120`, which frees `g_cache[i]`. The pointer is `0x7f7170000bc0`, and its chunk header at `0x...bb8` holds ASCII text instead of a size.\n- **Overwritten header:** the bytes there are `\"=on\"` and `\"ok\"`, the tail of the string `FABNET/2.1 route=EU-WEST-3 stats=on build=2026.11.30-rc4 node=fab-07 tls=on ok`. That is `g_banner`, which is 79 characters plus a NUL, so 80 bytes.\n- **Overrun:** `SendHello(i)` calls `BuildFrame(g_frames[i], g_banner)`. `BuildFrame` (`app.cpp:98-102`) is a bare `strcpy` loop with no size check. `g_frames[0]` is `0x7f7170000b70` and sits in a 0x50-byte chunk with 72 usable bytes. The 80-byte banner runs about 8 bytes past it and overwrites the size field of the next chunk, which is the `FillCache` allocation.\n- **Not at fault:** `libvendor.so` and `plugin.so`. `vendor_render` takes a length and checks it. The core has no `plugin.so` frames.\n\nI did not find the `malloc` call that sizes the `g_frames` buffers, so the 72-byte size comes from the chunk header, not the source.\n\nRoot cause: `BuildFrame` in `/src/fabd/app.cpp` (lines 98-102, called from `SendHello`) copies the 80-byte `g_banner` into a `g_frames[]` buffer of about 72 bytes with no bounds check. The overrun corrupts the next heap chunk's header, so `free()` in `TrimCache` (`app.cpp:120`) aborts.\n\nFix here: `BuildFrame`/`SendHello` in `app.cpp`. Pass the buffer size and use `snprintf` or `strlcpy`-style truncation. Also allocate the `g_frames[]` buffers at least `strlen(g_banner)+1` bytes, or use a `std::string`.",
+ "error": null
+}

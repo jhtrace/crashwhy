@@ -1,0 +1,79 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 29.0,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case07/core",
+  "set solib-search-path /tmp/cases/case07",
+  "info sharedlibrary",
+  "bt",
+  "x/12i vendor_checksum",
+  "info registers rip rdi rsi rdx rax rcx",
+  "frame 1",
+  "info locals",
+  "x/12i $pc-40",
+  "info proc mappings",
+  "x/2gx *(long*)&g_ring",
+  "x/14i ResetRing",
+  "thread apply all bt 6"
+ ],
+ "turns": 18,
+ "cost_usd": 0.15498289999999998,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 28183,
+  "cache_read_input_tokens": 140609,
+  "output_tokens": 2815,
+  "output_tokens_details": {
+   "thinking_tokens": 281
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 28183,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1058,
+    "cache_read_input_tokens": 22754,
+    "cache_creation_input_tokens": 14596,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 14596
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "PumpRing read `g_ring` after `ResetRing` had freed it. The heap memory was then reused, so `vendor_checksum` ran over a garbage length and crashed. I couldn't read `app.cpp`, so the code details below come from the disassembly.\n\n- **Crash site:** Thread 1 (a `PumpRing` thread) took SIGSEGV in `vendor_checksum+24`, a byte read from `(%rdi)` (`movzbl (%rdi),%edx`). `vendor_checksum` is the loop in libvendor.so, the third-party library. `PumpRing` called it at `app.cpp:167`.\n- **Bad length:** `PumpRing` loads `g_ring->ptr` and `g_ring->len` and passes them straight to the checksum. The length (the second 8 bytes of the ring struct, at 0x55d7a1677e30) is `0xc5cbd3503a79d588`, which is garbage. That sends the loop far past the buffer until it faults.\n- **Where the free happens:** `ResetRing` frees `g_ring->ptr` and then frees `g_ring`. It never sets `g_ring` to null, and it takes no lock.\n- **Who runs it:** `ServeRing` (`app.cpp:176`) is in `std::thread::join()` on a lambda thread. That thread's `_M_run` jumps straight into `ResetRing`. So `ServeRing` frees the ring while the separate `PumpRing` thread is still using it.\n- **Failure scenario:** `PumpRing` loads the pointer and length from `g_ring` while `ResetRing` frees them on another thread. This is a use-after-free race.\n- **Not the cause:** The other threads are idle pool workers waiting on a condition variable, plus the stats poller and the control reader. None of them is stuck or involved.\n- **Vendor library:** libvendor.so did what it was told. It has no length check, but that isn't the defect.\n\nRoot cause: `ResetRing` in fabd's `app.cpp` frees `g_ring` and its buffer without stopping or synchronizing with the `PumpRing` thread. `ServeRing` runs it on a worker thread, so `PumpRing` passes freed, reused memory with a garbage length to the vendor's `vendor_checksum` and segfaults.\nFix here: fabd `app.cpp`, in `ResetRing`, `ServeRing` (line 176) and `PumpRing` (line 167). Stop and join the `PumpRing` thread before freeing the ring, or guard `g_ring` with a mutex or `shared_ptr` that `PumpRing` also holds. Null out `g_ring` after freeing it, and have `PumpRing` check it for null and validate the length before calling `vendor_checksum`.",
+ "error": null
+}

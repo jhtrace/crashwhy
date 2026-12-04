@@ -1,0 +1,59 @@
+{
+ "case": "case03",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 13.0,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "list app.cpp:435,470",
+  "print g_session",
+  "thread apply 2 bt"
+ ],
+ "turns": 7,
+ "cost_usd": 0.052668099999999995,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 8085,
+  "cache_read_input_tokens": 68941,
+  "output_tokens": 1341,
+  "output_tokens_details": {
+   "thinking_tokens": 56
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8085,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 736,
+    "cache_read_input_tokens": 16359,
+    "cache_creation_input_tokens": 893,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 893
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null-pointer dereference in our own code, `HandleRequest`, and `g_session` is NULL in the dump.\n\n- **Crash:** Thread 1 got SIGSEGV in `strlen` at fault address 0x4. It was called from `HandleRequest` at `app.cpp:455`, handling the request `\"stats\"`. `HandleRequest` read a field of `g_session` and passed it to `strlen`. A field at offset 4 of a NULL `Session*` gives address 0x4.\n- **Why it is NULL:** `CloseSession` (`app.cpp:442`), called from `OnDisconnect` (`app.cpp:449`), sets `g_session` to NULL. `main` sets it at `app.cpp:461`. The disconnect cleared the global while `HandleRequest` was still running or about to run, and `HandleRequest` never checks for NULL.\n- **Other threads:** Thread 2 is waiting to join the crashed thread in `ServeSessions` (`app.cpp:466`). The other threads are idle pool workers and pollers, so none of them holds a lock that could explain a hang.\n- **Not checked:** The source file isn't on this machine, so I didn't read `app.cpp` itself. The line numbers come from the triage, and I confirmed `g_session == 0x0` in the core. I didn't look at what other thread called `OnDisconnect`.\n- **Vendor code:** `libvendor.so` isn't on the crashing stack.\n\nRoot cause: `g_session` was set to NULL by `CloseSession`/`OnDisconnect` (`app.cpp:442/449`) while `HandleRequest` (`app.cpp:455`) was still using it. There is no synchronization or lifetime control between the two, so `HandleRequest` dereferenced a NULL `Session*`.\n\nFix here: In `app.cpp`, make `HandleRequest` (line 455) take a local copy of the session pointer, for example a `shared_ptr` or a copy made under a mutex, and return early if it is NULL. Also make `CloseSession`/`OnDisconnect` (lines 442/449) clear the global under that same mutex. Better still, stop or drain the request threads before clearing it.",
+ "error": null
+}

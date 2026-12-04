@@ -1,0 +1,55 @@
+{
+ "case": "case10",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 11.8,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "info sharedlibrary",
+  "print g_timers"
+ ],
+ "turns": 5,
+ "cost_usd": 0.047934300000000006,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 7878,
+  "cache_read_input_tokens": 52723,
+  "output_tokens": 1113,
+  "output_tokens_details": {
+   "thinking_tokens": 57
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 7878,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 727,
+    "cache_read_input_tokens": 16075,
+    "cache_creation_input_tokens": 970,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 970
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call into a plugin that had already been unloaded. `fabd` called a timer callback that lived in `plugin.so` after `UnloadPlugins` had `dlclose()`d it.\n\n- **Crash:** thread 1 took SIGSEGV in `RunTimers` (`app.cpp:296`). It called `g_timers[1].fn`, which is `0x7f2bb5017160`. That address is in no loaded module.\n- **Stale entry:** `g_timers[1]` is still registered, with `ctx` set. Its `name` pointer (`0x7f2bb5018000`) is unreadable, so the string was in the plugin's data and that is unmapped too. `g_timers[0]` is `HeartbeatTimer` in `fabd` and is fine.\n- **Module list:** `info sharedlibrary` shows no `plugin.so`. Only `libvendor.so`, which is not our code, and the system libraries are loaded.\n- **Sequence:** the plugin registered a timer with `RegisterTimer` (`app.cpp:272`). `UnloadPlugins` (`app.cpp:318`) then called `dlclose()` without removing that entry. The timer thread (`app.cpp:328`) kept running and jumped into the freed code.\n\nI did not trace which function in `plugin.so` registered the entry. I inferred it from the unmapped code and name pointers. I also did not check whether `UnregisterTimer` (`app.cpp:283`) is safe to call while `RunTimers` is iterating, so check that before you rely on it.\n\nRoot cause: `plugin.so` registered a timer callback in `g_timers` and was `dlclose()`d without unregistering it, so the timer thread in `RunTimers` (`app.cpp:296`) called into unmapped code.\n\nFix here: Call `UnregisterTimer` for every timer the plugin registered, from the plugin's shutdown hook or in `UnloadPlugins` (`app.cpp:318`), before `dlclose()`. Make sure `RunTimers` isn't mid-callback when you do it, for example by taking the same lock around both.",
+ "error": null
+}

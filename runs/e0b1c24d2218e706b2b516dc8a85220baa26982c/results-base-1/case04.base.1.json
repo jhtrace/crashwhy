@@ -1,0 +1,98 @@
+{
+ "case": "case04",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 40.2,
+ "tool_calls": 26,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case04/",
+  "core-file /tmp/cases/case04/core",
+  "set solib-search-path /tmp/cases/case04",
+  "bt",
+  "thread apply all bt 8",
+  "frame 5",
+  "list app.cpp:30,80",
+  "list app.cpp:370,400",
+  "thread 23",
+  "x/30i $pc-60",
+  "info symbol 0x55d2862cd580",
+  "x/20i 'ReloadLoop()'",
+  "info variables g_",
+  "info sharedlibrary",
+  "print g_configReady",
+  "x/40i 'Watchdog()'",
+  "x/60i main",
+  "info functions ^[A-Z]",
+  "print g_cfgLock",
+  "x/25i 'InitConfig(char const*)'",
+  "info line *0x55d2862c7e9a",
+  "x/s 0x55d2862ca08c",
+  "print g_configPort"
+ ],
+ "turns": 27,
+ "cost_usd": 0.25302880000000005,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 43277,
+  "cache_read_input_tokens": 394108,
+  "output_tokens": 4045,
+  "output_tokens_details": {
+   "thinking_tokens": 842
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 43277,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 825,
+    "cache_read_input_tokens": 51927,
+    "cache_creation_input_tokens": 517,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 517
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The watchdog aborted the process because the accept thread was spinning forever on a config flag that never got set.\n\n- **Crash site:** thread 1 (the Watchdog thread) sleeps 2 seconds, then calls `WatchdogExpired()` at `app.cpp:70`. That calls `abort()`, which raised SIGABRT. This is the watchdog firing, not a memory fault.\n- **Why it fired:** thread 23 is in `AcceptLoop` (`app.cpp:392`). It busy-waits on `while(!g_configReady)`, and `g_configReady` is 0 in the core, so it never reaches `accept`. All the pool workers are idle in `PoolWorker` on `g_poolWake`, and the other threads are just sleeping or blocked in `read`. Nothing else is stuck.\n- **Why the flag was never set:** the `ServeAccept()` thread calls `InitConfig(\"port=8080\")` (the string is at `0x55d2862ca08c`). `InitConfig` (`app.cpp:381`) passes the whole string to `strtol(str, nullptr, 10)`. That string starts with `port=`, so `strtol` parses nothing and returns 0. The check `port-1 > 0xfffe` then fails and the function returns -1 before it sets `g_configReady`. `g_configPort` is 0 in the core, which matches.\n- **Why it hangs instead of failing loudly:** the caller ignores the -1 return, and `AcceptLoop` has no timeout or error path. So a bad config string turns into an infinite spin.\n\nRoot cause: `InitConfig` in `fabd/app.cpp:381` calls `strtol` on the whole string `\"port=8080\"`, gets 0, rejects it and returns -1 without setting `g_configReady`. `AcceptLoop` (`app.cpp:390`) then spins on that flag until the watchdog aborts the process.\n\nFix here: in `InitConfig` (`app.cpp:381`), skip the `port=` prefix before calling `strtol` (or parse the key=value properly). Also have the `ServeAccept` caller check the return value and fail loudly. And make `AcceptLoop` wait on a condition variable with a timeout or error state instead of busy-spinning on `g_configReady`.",
+ "error": null
+}

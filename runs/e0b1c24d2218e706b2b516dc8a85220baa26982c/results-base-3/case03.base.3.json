@@ -1,0 +1,79 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 29.9,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case03/",
+  "core-file /tmp/cases/case03/core",
+  "set solib-search-path /tmp/cases/case03",
+  "frame 1",
+  "x/12i $pc-40",
+  "info registers rdi rax rbx rsi",
+  "info symbol 0x55ad09fa6128",
+  "x/gx 0x55ad09fa6128",
+  "thread apply all bt 6",
+  "disassemble /s ServeSessions",
+  "disassemble 0x55ad09fa0f00,0x55ad09fa1040",
+  "disassemble 0x55ad09fa28a0,0x55ad09fa28b0",
+  "disassemble 0x55ad09fa2870,0x55ad09fa28a0"
+ ],
+ "turns": 18,
+ "cost_usd": 0.1727265,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 30190,
+  "cache_read_input_tokens": 263245,
+  "output_tokens": 2559,
+  "output_tokens_details": {
+   "thinking_tokens": 192
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 30190,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 705,
+    "cache_read_input_tokens": 38547,
+    "cache_creation_input_tokens": 811,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 811
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've found the cause and have enough to report.\n\n**What happened.** Thread 1 (LWP 2871) died with SIGSEGV inside `strlen`, called from `HandleRequest(\"stats\")` at `/src/fabd/app.cpp:455`. The code there reads `strlen(g_session->name)`. The name field is at offset 4, which matches `rdi=0x4` in the dump. The static global `g_session` is NULL in the core.\n\n**Why it is NULL.** I disassembled the relevant code:\n- `main` allocates the session with `calloc(1, 0x24)`, stores it in `g_session`, and sets `fd` and `name` (\"operator\").\n- `OnDisconnect` jumps to `CloseSession`. `CloseSession` copies `g_session` and sets the global to NULL. It then closes the fd and frees the session. It takes no lock and does not check for a NULL global.\n- `HandleRequest` reads `g_session` and dereferences it without a NULL check or a lock. It runs on a worker thread, separate from the thread that handles disconnect.\n\nThe race: a disconnect cleared the session while a \"stats\" request was in flight or arrived afterward. The request then dereferenced the NULL pointer. Even without the NULL, a request that had already loaded the pointer would be using freed memory.\n\nI did not find any `libvendor.so` or `plugin.so` frames in the crashing stack. This is in our own `fabd` code.\n\nRoot cause: `HandleRequest` (app.cpp:455) reads the global `g_session` and calls `strlen(g_session->name)` with no lock or NULL check. `CloseSession`, run from `OnDisconnect` on another thread, sets `g_session` to NULL and frees it, so a \"stats\" request that runs after a disconnect, or during one, dereferences NULL.\n\nFix here: Protect `g_session` with a mutex or a `std::shared_ptr` in `fabd/app.cpp`. `HandleRequest` should take a local copy under the lock and return an error if it is NULL. `CloseSession` should clear and free the session under the same lock, or after in-flight requests finish.",
+ "error": null
+}
