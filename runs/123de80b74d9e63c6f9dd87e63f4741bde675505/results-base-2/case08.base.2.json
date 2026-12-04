@@ -1,0 +1,79 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 28.0,
+ "tool_calls": 18,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "ls /tmp/cases/case08",
+  "info registers rip rsp rax rdi rsi",
+  "x/12i vendor_checksum",
+  "frame 1",
+  "info locals",
+  "x/16i 0x000055da563e80c0",
+  "info proc mappings",
+  "x/2gx *(long*)&g_ring",
+  "x/20i ResetRing",
+  "x/gx &g_ring"
+ ],
+ "turns": 19,
+ "cost_usd": 0.10169339999999999,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 15132,
+  "cache_read_input_tokens": 156314,
+  "output_tokens": 2549,
+  "output_tokens_details": {
+   "thinking_tokens": 164
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15132,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 768,
+    "cache_read_input_tokens": 22550,
+    "cache_creation_input_tokens": 1749,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1749
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm wrapping up. The ring struct has been freed, which matches a use-after-free, so I'm writing the diagnosis now.\n\n**What the core shows**\n- Thread 1 crashed with SIGSEGV in `vendor_checksum+24`, a byte-read loop. It was called from `PumpRing` at `app.cpp:167`.\n- `PumpRing` loads `g_ring`, then reads `g_ring->data` (offset 0) and `g_ring->len` (offset 8). It passes them to `vendor_checksum` with no lock.\n- The ring struct at `0x55da8507fe30` now holds `data=0x55da563eb960` and `len=0xafba73f0b9c7c556`. The length is garbage and the pointer is not a heap address. That is what freed memory looks like after the allocator reuses it.\n- The loop ran from `data` up to `0x55da563ed000`, the end of the mapped `fabd` image, and faulted there. The huge length let it run far past any real buffer.\n- `ResetRing` is a separate thread, started from the `ServeRing` lambda. It does `free(g_ring->data); free(g_ring);` with no lock and without setting `g_ring` to null. The `PumpRing` thread was still using the ring at that point.\n\nI didn't check the other threads' stacks, so I haven't seen `ResetRing` mid-run. The evidence is the freed-looking ring contents and the unsynchronized free in the code.\n\n`vendor_checksum` in `libvendor.so` is not at fault. It did what it was told with a bad pointer and length.\n\nRoot cause: `ResetRing` (the `ServeRing` thread) frees `g_ring` and its data buffer while `PumpRing` is still reading `g_ring` with no synchronization. `PumpRing` passes the stale pointer and garbage length to `vendor_checksum`, which reads past the end of mapped memory and crashes.\n\nFix here: in `fabd` (`app.cpp`), guard `g_ring` with a mutex or `shared_ptr` so `ResetRing` can't free it while `PumpRing` (line 167) is using it. `ResetRing` should also null `g_ring` after freeing. `PumpRing` should copy the pointer and length under the lock, and check for null, before calling `vendor_checksum`.",
+ "error": null
+}

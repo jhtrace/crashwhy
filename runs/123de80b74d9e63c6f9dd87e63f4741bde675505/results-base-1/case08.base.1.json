@@ -1,0 +1,94 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 35.2,
+ "tool_calls": 24,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "bt full",
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "info sharedlibrary",
+  "info proc mappings",
+  "bt",
+  "x/12i $pc-24",
+  "info registers",
+  "frame 1",
+  "info locals",
+  "list app.cpp:150,175",
+  "disassemble /s PumpRing",
+  "p g_ring",
+  "x/4gx *(long*)&g_ring",
+  "info symbol 0x55da563ed000",
+  "info symbol 0x55da563eb960",
+  "x/16gx 0x55da8507fe30-16",
+  "info functions Ring",
+  "disassemble /s ResetRing",
+  "disassemble MapRing",
+  "info threads"
+ ],
+ "turns": 25,
+ "cost_usd": 0.1403108,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 20812,
+  "cache_read_input_tokens": 216908,
+  "output_tokens": 3532,
+  "output_tokens_details": {
+   "thinking_tokens": 512
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 20812,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 868,
+    "cache_read_input_tokens": 25138,
+    "cache_creation_input_tokens": 4841,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 4841
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free on `g_ring`. It happens in our code, not in the vendor library.\n\n**Evidence**\n- Thread 1 took a SIGSEGV in `vendor_checksum` in `libvendor.so`, called from `PumpRing()` at `app.cpp:167`. It was reading byte by byte from `rdi=0x55da563ed000`, which is just past the end of `fabd`'s mapped data. So the `len` it was given was enormous.\n- `PumpRing` loads `g_ring` and calls `vendor_checksum(g_ring->data, g_ring->size)`. In the core, `g_ring` is `0x55da8507fe30`, and that chunk no longer holds a Ring:\n  - `data` is `0x55da563eb960`, which is the vtable for `std::thread::_State_impl<...ServeRing()::{lambda()#3}>` plus 16 bytes.\n  - `size` is `0xafba73f0b9c7c556`, which is garbage.\n  - The 0x20-byte chunk was freed and then reused for a `std::thread` state object created in `ServeRing`.\n- `ResetRing()` (`app.cpp:157`) frees `g_ring->data` and then `g_ring` itself. It never sets `g_ring` to null and takes no lock. `MapRing()` mallocs 0x18 bytes for the Ring and callocs the data buffer.\n- `PumpRing` runs on a worker thread, and `ResetRing` can run on another thread. Thread 1 read the stale `g_ring` after the free, so it got a fake data pointer and a huge size and walked off the end of the mapping.\n\n`libvendor.so` just does what it's told. It is not at fault.\n\nRoot cause: `ResetRing()` frees `g_ring` and its data buffer while `PumpRing()` on another thread can still read the pointer, with no lock and no nulling. The freed chunk was reused for a thread object, so `PumpRing` passed a bogus pointer and size to `vendor_checksum`, which ran past the mapping.\nFix here: `app.cpp` `ResetRing`, `PumpRing` and `MapRing`. Guard `g_ring` with a mutex or `shared_ptr`, or stop and join the pumping thread before freeing. Set `g_ring = nullptr` after the free, and have `PumpRing` check for null and checksum under the same lock.",
+ "error": null
+}

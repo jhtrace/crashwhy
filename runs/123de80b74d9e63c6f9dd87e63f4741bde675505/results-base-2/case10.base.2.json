@@ -1,0 +1,74 @@
+{
+ "case": "case10",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 24.9,
+ "tool_calls": 15,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case10/core",
+  "set solib-search-path /tmp/cases/case10",
+  "frame 1",
+  "list app.cpp:435,458",
+  "x/6i $pc-20",
+  "disassemble HandleRequest",
+  "info registers rdi rax rsi",
+  "print g_session",
+  "thread apply all bt 6",
+  "info symbol 0x55815c605128"
+ ],
+ "turns": 16,
+ "cost_usd": 0.1343398,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 24643,
+  "cache_read_input_tokens": 137778,
+  "output_tokens": 2195,
+  "output_tokens_details": {
+   "thinking_tokens": 59
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 24643,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 739,
+    "cache_read_input_tokens": 20350,
+    "cache_creation_input_tokens": 13460,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 13460
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null pointer dereference in our code. `HandleRequest` ran while the global `g_session` was still null.\n\n- **Crash site:** Thread 1 (LWP 3040) took SIGSEGV in `strlen`, called from `HandleRequest(what=\"stats\")` at `/src/fabd/app.cpp:455`.\n- **Faulting value:** `HandleRequest` loads the global `g_session` and calls `strlen(g_session + 4)`. In the core `g_session` is `(Session *) 0x0`, so `strlen` received `0x4` (`rdi=0x4`, `rax=0x4`).\n- **Not the vendor library:** `strlen` is called before `vendor_render` in `libvendor.so`, so `libvendor.so` never ran. The bad argument is built entirely in `fabd`.\n- **Other threads:**\n  - The main thread is blocked in `ServeSessions` (`app.cpp:466`), joining the crashed thread.\n  - `ControlReader` is reading fd 3.\n  - Three `StatsPoller` threads are sleeping.\n  - Fifteen `PoolWorker` threads are waiting on `g_poolWake`.\n  - Nothing else is faulting or deadlocked.\n- **Why it was null:** I had no source, so I couldn't see where `g_session` is assigned. The request thread was started and handled \"stats\" while `g_session` was never set, or had been reset to null. Either the session is created after the request threads start, or it is torn down while they still run. Nothing guards the access either way.\n\nRoot cause: `HandleRequest` (`app.cpp:455`) uses the global `g_session` without checking for null. A request thread handled \"stats\" while `g_session` was null, so `strlen(g_session + 4)` read address `0x4` and crashed.\n\nFix here: `fabd` `app.cpp:455` in `HandleRequest`. Check `g_session` for null and reject the request if it is. Also make sure `g_session` is created before the request threads start, and not cleared or freed while they can still use it. Protect it with a lock or take a `shared_ptr` copy.",
+ "error": null
+}

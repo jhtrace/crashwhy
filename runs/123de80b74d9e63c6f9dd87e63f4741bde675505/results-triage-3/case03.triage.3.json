@@ -1,0 +1,55 @@
+{
+ "case": "case03",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 12.6,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "list app.cpp:85,125",
+  "disassemble /s BuildFrame"
+ ],
+ "turns": 5,
+ "cost_usd": 0.0499815,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 7867,
+  "cache_read_input_tokens": 69295,
+  "output_tokens": 1156,
+  "output_tokens_details": {
+   "thinking_tokens": 99
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 7867,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 689,
+    "cache_read_input_tokens": 16415,
+    "cache_creation_input_tokens": 619,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 619
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption in our own code. `BuildFrame` does an unbounded copy into a heap block that is too small for the text.\n\n- **Crash:** the program aborted with SIGABRT when glibc reported \"free(): invalid size\". That happened in `TrimCache` (app.cpp:120), which was freeing the block at 0x7ff824000bc0.\n- **Damage:** that block's header size field holds ASCII text (0x6b6f206e6f3d). The text is the `g_banner` string \"FABNET/2.1 route=EU-WEST-3 \u2026 ok\". It starts at 0x7ff824000b70, inside a block of only 0x48 bytes, and runs over the next block's header. The string is 79 bytes with its NUL.\n- **Source of the overrun:** `BuildFrame(char*, char const*)` (app.cpp:99-101) copies byte by byte until it reaches the NUL. It takes no destination size and does no bounds check. `SendHello` (app.cpp:106) passes it `g_banner`.\n- **Why it showed up late:** glibc only checks a block's header when the block is freed, so the abort came later in `TrimCache`. The vendor library `libvendor.so` is not involved. The other threads are idle or waiting.\n- **Not checked:** the source files were not on this machine. I confirmed the unbounded copy from the `BuildFrame` disassembly, and I did not read `SendHello` or `TrimCache`.\n\nRoot cause: `BuildFrame` (app.cpp:99) copies `g_banner` (79 bytes) into a 0x48-byte heap buffer from `SendHello` (app.cpp:106) with no length limit. This overwrote the next heap block's header, and glibc aborted on it at the `free` in `TrimCache` (app.cpp:120).\nFix here: Give `BuildFrame` a destination size and bound the copy (for example `snprintf` or `strncpy` with a NUL). In `SendHello`, size the buffer to at least `strlen(g_banner)+1`, or truncate the banner to fit.",
+ "error": null
+}

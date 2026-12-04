@@ -1,0 +1,63 @@
+{
+ "case": "case10",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 12.9,
+ "tool_calls": 8,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "info locals",
+  "list app.cpp:435,470",
+  "p g_session",
+  "x/12i $pc-30",
+  "disassemble HandleRequest"
+ ],
+ "turns": 9,
+ "cost_usd": 0.057646,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 9363,
+  "cache_read_input_tokens": 69200,
+  "output_tokens": 1325,
+  "output_tokens_details": {
+   "thinking_tokens": 18
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 9363,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 557,
+    "cache_read_input_tokens": 16632,
+    "cache_creation_input_tokens": 1897,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1897
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`fabd` crashed with a SIGSEGV in `HandleRequest` (app.cpp:455). I confirmed this in the core, but without the source file, so I read the disassembly and not app.cpp itself.\n\n- **The fault:** The global `g_session` is NULL in the core. `HandleRequest` loads it and calls `strlen(g_session->name)`, where the name sits at offset 4. That gives `strlen(0x4)`, which faults at address 0x4.\n- **How it became NULL:** The triage says `CloseSession` (app.cpp:442) clears `g_session`. `OnDisconnect` (app.cpp:449) calls `CloseSession`, and `main` sets the global at app.cpp:461. I didn't read those lines myself. This was a race, because `HandleRequest` was still running on a worker thread when the clear happened.\n- **Not the cause:** The vendor library `libvendor.so` is not at fault. `vendor_render` was never reached, because the crash is in our own `strlen` call on the NULL-derived pointer.\n\nRoot cause: `OnDisconnect` calls `CloseSession`, which sets the global `g_session` to NULL while `HandleRequest` is still running on another thread. `HandleRequest` then reads `g_session->name` (`strlen(NULL+4)`) with no NULL check and no synchronization.\n\nFix here: In app.cpp, `HandleRequest` (line 455) should take a local copy or reference of the session under a lock or `shared_ptr`, and check it for NULL before use. `CloseSession` (line 442) and `OnDisconnect` (line 449) should not clear or free the session until in-flight requests have finished.",
+ "error": null
+}

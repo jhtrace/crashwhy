@@ -1,0 +1,95 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 37.5,
+ "tool_calls": 25,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "bt 15",
+  "frame 1",
+  "x/8i $pc-12",
+  "info registers rdi rsi rdx rax rcx",
+  "frame 0",
+  "x/6i $pc-8",
+  "info registers rdi rsi rdx rax rcx rip",
+  "info symbol 0x55da563ed000",
+  "x/12i 0x55da563e80e0",
+  "info symbol 0x55da563ec0e0",
+  "info proc mappings",
+  "x/2gx 0x55da563ec0e8",
+  "x/4gx 0x000055da8507fe30",
+  "info address g_ring",
+  "x/12i vendor_checksum",
+  "info symbol 0x55da563eb960",
+  "info functions Ring",
+  "disassemble ResetRing",
+  "disassemble MapRing"
+ ],
+ "turns": 26,
+ "cost_usd": 0.13674139999999999,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 18480,
+  "cache_read_input_tokens": 250814,
+  "output_tokens": 3768,
+  "output_tokens_details": {
+   "thinking_tokens": 531
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 18480,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 753,
+    "cache_read_input_tokens": 26039,
+    "cache_creation_input_tokens": 1608,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1608
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free in our own ring-buffer code. `PumpRing` kept using `g_ring` after `ResetRing` had freed it.\n\n**Evidence from the core**\n- Thread 1 took SIGSEGV inside `vendor_checksum`, which is in the third-party `libvendor.so`. The faulting instruction is `movzbl (%rdi)`. It was called from `PumpRing()` at `app.cpp:167`.\n- `rdi` is `0x55da563ed000`, the first address past the end of fabd's mapped data. `rsi`, the length, is garbage: `0xafbac9cb10067eb6`. So the checksum loop ran off the end of the mapping.\n- `PumpRing` loads `g_ring` and passes `g_ring->data` and `g_ring->len` to `vendor_checksum`. `g_ring` points to heap memory that has been freed and reused. Its first word is a vtable pointer for `std::thread::_State_impl<ServeRing()::{lambda()#3}>`, and its second word looks like a random tcache key. That is why the length field is garbage.\n- `ResetRing` (`app.cpp:157`) calls `free(g_ring->data)` and then `free(g_ring)`. It never sets `g_ring` to null, and it takes no lock against the `PumpRing` thread.\n- `MapRing` allocates the 0x18-byte struct and the data buffer, and writes `g_ring` before it fills in the fields.\n\n**Why it isn't the vendor's fault:** `vendor_checksum` did what it was told. It was handed a dangling pointer with a garbage length.\n\nRoot cause: `ResetRing` frees `g_ring` and its data while the `PumpRing` thread still reads the global without synchronization, so `vendor_checksum` gets freed memory with a garbage length and reads past the mapping.\nFix here: `app.cpp` (`ResetRing`, `PumpRing` at line 167, `MapRing`). Guard `g_ring` with a mutex or `shared_ptr`, or stop and join the pump thread before freeing. Null the pointer after freeing, publish it only once fully initialised, and have `PumpRing` copy the pointer and length under the lock and skip the call if it is null.",
+ "error": null
+}

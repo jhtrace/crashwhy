@@ -1,0 +1,78 @@
+{
+ "case": "case10",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 26.4,
+ "tool_calls": 18,
+ "tools": [
+  "ToolSearch",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case10/core",
+  "set solib-search-path /tmp/cases/case10",
+  "bt",
+  "frame 1",
+  "info locals",
+  "info registers rdi rsi rax",
+  "x/12i $pc-30",
+  "print g_session",
+  "info symbol 0x55815c605128",
+  "info sharedlibrary",
+  "thread apply all bt 6"
+ ],
+ "turns": 19,
+ "cost_usd": 0.1368102,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 24366,
+  "cache_read_input_tokens": 146682,
+  "output_tokens": 2463,
+  "output_tokens_details": {
+   "thinking_tokens": 107
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 24366,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 727,
+    "cache_read_input_tokens": 19558,
+    "cache_creation_input_tokens": 13975,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 13975
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null `g_session` dereference in `HandleRequest`, in our code. It is not in `plugin.so` or in `libvendor.so`, the vendor library.\n\n**What the core shows**\n- Thread 1 died with SIGSEGV inside `strlen`. It was called from `HandleRequest(what=\"stats\")` at `/src/fabd/app.cpp:455`.\n- The disassembly shows `HandleRequest` loading the global `g_session` and calling `strlen(g_session + 4)`. That makes the offset 4 into a `Session` struct, probably a name or id string field.\n- In the core, `g_session` is `(Session *) 0x0`, and `rdi` is `0x4` when `strlen` faults. So `strlen` was handed the address 4, which is `NULL + 4`.\n- The other threads are idle. The pool workers are waiting on `g_poolWake`, the `StatsPoller` threads are in `usleep`, `ControlReader` is blocked in `read`, and the main thread is in `join` inside `ServeSessions`. Nothing else is stuck, so this is a plain null dereference.\n- A \"stats\" request reached `HandleRequest` while no session was set. Either `g_session` was never initialised, or it was reset or freed before this worker thread ran. I couldn't tell which, because the source isn't available here.\n- `plugin.so` isn't among the loaded libraries in this core, so it isn't involved.\n\nRoot cause: `HandleRequest` (app.cpp:455) calls `strlen(g_session->field)` on a global `g_session` that is NULL. A \"stats\" request ran in a worker thread while no session was set, and nothing checks for that.\n\nFix here: in `/src/fabd/app.cpp`, make `HandleRequest` read `g_session` once at line 455 and return an error if it is NULL, before using the string. Also make sure `ServeSessions` creates `g_session` before it starts the worker threads. If the session is torn down while workers run, guard the pointer with a lock or a `shared_ptr`.",
+ "error": null
+}

@@ -1,0 +1,53 @@
+{
+ "case": "case08",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 10.7,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "list app.cpp:145,180"
+ ],
+ "turns": 4,
+ "cost_usd": 0.0424621,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 7017,
+  "cache_read_input_tokens": 52641,
+  "output_tokens": 911,
+  "output_tokens_details": {
+   "thinking_tokens": 40
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 7017,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 606,
+    "cache_read_input_tokens": 15993,
+    "cache_creation_input_tokens": 191,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 191
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free on a dangling `g_ring` pointer in our own code. The vendor library only faulted because we handed it a freed buffer.\n\nI couldn't read the source in this environment (`/src/fabd/app.cpp` isn't there). The line references below come from the automated triage of the core, not from the source.\n\n- **Crash site:** thread 1 took SIGSEGV in `libvendor.so!vendor_checksum` while reading address 0x55da563ed000. It was called from `PumpRing` (app.cpp:167).\n- **Where the address came from:** the buffer pointer was `g_ring->data` (0x55da563eb960).\n- **Evidence the memory was reused:** that block now begins with the vtable of a `std::thread` state object for a `ServeRing()` lambda. So it was freed and reallocated as something else.\n- **How it got freed:** `ResetRing` (app.cpp:160) frees the ring but never clears `g_ring`. `MapRing` (app.cpp:151) sets `g_ring`. `PumpRing` kept using the stale pointer, and nothing stopped it before the free.\n\nRoot cause: `ResetRing` (app.cpp:160) frees the ring while `PumpRing` (app.cpp:167) is still using `g_ring`, and `g_ring` is left dangling. `PumpRing` then passes the freed `g_ring->data` to `vendor_checksum`, which reads memory that has been reused.\n\nFix here: in `ResetRing` (app.cpp:160), stop or join the `PumpRing` thread, or guard `g_ring` with a mutex or `shared_ptr`, before freeing. Then set `g_ring = nullptr` and have `PumpRing` (app.cpp:167) check it for null under the same lock. Nothing needs to change in libvendor.",
+ "error": null
+}

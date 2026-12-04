@@ -1,0 +1,55 @@
+{
+ "case": "case05",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 11.2,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "info sharedlibrary",
+  "p g_timers"
+ ],
+ "turns": 5,
+ "cost_usd": 0.0472621,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 7863,
+  "cache_read_input_tokens": 52701,
+  "output_tokens": 1052,
+  "output_tokens_details": {
+   "thinking_tokens": 39
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 7863,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 658,
+    "cache_read_input_tokens": 16058,
+    "cache_creation_input_tokens": 971,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 971
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call into a plugin that had already been unloaded. `fabd` died with SIGSEGV on thread 1, which was running the timer loop. I didn't read the source of `plugin.so` itself.\n\n- **Crash site:** `RunTimers` (app.cpp:296) called address 0x7fd01d467160, which isn't in any loaded module.\n- **Stale entry:** `g_timers[1]` still holds `fn=0x7fd01d467160` and a `name` pointer of 0x7fd01d468000, which is unreadable. Slot 0 is the live `HeartbeatTimer`. Both pointers in slot 1 point into a mapping that no longer exists. That fits a plugin that registered a timer and was then unloaded.\n- **Loaded libraries:** only `libvendor.so` and system libraries are mapped. `plugin.so` isn't mapped, and the triage names `UnloadPlugins` (app.cpp:318) as the `dlclose()` caller. So the plugin was unloaded while its timer was still registered. This is a lifetime bug in our code, not in `libvendor.so`.\n- **Race:** the timer thread keeps running `RunTimers` (app.cpp:328) after the plugin is gone, so it calls the dead address.\n\nRoot cause: `UnloadPlugins` (app.cpp:318) calls `dlclose()` on the plugin while its timer, registered via `RegisterTimer` (app.cpp:272), is still in `g_timers`. The timer thread then calls the unmapped function pointer in `RunTimers` (app.cpp:296).\n\nFix here: in the plugin's shutdown path, and in `UnloadPlugins` before `dlclose()` (app.cpp:318), call `UnregisterTimer` (app.cpp:283) for every timer the plugin registered. That call must also wait for any `RunTimers` pass already in progress, for example by taking the same lock that `RunTimers` holds while it runs callbacks.",
+ "error": null
+}

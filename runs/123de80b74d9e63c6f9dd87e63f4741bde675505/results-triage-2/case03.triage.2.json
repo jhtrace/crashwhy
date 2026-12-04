@@ -1,0 +1,55 @@
+{
+ "case": "case03",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 12.0,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "info symbol BuildFrame",
+  "list app.cpp:95,125"
+ ],
+ "turns": 5,
+ "cost_usd": 0.0467177,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 7495,
+  "cache_read_input_tokens": 52877,
+  "output_tokens": 1143,
+  "output_tokens_details": {
+   "thinking_tokens": 89
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 7495,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 732,
+    "cache_read_input_tokens": 16234,
+    "cache_creation_input_tokens": 427,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 427
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption in our own code. It is not a bug in libvendor.so.\n\n- **Where it aborted:** glibc aborted with `free(): invalid size` in `TrimCache` (app.cpp:120). The block being freed is at 0x7ff824000bc0. Its size field holds 0x6b6f206e6f3d, which is ASCII text, not a size.\n- **What overwrote it:** the banner string from `g_banner` starts at 0x7ff824000b70 inside a 0x48-byte block. The string is \"FABNET/2.1 route=EU-WEST-3 stats=on build=2026.11.30-rc4 node=fab-07 tls=on ok\". It is 79 bytes with its NUL, so it runs past the end of the block and over the next block's header.\n- **Which code wrote it:** `SendHello` (app.cpp:106) passes `g_banner` to `BuildFrame(char*, char const*)`. `info symbol` puts `BuildFrame` in fabd itself, so the unbounded copy is ours.\n- **Why it showed up late:** glibc only checks a block's header when the block is freed or reused. `TrimCache` hit the damage later, so its stack looks innocent.\n- **Not checked:** the source files weren't available in the session, so I didn't read `BuildFrame` itself. This conclusion rests on the dump's contents and the symbol lookup.\n\nRoot cause: `SendHello` (app.cpp:106) calls `BuildFrame`, which copies the 79-byte `g_banner` into a 0x48-byte heap buffer with no length limit. The extra bytes overwrite the next block's malloc header. `free()` in `TrimCache` (app.cpp:120) then aborts with \"invalid size\".\n\nFix here: `BuildFrame` and its caller `SendHello` (app.cpp:106). Pass the destination size to `BuildFrame` and copy with a bound (`snprintf` or `strncpy` plus a NUL). Or allocate at least `strlen(g_banner)+1` bytes for the buffer.",
+ "error": null
+}

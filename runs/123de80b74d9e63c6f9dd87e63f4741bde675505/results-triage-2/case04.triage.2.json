@@ -1,0 +1,55 @@
+{
+ "case": "case04",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 11.6,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "thread 2",
+  "bt 14"
+ ],
+ "turns": 5,
+ "cost_usd": 0.04938279999999999,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 8273,
+  "cache_read_input_tokens": 52908,
+  "output_tokens": 1098,
+  "output_tokens_details": {
+   "thinking_tokens": 0
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8273,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 735,
+    "cache_read_input_tokens": 16265,
+    "cache_creation_input_tokens": 1174,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1174
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The watchdog aborted fabd because the main thread was deadlocked on its own lock. The main thread had taken `g_logLock` inside `LogWrite`. A signal then interrupted it, and the `OnReload` handler tried to take the same non-recursive lock.\n\nEvidence from the core:\n- **Thread 2 (main thread):** `main` calls `ServeLogs` (app.cpp:254), which calls `LogWrite(\"rotating logs\")`. That call sleeps in `usleep` at app.cpp:233 while holding `g_logLock`.\n- **Signal arrives:** a signal handler (`OnReload`, installed at app.cpp:249) interrupts the sleep. It calls `LogWrite(\"reload requested\")`, which blocks in `pthread_mutex_lock` at app.cpp:229 on `g_logLock`, a lock the same thread already holds. The frame shows `expected=2`, meaning the lock is held and contended.\n- **Thread 1:** the watchdog (`Watchdog`, app.cpp:76) noticed the stall and called `abort()` from `WatchdogExpired` (app.cpp:70). That is why the core shows SIGABRT.\n- **Not involved:** the 16 pool workers are idle on a condition variable, the 3 stats threads are sleeping, and the `ControlReader` thread is blocked on I/O. `libvendor.so` is not implicated.\n\nA second problem: `LogWrite` sleeps (`usleep`, app.cpp:233) while holding the lock. That makes the window for this race large.\n\nRoot cause: the `OnReload` signal handler calls `LogWrite`, which takes `g_logLock` (a non-recursive mutex). It interrupted the main thread inside `LogWrite` (app.cpp:233) while that thread already held the lock, so the thread deadlocked on itself and the watchdog aborted the process.\n\nFix here: in fabd's `app.cpp`, make `OnReload` (installed at app.cpp:249) only set a `volatile sig_atomic_t` flag, or write to a pipe, and do the logging from the main loop. Also move the `usleep` at app.cpp:233 out of the `g_logLock` critical section.",
+ "error": null
+}

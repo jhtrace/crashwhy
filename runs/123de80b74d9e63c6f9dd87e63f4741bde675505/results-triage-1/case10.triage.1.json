@@ -1,0 +1,61 @@
+{
+ "case": "case10",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 14.1,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "info locals",
+  "list app.cpp:435,470",
+  "print g_session",
+  "thread apply 2 22 bt"
+ ],
+ "turns": 8,
+ "cost_usd": 0.057364399999999996,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 8854,
+  "cache_read_input_tokens": 69244,
+  "output_tokens": 1500,
+  "output_tokens_details": {
+   "thinking_tokens": 91
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8854,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 763,
+    "cache_read_input_tokens": 16669,
+    "cache_creation_input_tokens": 1352,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1352
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`fabd` crashed with SIGSEGV because `HandleRequest` read the global `g_session` after another thread had set it to NULL. I couldn't read the source, because `/src/fabd/app.cpp` isn't on this machine. The line numbers come from the triage and the debug info.\n\n- **The crash:** The crashing thread (thread 1) faulted in `strlen` called from `HandleRequest` (`app.cpp:455`), which was handling the request `\"stats\"`. The fault address is 0x4, which looks like a small offset (probably a field) read from a NULL `Session *`. `print g_session` gives `(Session *) 0x0`.\n- **Who cleared it:** The triage traced the clearing to `CloseSession` (`app.cpp:442`), which `OnDisconnect` (`app.cpp:449`) calls. `main` sets `g_session` at `app.cpp:461`.\n- **Why it raced:** `HandleRequest` ran in a separate `std::thread`, and the main thread was blocked in `join()` in `ServeSessions` (`app.cpp:466`). A disconnect cleared `g_session` while the handler was still running and using it. `HandleRequest` doesn't check for NULL or take a lock.\n- **Other threads:** The 16 pool workers are idle and the 3 stats pollers are sleeping. `ControlReader` is blocked in `read` on fd 3. None of them look involved. `plugin.so` isn't loaded in this core, and `libvendor.so` isn't on any crashing stack.\n\nRoot cause: `OnDisconnect` calls `CloseSession`, which sets the global `g_session` to NULL (`app.cpp:442`/`449`). That happens while the `HandleRequest` thread (`app.cpp:455`) is still using it, with no lock or lifetime guarantee. `HandleRequest` then reads a field through the NULL pointer and crashes in `strlen`.\n\nFix here: In `app.cpp`, make `CloseSession` (line 442) wait for or stop in-flight `HandleRequest` threads before it clears `g_session`. For example, join them, or guard the session with a mutex or `shared_ptr` reference count. Also make `HandleRequest` (line 455) take a local copy of the session and return early if it is NULL.",
+ "error": null
+}
