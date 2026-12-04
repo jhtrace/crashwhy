@@ -11,6 +11,7 @@ start gdb, load the program, its libraries and the core, and pass commands throu
 
 from __future__ import annotations
 
+import json
 import os
 import queue
 import shutil
@@ -244,6 +245,18 @@ class GDBSession:
             f"python import sys, importlib; sys.path.insert(0, {TRIAGE_DIR!r}); "
             "import gdb_triage; importlib.reload(gdb_triage); print(gdb_triage.triage())",
             timeout or max(self.timeout, 300)))
+
+    def triage_picture(self, timeout: Optional[int] = None) -> dict:
+        """The triage as crash map data (see :func:`gdb_triage.picture`)."""
+        lines = self.send_command(
+            f"python import sys, importlib; sys.path.insert(0, {TRIAGE_DIR!r}); "
+            "import gdb_triage; importlib.reload(gdb_triage); print(gdb_triage.triage_picture())",
+            timeout or max(self.timeout, 300))
+        text = "\n".join(lines)
+        start = text.find("{")
+        if start < 0:
+            raise RuntimeError("The core triage gave no map data: " + text[-500:])
+        return json.loads(text[start:text.rfind("}") + 1])
 
     def shutdown(self):
         try:

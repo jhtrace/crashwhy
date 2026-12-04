@@ -284,6 +284,10 @@ class Kernel:
         self.args: List[int] = []
         self.analyze: Dict[str, str] = {}
         self.mini = False
+        #: Stacks of other threads an analysis read (`!thread`), for the crash map.
+        self.stacks: Dict[str, List[Frame]] = {}
+        #: A lock cycle an analysis found: (thread, lock it holds, lock it waits for).
+        self.cycle: List[Tuple[str, Optional[str], str]] = []
         self._uf: Dict[str, List[Instruction]] = {}
         self._entry: Dict[str, Optional[int]] = {}
         self._loaded: set = set()
@@ -935,9 +939,11 @@ def analyze_hang(k: Kernel) -> Optional[Report]:
         report.next = ["!locks", "!running -it"]
         return report
     held = {owner: name for name, owner in owner_of.items()}
+    k.cycle = [(t, held.get(t), waits[t]) for t in cycle]
     parts = []
     for thread in cycle:
         frames = parse_frames(_thread_frames(k.run(f"!thread {thread}")))
+        k.stacks[thread] = frames
         top = _first_yours(k, frames)
         where = top.where() if top else "?"
         start = next((f.function for f in reversed(frames) if k.yours(f)), None)
@@ -1040,6 +1046,76 @@ def render(k: Kernel, report: Optional[Report]) -> str:
 
 
 def triage_kernel(session, timeout: int) -> str:
+    return render(*run_kernel_triage(session, timeout))
+
+
+def picture(k: Kernel, report: Optional[Report]) -> dict:
+    """What the crash map draws: the faulting stack, the stacks an analysis read, and the
+    report's sentences (see :mod:`crash_map`)."""
+    name = k.analyze.get("name", "")
+    code = f"0x{k.code:x}" if k.code is not None else "?"
+
+    def frames(stack: Sequence[Frame]) -> list:
+        return [{"name": f.site, "source": f.source, "user": k.yours(f)} for f in stack[:40]]
+
+    threads = [{"ids": [], "aliases": [], "title": "faulting stack", "label": name or "bug check",
+                "event": True, "frames": frames(k.frames)}]
+    for thread, stack in k.stacks.items():
+        threads.append({"ids": [], "aliases": [f"thread {thread}".lower()], "title": f"thread {thread}",
+                        "label": "named by the analysis", "important": True, "frames": frames(stack)})
+    links, sequence = [], []
+    index = {thread: n + 1 for n, thread in enumerate(k.stacks)}
+    for thread, holds, waits_for in k.cycle:
+        stack = k.stacks.get(thread, [])
+        mine = [f for f in stack if k.yours(f)]
+        if not mine:
+            continue
+        top, start = mine[0], mine[-1]
+        if holds:
+            links.append({"thread": index[thread], "function": start.site, "object": holds, "kind": "holds",
+                          "evidence": "dump", "text": f"thread {thread} holds {holds} (`!locks`)"})
+        links.append({"thread": index[thread], "function": top.site, "object": waits_for, "kind": "waits for",
+                      "evidence": "dump", "text": f"thread {thread} waits for {waits_for} (`!locks`)"})
+    if k.cycle:
+        for thread, holds, _ in k.cycle:
+            mine = [f for f in k.stacks.get(thread, []) if k.yours(f)]
+            if holds and mine:
+                sequence.append({"text": f"Thread {thread} takes {holds} in {mine[-1].function}.",
+                                 "frames": [[index[thread], mine[-1].site]], "objects": [holds], "kinds": ["holds"],
+                                 "source": mine[-1].source})
+        for n, (thread, _, waits_for) in enumerate(k.cycle):
+            mine = [f for f in k.stacks.get(thread, []) if k.yours(f)]
+            other = k.cycle[(n + 1) % len(k.cycle)][0]
+            if mine:
+                sequence.append({"text": f"Thread {thread} then asks for {waits_for} in {mine[0].function}, but "
+                                         f"thread {other} holds it, so it waits.",
+                                 "frames": [[index[thread], mine[0].site]], "objects": [waits_for],
+                                 "kinds": ["waits for"], "source": mine[0].source})
+    facts = [f"Bug check {name} ({code})" + (", arguments " + " ".join(_fmt(a) for a in k.args) if k.args else "")
+             + (". This is a minidump: only the CPU that stopped is in it." if k.mini else ".")]
+    blamed = k.analyze.get("MODULE_NAME") or k.analyze.get("IMAGE_NAME")
+    if blamed:
+        facts.append(f"`!analyze -v` blames {blamed}" + (f" ({k.analyze['SYMBOL_NAME']})" if k.analyze.get("SYMBOL_NAME") else "")
+                     + "; the triage reads past that to what led there.")
+    findings = list(report.findings) + ([report.verdict] if report.verdict else []) if report else []
+    top = _first_yours(k, k.frames)
+    return {
+        "title": (report.title if report else f"{name or 'Bug check'} ({code})"),
+        "platform": "windows-kernel",
+        "thread_count": len(threads),
+        "user_modules": sorted({m.name for m in k.modules if m.yours}),
+        "facts": facts,
+        "findings": findings,
+        "notes": [] if report else ([f"The first frame in your code: {top.where()}."] if top else
+                                    ["No frame of a driver you have a PDB for is on the faulting stack."]),
+        "warnings": [],
+        "threads": threads,
+        "links": links,
+        "sequence": sequence,
+    }
+
+
+def run_kernel_triage(session, timeout: int) -> Tuple[Kernel, Optional[Report]]:
     def run(command: str) -> List[str]:
         return _clean(session.send_command(command, timeout=timeout))
 
@@ -1060,4 +1136,4 @@ def triage_kernel(session, timeout: int) -> str:
             run(".lines -d")
         except Exception:  # pragma: no cover
             pass
-    return render(k, report)
+    return k, report

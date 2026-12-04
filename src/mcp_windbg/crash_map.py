@@ -722,6 +722,265 @@ class _Builder:
         }
 
 
+# --- Other dump kinds ----------------------------------------------------------------
+#
+# The Windows kernel, Linux core and Linux kernel triages each read different things, and
+# none has the Windows user-mode triage's object list. They hand over a *picture* instead:
+# plain data that names the stacks worth drawing and the report's sentences.
+#
+#   {"title", "platform", "thread_count", "user_modules": [...],
+#    "facts": [...],      # read from the dump: the signal, the bug check, the kernel log line
+#    "findings": [...],   # the triage's causes, inferred
+#    "notes": [...],      # read from the code or the dump, not a conclusion
+#    "warnings": [...],
+#    "threads": [{"ids": [..], "aliases": ["lwp 1234", "pid 86", "cpu 2"], "title", "label",
+#                 "event": bool, "important": bool, "note": str,
+#                 "frames": [{"name", "source", "user", "vars": [...]}]}]}   # innermost first
+#
+# Objects and lines come from the sentences: a backquoted name that is not a frame becomes an
+# object, joined to the frames the same sentence names.
+
+_SENTENCE_RE = re.compile(r"(?<=[.;])\s+(?=[A-Z`(*])")
+_TICK_RE = re.compile(r"`([^`]{1,80})`")
+_VERBS = (("frees", "frees"), ("free", "frees"), ("stores 0", "stores null"), ("null", "nulls"),
+          ("clears", "clears"), ("writes", "writes"), ("stores", "writes"), ("copies", "copies into"),
+          ("overr", "overruns"), ("unlock", "unlocks"), ("holds", "holds"), ("owns", "holds"),
+          ("waits", "waits for"), ("locks", "locks"), ("takes", "takes"), ("registers", "registers"),
+          ("reads", "reads"), ("calls", "calls"), ("loads", "reads"))
+_THREAD_RE = re.compile(r"\b(?:threads?|lwp|pid|tid|task|cpu)\s*#?(\d+)", re.IGNORECASE)
+
+
+def _plain(name: str) -> str:
+    """A frame name as a sentence would write it: no module, no arguments, no offset."""
+    name = _short(_strip_offset(name))
+    name = re.sub(r"\s*\(.*$", "", name)
+    return name.strip()
+
+
+class _PictureBuilder(_Builder):
+    def __init__(self, picture: Dict[str, Any], source_dirs: Sequence[str] = ()):
+        self.p = picture
+        self.user = {m.lower() for m in picture.get("user_modules", [])}
+        self.source_dirs = [Path(d) for d in source_dirs if d]
+        self.towers, self.tower_of, self.objects, self.links, self.steps = [], {}, {}, [], []
+        self.sources: Dict[str, Dict[str, Any]] = {}
+        self.aliases: Dict[str, Dict[str, Any]] = {}
+        self.used_findings: set = set()
+
+    def add_towers(self) -> None:
+        threads = self.p.get("threads", [])
+        background = 0
+        for th in threads:
+            important = th.get("event") or th.get("important")
+            if not important:
+                if background >= MAX_BACKGROUND_TOWERS:
+                    continue
+                background += 1
+            frames = [f.get("name", "?") for f in th.get("frames", [])]
+            detail = [tt.Frame(number=i, name=f.get("name", "?"), source=f.get("source"))
+                      for i, f in enumerate(th.get("frames", []))]
+            user_flags = [bool(f.get("user")) for f in th.get("frames", [])]
+            variables = {i: f["vars"] for i, f in enumerate(th.get("frames", [])) if f.get("vars")}
+            saved = self.is_user
+            self.is_user = lambda name, _flags={n: u for n, u in zip(frames, user_flags)}: _flags.get(name, False)
+            built = self._frames(frames, detail, variables)
+            self.is_user = saved
+            tower = {
+                "id": "", "threads": list(th.get("ids", [])), "title": th.get("title", "?"),
+                "label": th.get("label", ""), "state": th.get("label", ""), "score": 100 if th.get("event") else 50,
+                "event": bool(th.get("event")), "row": 0 if important else 1,
+                "notes": [th["note"]] if th.get("note") else [], "frames": built,
+            }
+            self.towers.append(tower)
+            for i in tower["threads"]:
+                self.tower_of[i] = tower
+            for alias in th.get("aliases", []):
+                self.aliases[str(alias).lower()] = tower
+        self.towers.sort(key=lambda tw: (tw["row"], not tw["event"]))
+        for n, tower in enumerate(self.towers):
+            tower["id"] = f"t{n}"
+            for frame in tower["frames"]:
+                frame["id"] = f"t{n}f{frame['pos']}"
+
+    # Which towers, frames and objects a sentence is about --------------------------------
+
+    def towers_named(self, text: str) -> List[Dict[str, Any]]:
+        lowered = text.lower()
+        found = []
+        for m in _THREAD_RE.finditer(text):
+            n = int(m.group(1))
+            word = m.group(0).split()[0].lower().rstrip("s")
+            tower = self.aliases.get(f"{word} {n}") or (self.tower_of.get(n) if word == "thread" else None)
+            if tower is not None and tower not in found:
+                found.append(tower)
+        for alias, tower in self.aliases.items():
+            if alias in lowered and tower not in found:
+                found.append(tower)
+        return found
+
+    def frames_named(self, text: str, towers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        lowered = text.lower()
+        pool = towers or [tw for tw in self.towers if tw["row"] == 0]
+        hits = []
+        for tower in pool:
+            for frame in tower["frames"]:
+                if frame.get("fold"):
+                    continue
+                name = _plain(frame["name"]).lower()
+                src = (frame.get("source") or "").lower()
+                base = re.split(r"[\\/]", src)[-1] if src else ""
+                if (frame.get("user") and len(name) > 2 and re.search(rf"(?<![\w]){re.escape(name)}(?![\w])", lowered)) \
+                        or (base and base in lowered):
+                    hits.append(frame)
+        return hits
+
+    def objects_named(self, text: str, frames: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        frame_names = {_plain(f["name"]).lower() for tw in self.towers for f in tw["frames"]}
+        found = []
+        for m in _TICK_RE.finditer(text):
+            token = m.group(1).strip()
+            if " " in token or not re.match(r"^[A-Za-z_][\w:!.>\-+\[\]]*$", token):
+                continue
+            if _plain(token).lower() in frame_names or re.match(r"^0x[0-9a-f]+$", token, re.I):
+                continue
+            plain = _plain(token)
+            after = text[m.end():m.end() + 40]
+            if re.match(r"\s*\([^)]*:\d+\)", after) or re.match(r"^\w+\(\)$", token) or \
+                    (re.match(r"^(?!g_)[A-Z][a-z]+[A-Z]\w*$", plain) and not re.search(r"lock$", plain, re.I)):
+                kind = "function"
+            elif re.search(r"(lock|mutex|spinlock|sem|section)$", plain, re.I):
+                kind = "lock"
+            else:
+                kind = "variable"
+            found.append(self.obj(token, kind))
+        return found
+
+    def sentence_step(self, evidence: str, sentence: str, title: Optional[str] = None) -> None:
+        towers = self.towers_named(sentence)
+        frames = self.frames_named(sentence, towers)
+        objects = self.objects_named(sentence, frames)
+        links = []
+        # Join a frame to an object only when one clause names both.
+        for clause in re.split(r";\s+|,\s+and\s+|\s+and\s+", sentence):
+            c_frames = self.frames_named(clause, towers)
+            c_objects = [o for o in objects if f"`{o['label']}`" in clause]
+            lowered = clause.lower()
+            verb = next((label for word, label in _VERBS if word in lowered), "touches")
+            for frame in c_frames:
+                for o in c_objects:
+                    links.append(self.link(frame["id"], o["id"], verb, f"{frame['short']} {verb} {o['short']}",
+                                           "dump" if evidence == "dump" else "code"))
+        for o in objects:
+            if sentence not in o["facts"]:
+                o["facts"].append(sentence)
+        source = next((m.group(0) for m in re.finditer(r"[\w./\\-]+\.(?:c|cc|cpp|cxx|h|hpp|rs|go):\d+", sentence)), None)
+        if source is None:
+            source = next((f.get("source") for f in frames if f.get("source")), None)
+        self.step(evidence, sentence, frames=[f["id"] for f in frames], objects=[o["id"] for o in objects],
+                  links=links, towers=[tw["id"] for tw in towers], source=source, title=title)
+
+    def picture_frame(self, thread: Any, function: Optional[str]) -> Optional[Dict[str, Any]]:
+        """A frame named by a picture: the thread's index in its list, or an alias, and a function."""
+        tower = None
+        threads = self.p.get("threads", [])
+        if isinstance(thread, int) and 0 <= thread < len(threads):
+            aliases = threads[thread].get("aliases") or []
+            ids = threads[thread].get("ids") or []
+            tower = (self.aliases.get(str(aliases[0]).lower()) if aliases else None) or \
+                (self.tower_of.get(ids[0]) if ids else None)
+            if tower is None:
+                title = threads[thread].get("title")
+                tower = next((tw for tw in self.towers if tw["title"] == title), None)
+        elif thread is not None:
+            tower = self.aliases.get(str(thread).lower())
+        if tower is None:
+            return None
+        if not function:
+            return self.top_user_frame(tower)
+        want = _plain(function).lower()
+        return next((f for f in tower["frames"] if not f.get("fold") and _plain(f["name"]).lower() == want), None)
+
+    def event_frame(self) -> Optional[Dict[str, Any]]:
+        tower = next((tw for tw in self.towers if tw["event"]), None)
+        if tower is None or not tower["frames"]:
+            return None
+        frame = self.top_user_frame(tower)
+        tower["crash"] = frame.get("id")
+        return frame
+
+    def build_picture(self, story: Sequence[Dict[str, Any]] = (), title: Optional[str] = None) -> Dict[str, Any]:
+        self.add_towers()
+        crash = self.event_frame()
+        facts = self.p.get("facts", [])
+        for k, fact in enumerate(facts):
+            if k == 0 and crash is not None:
+                self.step("dump", fact, frames=[crash["id"]], source=crash.get("source"), title="What the dump shows")
+            else:
+                self.sentence_step("dump", fact, title="What the dump shows")
+        for item in self.p.get("links", []):
+            frame = self.picture_frame(item.get("thread"), item.get("function"))
+            if frame is None:
+                continue
+            o = self.obj(item["object"], item.get("kind_of_object", "lock"))
+            self.link(frame["id"], o["id"], item.get("kind", "touches"),
+                      item.get("text") or f"{frame['short']} {item.get('kind', 'touches')} {o['short']}",
+                      item.get("evidence", "dump"))
+        sequence = self.p.get("sequence", [])
+        for k, beat in enumerate(sequence):
+            frames = [f for f in (self.picture_frame(t, fn) for t, fn in beat.get("frames", [])) if f]
+            objects = [self.obj(label, "lock") for label in beat.get("objects", [])]
+            ids = {f["id"] for f in frames}, {o["id"] for o in objects}
+            links = [lk["id"] for lk in self.links if lk["from"] in ids[0] and lk["to"] in ids[1]
+                     and (not beat.get("kinds") or lk["kind"] in beat["kinds"])]
+            self.step("inferred", beat["text"], frames=[f["id"] for f in frames], objects=[o["id"] for o in objects],
+                      links=links, source=beat.get("source") or next((f.get("source") for f in frames), None),
+                      title=f"Likely order, {k + 1} of {len(sequence)}")
+        parts = [x.strip() for finding in self.p.get("findings", []) for x in _SENTENCE_RE.split(finding) if x.strip()]
+        for k, part in enumerate(parts):
+            head = "Most likely cause" if len(parts) == 1 else f"Most likely cause, {k + 1} of {len(parts)}"
+            self.sentence_step("inferred", part, title=head)
+        for note in self.p.get("notes", []):
+            self.sentence_step("code", note, title="Also found")
+        if not self.p.get("findings"):
+            worth = [tw for tw in self.towers if tw["row"] == 0]
+            if worth:
+                self.step("inferred", "No single cause stands out; these are the stacks the triage "
+                          "found worth a look.", towers=[tw["id"] for tw in worth], title="Where to look")
+        self.ai_steps(story)
+        for step in self.steps:
+            for fid in step["frames"]:
+                tower_id = fid.split("f", 1)[0]
+                if tower_id not in step["towers"]:
+                    step["towers"].append(tower_id)
+        for o in self.objects.values():
+            o["facts"] = list(dict.fromkeys(o["facts"]))[:6]
+        return {
+            "title": title or self.p.get("title", "Crash map"),
+            "platform": self.p.get("platform"),
+            "thread_count": self.p.get("thread_count", len(self.p.get("threads", []))),
+            "group_count": len(self.p.get("threads", [])),
+            "user_modules": self.p.get("user_modules", []),
+            "third_party": [], "findings": self.p.get("findings", []),
+            "warnings": self.p.get("warnings", []),
+            "towers": self.towers, "objects": list(self.objects.values()), "links": self.links,
+            "steps": self.steps, "sources": self.embed_sources(),
+        }
+
+
+def build_picture_model(picture: Dict[str, Any], story: Sequence[Dict[str, Any]] = (),
+                        source_dirs: Sequence[str] = (), title: Optional[str] = None) -> Dict[str, Any]:
+    """The page's data from a picture (Windows kernel, Linux core, Linux kernel)."""
+    return _PictureBuilder(picture, source_dirs).build_picture(story, title)
+
+
+def write_model(model: Dict[str, Any], path: str) -> str:
+    target = Path(path)
+    if target.parent and not target.parent.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(render_html(model), encoding="utf-8")
+    return os.fspath(target.resolve())
+
+
 def build_model(triage: tt.Triage, story: Sequence[Dict[str, Any]] = (),
                 source_dirs: Sequence[str] = (), title: Optional[str] = None) -> Dict[str, Any]:
     """Plain data for the page: towers, objects, links, story steps, sources."""

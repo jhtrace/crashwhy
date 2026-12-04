@@ -24,6 +24,7 @@ What it reads:
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import struct
@@ -620,6 +621,7 @@ class Frame:
             self.name = _demangle(self.name)
         self.module = module_for(modules, self.pc)
         self.line = None
+        self.path = None
         self.header = False
         self.inline = self.kind == gdb.INLINE_FRAME
         self.sigtramp = self.kind == gdb.SIGTRAMP_FRAME
@@ -628,6 +630,10 @@ class Frame:
                 sal = f.find_sal()
                 if sal and sal.symtab and sal.line:
                     self.line = "%s:%d" % (_base(sal.symtab.filename), sal.line)
+                    try:
+                        self.path = "%s:%d" % (sal.symtab.fullname(), sal.line)
+                    except (gdb.error, AttributeError):
+                        self.path = "%s:%d" % (sal.symtab.filename, sal.line)
                     self.header = sal.symtab.filename.startswith(("/usr/include", "/usr/lib/gcc"))
             except gdb.error:
                 pass
@@ -817,6 +823,7 @@ class Triage:
         self.report = Report()
         self.pid = gdb.selected_inferior().pid
         self.flagged = {}  # thread num -> why it matters
+        self.cycle = []    # lock cycle: (thread, [(mutex, frame that took it)], mutex it waits for)
 
     # ---------------------------------------------------------------- analyses
 
@@ -930,6 +937,7 @@ class Triage:
             where = self._lock_frame(t)
             held = ", ".join(self._name(m) for m in holds) or "a lock"
             parts.append("thread %d holds %s and waits for %s in %s" % (t.num, held, waits, where))
+            self.cycle.append((t, [(m, _not_header(t, self._holder_frame(t, m))) for m in holds], t.waits_on))
             self.flagged[t.num] = "deadlock: holds %s, waits for %s" % (held, waits)
         self.report.cause("**Deadlock:** " + "; ".join(parts) + ". The locks are taken in opposite "
                           "orders: take them in one fixed order everywhere.")
@@ -938,6 +946,20 @@ class Triage:
                 if w.waits_on and w not in cycle and owners.get(w.waits_on) == t.lwp:
                     self.flagged.setdefault(w.num, "waits for %s, held by deadlocked thread %d"
                                             % (self._name(w.waits_on), t.num))
+
+    def lock_line(self, mutex, fr):
+        """file:line where fr's function locks mutex, from the code."""
+        fn = self.code.function_at(fr.pc) if fr is not None else None
+        for f, insn in self._lock_sites(mutex) if fn else ():
+            if f[0] == fn[0]:
+                # An inlined std::mutex::lock sits on header lines: the line of ours just
+                # before it is the lock_guard that called it.
+                for addr in range(insn.addr, f[0] - 1, -1):
+                    sal = gdb.find_pc_line(addr)
+                    if sal and sal.symtab and sal.line and \
+                            not sal.symtab.filename.startswith(("/usr/include", "/usr/lib/gcc")):
+                        return "%s:%d" % (sal.symtab.fullname(), sal.line)
+        return None
 
     def _lock_frame(self, t):
         f = t.first_ours()
@@ -1625,6 +1647,106 @@ class Triage:
         for n in nxt:
             out.append("- " + n)
         return "\n".join(out).replace("\0", "\\0")
+
+
+def _not_header(t, fr):
+    """fr, or when it is inlined from a header (std::mutex::lock), the first frame of ours below it."""
+    if fr is None or not fr.header:
+        return fr
+    below = t.frames[t.frames.index(fr) + 1:]
+    return next((f for f in below if f.ours and not f.header), fr)
+
+
+def picture(tr):
+    """What the crash map draws (see crash_map in the server): the stacks, the lock cycle, and
+    the report's sentences, as plain JSON-ready data."""
+    def frame(f):
+        name = f.label().split(" (")[0]
+        return {"name": name, "source": f.path or f.line, "user": f.ours}
+
+    def plain(name):
+        return name.strip("`")
+
+    threads, index = [], {}
+    ordered = ([tr.event_thread] if tr.event_thread else []) + \
+        [t for t in tr.threads if t.num in tr.flagged and t is not tr.event_thread]
+    for t in ordered:
+        index[t.num] = len(threads)
+        threads.append({"ids": [t.num], "aliases": ["lwp %d" % t.lwp], "title": "thread %d" % t.num,
+                        "label": ("got %s" % SIGNALS.get(tr.signo, "the signal")) if t is tr.event_thread and tr.signo
+                        else tr.flagged.get(t.num, WAIT_WORDS.get(t.state, t.state)),
+                        "event": t is tr.event_thread and bool(tr.signo), "important": True,
+                        "frames": [frame(f) for f in t.frames[:40]]})
+    groups = {}
+    for t in tr.threads:
+        if t.num not in index:
+            groups.setdefault(t.key(), []).append(t)
+    for key, members in sorted(groups.items(), key=lambda kv: -len(kv[1])):
+        lead = members[0]
+        threads.append({"ids": [m.num for m in members], "aliases": [],
+                        "title": "threads %s" % _ranges([m.num for m in members]) if len(members) > 1
+                        else "thread %d" % lead.num,
+                        "label": WAIT_WORDS.get(lead.state, lead.state) or "thread",
+                        "frames": [frame(f) for f in lead.frames[:40]]})
+    links, sequence = [], []
+    for t, held, waits in tr.cycle:
+        for mutex, fr in held:
+            if fr is not None:
+                links.append({"thread": index[t.num], "function": frame(fr)["name"],
+                              "object": plain(tr._name(mutex)), "kind": "holds", "evidence": "dump",
+                              "text": "thread %d holds %s" % (t.num, plain(tr._name(mutex)))})
+        top = t.first_ours()
+        if top is not None:
+            links.append({"thread": index[t.num], "function": frame(top)["name"],
+                          "object": plain(tr._name(waits)), "kind": "waits for", "evidence": "dump",
+                          "text": "thread %d waits for %s" % (t.num, plain(tr._name(waits)))})
+    for t, held, _ in tr.cycle:
+        for mutex, fr in held:
+            if fr is not None:
+                sequence.append({"text": "Thread %d takes %s in %s." % (t.num, plain(tr._name(mutex)), frame(fr)["name"]),
+                                 "frames": [[index[t.num], frame(fr)["name"]]], "objects": [plain(tr._name(mutex))],
+                                 "kinds": ["holds"], "source": tr.lock_line(mutex, fr) or fr.path or fr.line})
+    for n, (t, _, waits) in enumerate(tr.cycle):
+        top = t.first_ours()
+        other = tr.cycle[(n + 1) % len(tr.cycle)][0]
+        if top is not None:
+            sequence.append({"text": "Thread %d then asks for %s in %s, but thread %d holds it, so it waits."
+                                     % (t.num, plain(tr._name(waits)), frame(top)["name"], other.num),
+                             "frames": [[index[t.num], frame(top)["name"]]], "objects": [plain(tr._name(waits))],
+                             "kinds": ["waits for"], "source": top.path or top.line})
+    exe = _base(gdb.current_progspace().filename or "?")
+    facts = []
+    t = tr.event_thread
+    if tr.signo and t:
+        fact = "Thread %d got %s" % (t.num, SIGNALS.get(tr.signo, "signal %d" % tr.signo))
+        if tr.addr is not None and tr.signo in (7, 11):
+            fact += " at address %s" % _hex(tr.addr)
+        top = t.first_ours()
+        facts.append(fact + (" in %s." % top.label() if top else "."))
+    elif t:
+        facts.append("No thread got a fatal signal; thread %d was current when the core was written." % t.num)
+    if tr.abort_msg:
+        facts.append("glibc said: \"%s\"." % tr.abort_msg)
+    sig = SIGNALS.get(tr.signo, "signal %s" % tr.signo) if tr.signo else "hang"
+    return {
+        "title": "%s, %s" % (exe, sig),
+        "platform": "linux-core",
+        "thread_count": len(tr.threads),
+        "user_modules": [m.name for m in tr.modules if m.ours],
+        "facts": facts,
+        "findings": list(tr.report.causes),
+        "notes": list(tr.report.notes),
+        "warnings": [],
+        "threads": threads,
+        "links": links,
+        "sequence": sequence,
+    }
+
+
+def triage_picture(ours_hint=None):
+    tr = Triage(ours_hint)
+    tr.run()
+    return json.dumps(picture(tr))
 
 
 def _render_frames(frames, limit=MAX_SHOWN_FRAMES):
