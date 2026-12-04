@@ -1,0 +1,106 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 53.9,
+ "tool_calls": 31,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case05/",
+  "core-file /tmp/cases/case05/core",
+  "set solib-search-path /tmp/cases/case05",
+  "thread apply all bt 8",
+  "print g_dbLock",
+  "list app.cpp:40,80",
+  "info functions",
+  "info line *0x55a7eb398884",
+  "info functions _Z",
+  "info sharedlibrary",
+  "info functions ^(Flush|Control|Stats|Pool|Watch|Vendor|vendor|Handle|Reload|Db|Sync|Worker)",
+  "info symbol 0x55a7eb39d140",
+  "info line app.cpp:419",
+  "info symbol 0x55a7eb3977a8",
+  "x/12i 0x55a7eb398870",
+  "x/30i 0x55a7eb3988a0",
+  "info functions .",
+  "x/70i 0x00007f4183748060",
+  "info scope app.cpp:419",
+  "x/60i 0x55a7eb398930",
+  "python import gdb; o=gdb.execute(\"disassemble 0x55a7eb397700,0x55a7eb398870\",to_string=True); print(\"\\n\".join(l for l in o.split(\"\\n\") if \"g_dbLock\" in l or \"g_records\" in l or \"call\" in l))",
+  "python import gdb; o=gdb.execute(\"disassemble 0x55a7eb398ad0,0x55a7eb39a000\",to_string=True); print(\"\\n\".join(l for l in o.split(\"\\n\") if \"g_dbLock\" in l or \"mutex\" in l or \"<_Z\" in l.split(\"\\t\")[0][-40:] and \"+0>\" in l))",
+  "disassemble 0x55a7eb3997f0,0x55a7eb399870",
+  "disassemble 0x55a7eb3998b0,0x55a7eb399940",
+  "x/s 0x55a7eb39a096",
+  "x/s 0x55a7eb39a0c7"
+ ],
+ "turns": 32,
+ "cost_usd": 0.351037,
+ "usage": {
+  "input_tokens": 42,
+  "cache_creation_input_tokens": 58273,
+  "cache_read_input_tokens": 678010,
+  "output_tokens": 5006,
+  "output_tokens_details": {
+   "thinking_tokens": 1069
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 58273,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 747,
+    "cache_read_input_tokens": 66893,
+    "cache_creation_input_tokens": 545,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 545
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've confirmed the cause, so I'm writing it up now.\n\nThe core is a SIGABRT from our own watchdog, not a crash in the vendor library. `Watchdog` called `WatchdogExpired`, which called `abort()` at `app.cpp:70`. The process had stopped making progress.\n\n- **Stuck threads:** The `FlushDb` threads (LWP 3514, 3515 and 3516) are blocked in `pthread_mutex_lock(&g_dbLock)` at `app.cpp:419`.\n- **Dead owner:** `g_dbLock.__owner` is LWP 3513, which isn't among the threads in the core. The lock is still held, but its owner has exited, so nobody can release it.\n- **The leak:** `SaveRecord(const char*)` locks `g_dbLock`. If the argument is null or empty, it jumps to `return -1` and skips `pthread_mutex_unlock`. The lock is only released on the success path.\n- **The trigger:** The `ServeRecords` thread calls `SaveRecord(\"alpha\")` and then `SaveRecord(\"\")`. The empty string takes the early return and leaves `g_dbLock` locked.\n- **Other code ruled out:** `libvendor.so` and the other threads were idle, blocked in the pool wait, sleeping, or reading the control fd. I didn't find any other code holding `g_dbLock`.\n\nI read this from disassembly, because the `.cpp` source isn't available. The `SaveRecord` early return is clear in the assembly. I didn't find `plugin.so` among the loaded libraries.\n\nRoot cause: `SaveRecord` in `fabd` returns early on a null or empty record without unlocking `g_dbLock`. `ServeRecords` passes `\"\"`, so the lock is leaked and every `FlushDb` thread blocks forever until the watchdog aborts the process.\n\nFix here: `SaveRecord` in `/src/fabd/app.cpp`. Use `std::lock_guard` or `std::unique_lock` instead of a bare `pthread_mutex_lock`, or validate the argument before taking the lock. The `ServeRecords` call that passes an empty string should also be fixed or rejected.",
+ "error": null
+}

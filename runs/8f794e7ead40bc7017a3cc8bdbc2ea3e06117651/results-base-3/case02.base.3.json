@@ -1,0 +1,83 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 28.2,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case02/core",
+  "set solib-search-path /tmp/cases/case02",
+  "info sharedlibrary",
+  "bt",
+  "list app.cpp:270,330",
+  "info proc mappings",
+  "frame 1",
+  "info locals",
+  "disassemble /s RunTimers",
+  "info symbol 0x7fdb08907160",
+  "x/18gx &g_timers",
+  "info functions Timer",
+  "x/s 0x563cc2a28d60",
+  "x/s 0x00007fdb08908000",
+  "info functions Plugin"
+ ],
+ "turns": 20,
+ "cost_usd": 0.11080459999999999,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 16770,
+  "cache_read_input_tokens": 170206,
+  "output_tokens": 2666,
+  "output_tokens_details": {
+   "thinking_tokens": 185
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 16770,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 688,
+    "cache_read_input_tokens": 25280,
+    "cache_creation_input_tokens": 655,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 655
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Slot 1 of the timer table holds a callback (`fn=0x7fdb08907160`) and a name pointer (`0x7fdb08908000`). Both point into plugin.so's address range, which is no longer mapped (it was dlclosed). The program called a function pointer that no longer exists.\n\n**What happened**\n- Thread 1 crashed inside `RunTimers()` (app.cpp:296). It copied the timer entry out under `g_timerLock`, released the lock, then ran `call *%rbp`.\n- `%rbp` held the `fn` from timer slot 1. That address is in none of the core's mappings. The only libraries mapped are libvendor.so and the system libraries, and plugin.so is absent.\n- The slot's `name` pointer (`0x7fdb08908000`) is also unreadable. That fits a string literal in plugin.so's data.\n- So a plugin registered a timer with `RegisterTimer(fn, ctx, name)`. The plugin was later unloaded by `UnloadPlugins()` (app.cpp:314), probably with dlclose. Nothing called `UnregisterTimer`, so the entry stayed in `g_timers`. The next tick of `RunTimers` jumped into the unmapped code and got SIGSEGV.\n\nI did not have the app.cpp source, so I could not read `UnloadPlugins` itself. The diagnosis comes from the registers, the timer table and the memory map.\n\nRoot cause: A timer callback registered by plugin.so was left in `g_timers` after `UnloadPlugins()` unloaded the plugin. `RunTimers()` then called the dangling function pointer into unmapped memory.\n\nFix here: In `UnloadPlugins()` (app.cpp:314), call `UnregisterTimer` for every timer the plugin registered before the dlclose. Better, have plugin.so unregister its timers in its own shutdown hook. Also make `UnregisterTimer` wait for any `RunTimers` call that is mid-flight, because `RunTimers` runs the callback after releasing `g_timerLock`.",
+ "error": null
+}

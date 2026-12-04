@@ -1,0 +1,80 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 49.6,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "thread apply all bt full",
+  "core-file /tmp/cases/case07/core",
+  "set solib-search-path /tmp/cases/case07",
+  "bt 25",
+  "info sharedlibrary",
+  "x/12i vendor_checksum",
+  "info registers",
+  "frame 1",
+  "info locals",
+  "x/20i $pc-70",
+  "info proc mappings",
+  "x/gx 0x5565171ca0e8",
+  "x/12i ResetRing",
+  "thread apply all bt 6"
+ ],
+ "turns": 18,
+ "cost_usd": 0.159642,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 28645,
+  "cache_read_input_tokens": 141520,
+  "output_tokens": 3087,
+  "output_tokens_details": {
+   "thinking_tokens": 479
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 28645,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1345,
+    "cache_read_input_tokens": 23398,
+    "cache_creation_input_tokens": 14413,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 14413
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`fabd` crashed with SIGSEGV on thread 1 in `PumpRing`, which was running `vendor_checksum` on a ring buffer that had already been freed. I got this from the core dump alone and did not have the source, so the ordering of the two threads is my inference.\n\n- **Crash site:** `vendor_checksum` in `libvendor.so` faulted at `movzbl (%rdi),%edx`, inside its byte-by-byte checksum loop. `libvendor.so` is the vendor's code and is behaving normally here.\n- **Bad arguments:** `rdi` was `0x5565171cb000`, which is one page past the end of the `fabd` image mapping. The end pointer in `rsi` was `0xfd64337c80e00884`, which implies a length of about 2^64. Neither looks like a real buffer pointer or length.\n- **How `PumpRing` got them:** `PumpRing` at `app.cpp:167` loads the `g_ring` pointer, then reads the data pointer at `[g_ring]` and the length at `[g_ring+8]`. It passes them straight to `vendor_checksum` with no lock and no check that the ring is still valid.\n- **Where the buffer was freed:** `ResetRing`, in our code, does `free(g_ring->data)` and then `free(g_ring)`. It never sets `g_ring = NULL` and takes no lock. The core still has `g_ring = 0x55654a8a1e30`, so the pointer is dangling.\n- **What the two garbage values are:** the freed ring struct's first 16 bytes hold freed-chunk or reused-heap contents, not the original pointer and length. That matches a use-after-free.\n- **Thread state:** thread 3, the main thread, is in `ServeRing` at `app.cpp:176`, joining the crashed thread. The other threads are idle pool workers, stats pollers and the control reader.\n- **Not seen in the dump:** I could not see the thread that ran `ResetRing`, so I haven't confirmed that it freed the ring while `PumpRing` was still running.\n\nRoot cause: A race and use-after-free in our `fabd` code. `ResetRing` frees `g_ring->data` and `g_ring` without clearing `g_ring` or synchronizing with `PumpRing`. `PumpRing` (`app.cpp:167`) then reads the dangling `g_ring` and passes the garbage pointer and length to the vendor's `vendor_checksum`, which faults.\n\nFix here: `ResetRing` and `PumpRing` in `fabd`'s `app.cpp`, with `ServeRing` (`app.cpp:176`) as the place to order them. Guard `g_ring` with a mutex, or make it a `shared_ptr` or atomic swap. `ResetRing` should null `g_ring` under the lock before freeing. `PumpRing` should hold the lock, or a reference, while it checksums, and skip the call if `g_ring` is null. `ServeRing` should also join the pump thread before running the reset.",
+ "error": null
+}

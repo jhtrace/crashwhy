@@ -1,0 +1,103 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 68.5,
+ "tool_calls": 30,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "frame 1",
+  "x/25i $pc-70",
+  "info registers rdi rsi rax",
+  "thread apply all bt 6",
+  "x/14i CloseSession",
+  "x/gx &g_session",
+  "info symbol 0x55c7c8b5fcd7",
+  "x/30i 0x55c7c8b5fcd7",
+  "disassemble ServeSessions",
+  "disassemble 'ServeSessions()'",
+  "info symbol OnDisconnect",
+  "x/45i 0x55c7c8b5efc0",
+  "info symbol 0x55c7c8b5f024",
+  "info functions ServeSessions|OnDisconnect|vendor_",
+  "info functions Session",
+  "disassemble 'std::thread::_State_impl<std::thread::_Invoker<std::tuple<ServeSessions()::<lambda()> > > >::_M_run'",
+  "info line app.cpp:440",
+  "find /2 0x55c7c8b5e000, 0x55c7c8b61000, (long)&OnDisconnect",
+  "x/s 0x55c7c8b6109c",
+  "x/60i 'main(int, char**)'+0",
+  "python import re; out=gdb.execute(\"disassemble 0x55c7c8b5ea00,0x55c7c8b60b60\",to_string=True); print([l for l in out.splitlines() if \"OnDisconnect\" in l or \"CloseSession\" in l or \"vendor\" in l])",
+  "x/6i 0x55c7c8b5efa8"
+ ],
+ "turns": 31,
+ "cost_usd": 0.26856019999999997,
+ "usage": {
+  "input_tokens": 44,
+  "cache_creation_input_tokens": 39713,
+  "cache_read_input_tokens": 633602,
+  "output_tokens": 4626,
+  "output_tokens_details": {
+   "thinking_tokens": 742
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 39713,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 845,
+    "cache_read_input_tokens": 48353,
+    "cache_creation_input_tokens": 526,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 526
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a NULL pointer dereference in `HandleRequest`. The code is `fabd` (`/src/fabd/app.cpp:455`), running with `--role 9`.\n\n**What I found**\n- The crashing thread is thread 1. It faults inside `strlen` called from `HandleRequest`, with `rdi = 0x4`.\n- The disassembly shows `HandleRequest` loading the global `g_session`. It then calls `strlen(g_session + 4)` to get a string length for `vendor_render`, with no NULL check.\n- In the core, `g_session` is `0x0`, so `strlen` is handed address 4.\n- `CloseSession` (app.cpp:439) saves `g_session`, sets it to NULL, then closes and frees it. `OnDisconnect` is just a jump to `CloseSession`.\n- The `main` code for this role starts a thread running `OnDisconnect` and joins it. It then starts the `ServeSessions` thread, whose body is `HandleRequest(\"status\")`. The session is therefore already torn down when the request handler runs.\n- `libvendor.so` is not involved. It never ran, and the fault is in our own `fabd` code.\n- I did not see the source and did not confirm the exact order of events in `main`. This comes from the disassembly of `main` and `CloseSession`, so the ordering is the least certain part.\n\nRoot cause: `HandleRequest` in `fabd` (app.cpp:455) reads the global `g_session` and does `strlen(g_session->name)` with no NULL check. `CloseSession`/`OnDisconnect` had already set `g_session` to NULL and freed it, so there is no lifetime or ordering protection between the two paths.\n\nFix here: in `HandleRequest` (app.cpp:455), check `g_session` for NULL and return an error when it is NULL. Also fix the lifetime in `main`/`ServeSessions` so a request is never handled after `OnDisconnect` has run. If the two can overlap, guard `g_session` with a mutex or shared pointer, so `CloseSession` can't free it while a request is using it.",
+ "error": null
+}

@@ -1,0 +1,63 @@
+{
+ "case": "case08",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 15.2,
+ "tool_calls": 8,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "list app.cpp:435,470",
+  "info locals",
+  "x/12i $pc-30",
+  "info symbol g_session",
+  "thread apply 3 22 bt"
+ ],
+ "turns": 9,
+ "cost_usd": 0.06188780000000001,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 9531,
+  "cache_read_input_tokens": 69198,
+  "output_tokens": 1682,
+  "output_tokens_details": {
+   "thinking_tokens": 119
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 9531,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 898,
+    "cache_read_input_tokens": 16636,
+    "cache_creation_input_tokens": 2060,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2060
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`HandleRequest` crashed with a null `g_session`. The crash is SIGSEGV in `strlen`, called from `HandleRequest` at `app.cpp:455`, on fault address 0x4. I confirmed that in the disassembly. I couldn't read the source, because `/src/fabd/app.cpp` isn't available. The `app.cpp` line numbers below come from the triage and the debug info.\n\n- **The faulting code:** `HandleRequest` loads the global `g_session` and computes `lea rdi,[rax+0x4]`. It passes that to `strlen` without any check, so the string is a `char[]` field at offset 4 of the session struct. With `g_session == NULL`, `strlen` reads address 0x4 and faults.\n- **Where it was cleared:** The triage says `CloseSession` (`app.cpp:442`) sets `g_session` to NULL. `OnDisconnect` (`app.cpp:449`) calls `CloseSession`. `main` sets `g_session` at `app.cpp:461`.\n- **The race:** `HandleRequest` was still running, on a `std::thread` worker (thread 1, the one that faulted), when the disconnect cleared the global.\n- **Not involved:** `plugin.so` and `libvendor.so` aren't in the crashing stack. The other threads are idle pool workers and pollers, plus the main thread waiting in `join` at `app.cpp:466`.\n- **Not confirmed:** I didn't see the thread that ran `OnDisconnect`, because it isn't live in the core. The race with `CloseSession` rests on the triage's reading of the code, not on a stack I inspected.\n\nRoot cause: `g_session` is a shared global with no synchronization. `OnDisconnect` calls `CloseSession` (`app.cpp:442`/`449`) and sets it to NULL while `HandleRequest` (`app.cpp:455`) is still running on another thread. `HandleRequest` then does `strlen(g_session->name)` on the NULL pointer, which reads address 0x4.\n\nFix here: In `HandleRequest` (`app.cpp:455`), take a local copy or `shared_ptr` of the session under a lock, and return early if it's NULL. Make `CloseSession` and `OnDisconnect` (`app.cpp:442`/`449`) clear `g_session` under the same lock. They should also wait for, or stop, in-flight requests before freeing or clearing it.",
+ "error": null
+}

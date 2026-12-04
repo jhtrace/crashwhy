@@ -1,0 +1,86 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 53.0,
+ "tool_calls": 20,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "thread apply all bt full",
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "bt 15",
+  "frame 1",
+  "info locals",
+  "list app.cpp:440,460",
+  "x/14i 0x000055c7c8b608de-50",
+  "info registers rdi rax rbx",
+  "info symbol 0x55c7c8b64128",
+  "x/gx 0x55c7c8b64128",
+  "thread apply all bt 6",
+  "disassemble /s ControlReader",
+  "disassemble /s ServeSessions",
+  "disassemble /s 0x55c7c8b5f024-0x200,0x55c7c8b5f024+0x20",
+  "disassemble OnDisconnect",
+  "disassemble CloseSession"
+ ],
+ "turns": 21,
+ "cost_usd": 0.26156070000000003,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 48539,
+  "cache_read_input_tokens": 354947,
+  "output_tokens": 3185,
+  "output_tokens_details": {
+   "thinking_tokens": 437
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 48539,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 747,
+    "cache_read_input_tokens": 57125,
+    "cache_creation_input_tokens": 580,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 580
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`HandleRequest` crashed because `g_session` was NULL. `CloseSession` had already freed the session and set the pointer to NULL, and `HandleRequest` doesn't check for that. The `fabd` binary has no source in the core, so I worked this out from disassembly. The plugin and vendor libraries aren't involved.\n\n**What the core shows**\n- Thread 1 died with SIGSEGV in `strlen`, called from `HandleRequest(\"stats\")` at `app.cpp:455`.\n- The faulting argument was `rdi = 0x4`. That is `g_session + 4`, so `g_session` was NULL and the code read the session's name field at offset 4. `g_session` is 0 in the core.\n- `ServeSessions` (`app.cpp:461-466`) allocates the session with `calloc(36)`, stores it in `g_session`, and sets the name to \"operator\" at offset 4. It then starts three threads and joins them one after another. Those are the request thread, `OnDisconnect`, and a second request thread. The main thread is still in the join on that last one.\n- `OnDisconnect` calls `CloseSession`. That function sets `g_session = NULL`, closes the fd and frees the struct, with no lock and no ordering against the request threads.\n- `HandleRequest` reads `g_session` and passes `g_session->name` to `strlen` without checking for NULL.\n\n**Why it happened:** the session is torn down on one thread while another thread can still handle requests that use it. After disconnect, a late \"stats\" request finds `g_session == NULL` and crashes. If the request had started just before the free, it would have read freed memory instead.\n\nRoot cause: `CloseSession`/`OnDisconnect` in `fabd` frees the session and sets `g_session` to NULL while request threads are still running. `HandleRequest` at `app.cpp:455` then does `strlen(g_session->name)` with no NULL check and no synchronization.\n\nFix here: in `fabd` `app.cpp`, protect `g_session` with a mutex or a `shared_ptr`. `HandleRequest` (line ~455) should take a reference and return an error if the session is gone. `CloseSession` should only free the session once no request is using it, for example by joining the request threads first or by using reference counting.",
+ "error": null
+}

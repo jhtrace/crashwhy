@@ -1,0 +1,63 @@
+{
+ "case": "case08",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 16.1,
+ "tool_calls": 8,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "list 435,470",
+  "p g_session",
+  "thread apply 3 22 bt",
+  "disassemble /s HandleRequest",
+  "info functions OnDisconnect|CloseSession"
+ ],
+ "turns": 9,
+ "cost_usd": 0.065418,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 10002,
+  "cache_read_input_tokens": 86620,
+  "output_tokens": 1672,
+  "output_tokens_details": {
+   "thinking_tokens": 190
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 10002,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 824,
+    "cache_read_input_tokens": 17687,
+    "cache_creation_input_tokens": 1482,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1482
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Status: I've confirmed the crash site. I'm wrapping up now, because the evidence is enough.\n\n**What happened**\n- Thread 1 crashed with SIGSEGV in `strlen`, called from `HandleRequest` (`app.cpp:455`). The fault address was 0x4.\n- The disassembly shows `HandleRequest` loading the global `g_session` and calling `strlen(g_session->name)`. That field is at offset +4, which is why the fault address is 0x4.\n- In the core, `g_session` is `0x0`. The triage says `CloseSession` (`app.cpp:442`) clears it, via `OnDisconnect` (`app.cpp:449`).\n- `HandleRequest` reads `g_session` with no NULL check and no lock. Nothing keeps the session alive while a request is in flight.\n- The main thread is in `ServeSessions`, joining the crashed thread. The other threads are idle pool workers, stats pollers and the control reader, so none of them are involved.\n- `libvendor.so` was not at fault. The crash is in our own `strlen` argument, before `vendor_render` is called.\n- I couldn't read the source, because `/src/fabd/app.cpp` isn't on this machine. I also couldn't see which thread ran the clear. That conclusion comes from the triage and the disassembly. The cause is a race between disconnect and request handling.\n\nRoot cause: `HandleRequest` (`app.cpp:455`) reads the global `g_session` and dereferences `g_session->name` without a NULL check or any lock or reference count. A disconnect (`OnDisconnect` at `app.cpp:449`, then `CloseSession` at `app.cpp:442`) set `g_session` to NULL while a request was still running, so `strlen(NULL+4)` faulted at address 0x4.\n\nFix here: In `app.cpp`, make `CloseSession` (line 442) and `HandleRequest` (line 455) share ownership of the session. Either take a mutex in both, or have `HandleRequest` copy a `shared_ptr<Session>` once at entry, check it for NULL and use only that copy. `CloseSession` should clear the global only after in-flight requests have drained.",
+ "error": null
+}

@@ -1,0 +1,63 @@
+{
+ "case": "case08",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 14.8,
+ "tool_calls": 8,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "info locals",
+  "list app.cpp:436,470",
+  "x/12i $pc-30",
+  "info symbol g_session",
+  "thread apply 3 19 22 bt"
+ ],
+ "turns": 9,
+ "cost_usd": 0.0641157,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 10216,
+  "cache_read_input_tokens": 69777,
+  "output_tokens": 1625,
+  "output_tokens_details": {
+   "thinking_tokens": 106
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 10216,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 813,
+    "cache_read_input_tokens": 16842,
+    "cache_creation_input_tokens": 2540,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2540
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null `g_session` being used in `HandleRequest`. It happens because `CloseSession` clears the pointer while another thread is still using it. Our code is the cause. libvendor.so is not on the crashing stack.\n\n- **Crash:** Thread 1 took SIGSEGV in `strlen` at fault address 0x4. It was called from `HandleRequest(\"stats\")` at `app.cpp:455`.\n- **Disassembly:** `HandleRequest` loads `g_session` into `rax`, then runs `lea rdi,[rax+4]` and calls `strlen`. So `g_session` was NULL, and `g_session->name` sits at offset 4.\n- **Where the pointer is cleared:** `CloseSession` (`app.cpp:442`) sets it to NULL. It is called from `OnDisconnect` (`app.cpp:449`), and `main` (`app.cpp:461`) sets it.\n- **Race:** `HandleRequest` checks nothing before it dereferences `g_session`. Nothing stops or waits for the request threads before `CloseSession` clears the pointer. A disconnect can therefore arrive while a request is in flight.\n- **Other threads:** The pool workers are idle, the stats pollers are sleeping, and `ControlReader` is blocked in `read`. Thread 3 is waiting in `ServeSessions` (`app.cpp:466`). None of them holds a lock, so this is not a deadlock.\n- **Not confirmed:** I couldn't read the source, so I haven't seen which thread called `OnDisconnect`. I'm inferring the race from the triage and the NULL pointer.\n\nRoot cause: `CloseSession` (called from `OnDisconnect`) sets the global `g_session` to NULL while `HandleRequest` is still running. `HandleRequest` then calls `strlen(g_session->name)` on the NULL pointer and crashes at `app.cpp:455`.\n\nFix here: `app.cpp:442-455`. Take a local reference (a `shared_ptr` or a copy of the pointer under a mutex) and NULL-check it in `HandleRequest` before use. Make `CloseSession` and `OnDisconnect` wait for in-flight requests to finish before they clear or free `g_session`.",
+ "error": null
+}
