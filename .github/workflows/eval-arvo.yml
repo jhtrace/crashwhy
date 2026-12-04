@@ -31,3 +31,76 @@ jobs:
         git add -f arvo
         git commit -m "arvo probe $GITHUB_SHA" || true
         for i in 1 2 3 4; do git push origin ab-results && break; git pull --rebase origin ab-results; done
+
+  # "[arvocollect]": rebuild a sample of ARVO cases without sanitizers, keep the cores.
+  aselect:
+    if: "contains(github.event.head_commit.message, '[arvocollect]')"
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Select
+      run: |
+        curl -sSfL -o arvo.db https://github.com/n132/ARVO-Meta/releases/download/v3.0.0/arvo.db
+        python3 eval/arvo/select.py arvo.db 400 > cases.txt
+        wc -l cases.txt
+        python3 -c "
+        import sqlite3,json
+        c=sqlite3.connect('arvo.db')
+        ids=[l.split()[0] for l in open('cases.txt')]
+        q='select localId,project,crash_type,fuzz_target,fix_commit,patch_url,repo_addr,language from arvo where localId in (%s)'%','.join(ids)
+        cols=['localId','project','crash_type','fuzz_target','fix_commit','patch_url','repo_addr','language']
+        json.dump({str(r[0]):dict(zip(cols,r)) for r in c.execute(q)},open('meta.json','w'),indent=1)"
+    - uses: actions/upload-artifact@v4
+      with: { name: arvo-select, path: "cases.txt\nmeta.json" }
+
+  acollect:
+    needs: aselect
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/download-artifact@v4
+      with: { name: arvo-select }
+    - name: Free disk
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        df -h /
+    - name: Collect
+      run: |
+        sudo sysctl -w kernel.core_pattern=/cores/core.%p
+        mkdir -p aout
+        n=0
+        while IFS=$'\t' read id project target kind; do
+          if [ $((n % 20)) -eq ${{ matrix.shard }} ]; then
+            timeout 2700 bash eval/arvo/collect_one.sh $id "$target" $PWD/aout | tee -a aout/status-${{ matrix.shard }}.txt
+          fi
+          n=$((n+1))
+        done < cases.txt
+    - uses: actions/upload-artifact@v4
+      with: { name: "arvo-${{ matrix.shard }}", path: aout, compression-level: 0 }
+
+  astore:
+    needs: acollect
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/download-artifact@v4
+      with: { pattern: "arvo-*", path: all, merge-multiple: true }
+    - name: Store the small files on ab-results
+      run: |
+        mkdir -p /tmp/keep
+        (cd all && find . -type f \( -name 'status-*' -o -name 'log.txt' -o -name 'run.log' -o -name 'meta.json' -o -name 'cases.txt' \) | cpio -pdm /tmp/keep 2>/dev/null)
+        git config user.name explore-bot
+        git config user.email explore-bot@users.noreply.github.com
+        git fetch origin +refs/heads/ab-results:refs/remotes/origin/ab-results
+        git checkout -B ab-results origin/ab-results
+        rm -rf arvo/$GITHUB_SHA && mkdir -p arvo/$GITHUB_SHA
+        cp -r /tmp/keep/. arvo/$GITHUB_SHA/
+        git add -f arvo
+        git commit -m "arvo collect $GITHUB_SHA" || true
+        for i in 1 2 3 4; do git push origin ab-results && break; git pull --rebase origin ab-results; done
