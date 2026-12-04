@@ -8,6 +8,8 @@ timeout 600 docker pull -q $img >/dev/null 2>&1 || { echo "$id pull failed"; ret
 timeout 2400 docker run --rm --ulimit core=-1 -v $d/cores:/cores $img bash -c '
   eval "$(grep "^export " /bin/arvo | grep -v SANITIZER=)"
   export FUZZING_ENGINE=libfuzzer SANITIZER=none SANITIZER_FLAGS_none=
+  # full debug info, as a RelWithDebInfo build would have (OSS-Fuzz keeps line tables only)
+  export CFLAGS="${CFLAGS/-gline-tables-only/-g}" CXXFLAGS="${CXXFLAGS/-gline-tables-only/-g}"
   if ! compile >/tmp/c.log 2>&1; then
     # some build scripts accept only known sanitizers; coverage adds no memory checks
     export SANITIZER=coverage
