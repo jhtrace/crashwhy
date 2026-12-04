@@ -1,0 +1,91 @@
+{
+ "case": "case10",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 55.5,
+ "tool_calls": 23,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case10/core",
+  "set solib-search-path /tmp/cases/case10",
+  "info sharedlibrary",
+  "bt 15",
+  "frame 1",
+  "x/6i 0x000055795ae65679-12",
+  "info symbol 0x000055795aa65650",
+  "info proc mappings",
+  "disassemble /s ComputeFee",
+  "info symbol 0x55795ae65674",
+  "x/5xb 0x55795ae65674",
+  "shell ls -la /tmp/cases/case10; objdump -d --no-show-raw-insn /tmp/cases/case10/fabd | grep -A6 '<_Z10ComputeFeeii>:'; nm -D /tmp/cases/case10/libvendor.so",
+  "shell cd /tmp/cases/case10; objdump -d --no-show-raw-insn fabd | grep -B2 -A8 '<_Z7RateFori>:'; objdump -d plugin.so | head -60; nm -D plugin.so",
+  "x/12i 0x55795ae65650",
+  "shell cd /tmp/cases/case10; gdb -batch -ex 'dump binary memory /tmp/mem.bin 0x55795ae63000 0x55795ae66000' -ex 'info proc' fabd core >/dev/null 2>&1; readelf -lW fabd | grep LOAD; dd if=fabd bs=4096 skip=3 count=3 of=/tmp/disk.bin 2>/dev/null; cmp -l /tmp/mem.bin /tmp/disk.bin | head -20",
+  "shell cd /tmp/cases/case10; nm -D fabd | grep -iE ' U ' ; objdump -d --no-show-raw-insn plugin.so | sed -n '/<plugin_init>:/,/<_fini>/p' | head -60",
+  "thread apply all bt 6",
+  "shell cd /tmp/cases/case10; objdump -d --no-show-raw-insn fabd | grep -B30 'pwrite@plt>$' | grep -E '^[0-9a-f]+ <|pwrite|call|mov .*\\$0x' | head -40; strings -a fabd | grep -iE 'proc|mem|/'",
+  "shell cd /tmp/cases/case10; objdump -d --no-show-raw-insn fabd | sed -n '/<_Z10WarmCachesv>:/,/ret/p'"
+ ],
+ "turns": 24,
+ "cost_usd": 0.23074100000000003,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 37908,
+  "cache_read_input_tokens": 301190,
+  "output_tokens": 4893,
+  "output_tokens_details": {
+   "thinking_tokens": 1180
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 37908,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 897,
+    "cache_read_input_tokens": 45868,
+    "cache_creation_input_tokens": 1207,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1207
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`ComputeFee` crashed because `WarmCaches` (our code in `fabd`) patches `ComputeFee`'s machine code through `/proc/self/mem`.\n\n**Crash site.** Thread 1 (`ServeBilling`'s worker) took SIGSEGV at `0x55795aa65650`. That address is unmapped. The call came from `ComputeFee+4` (`app.cpp:347`), called with `plan=0, units=10`. The instruction there is `call RateFor(int)`.\n\n**Corrupted code.** The core has `e8 d7 ff bf ff` at `ComputeFee+4`. The `fabd` file on disk has `e8 d7 ff ff ff`, which calls `RateFor` at `0x...5650`. In the core, byte `0x\u202665677` is `0xbf` instead of `0xff`, so the call lands 4 MB below `RateFor`. A byte-for-byte comparison of that code page against the file shows this is the only byte that differs.\n\n**What changed it.** `WarmCaches` (`fabd+0x56e0`) does the following:\n- It scans the first `0x30` bytes starting at `ComputeFee` for an `0xe8` (call) opcode.\n- It opens `/proc/self/mem` read/write.\n- It `pwrite`s one byte at the call's displacement, with that byte XORed with `0x40`.\n\nThe effect is a bit flip in the displacement of the call to `RateFor`. The first thread to execute `ComputeFee` after that jumps to garbage. This looks like leftover debug or \"warm-up\" code that rewrites live text. `plugin.so` and `libvendor.so` are not involved: `plugin.so` isn't mapped in the core, and `libvendor.so` is nowhere in the stack.\n\nI did not find the `WarmCaches` source, so I worked from its disassembly. I also haven't checked why `plan` is 0, and `RateFor` ignores `plan` anyway. It's a separate caller issue.\n\nRoot cause: `WarmCaches` in `fabd` (`app.cpp`, `fabd+0x56e0`) opens `/proc/self/mem` and XORs `0x40` into the call displacement inside `ComputeFee`. That redirects `ComputeFee`'s `call RateFor` to the unmapped address `0x55795aa65650`, and the first billing thread to run it crashes with SIGSEGV.\n\nFix here: remove the `/proc/self/mem` `pwrite` self-patching from `WarmCaches` in `fabd`'s `app.cpp`. Warm caches by calling `ComputeFee` or `RateFor` normally, or by reading the data. Never write to code pages.",
+ "error": null
+}

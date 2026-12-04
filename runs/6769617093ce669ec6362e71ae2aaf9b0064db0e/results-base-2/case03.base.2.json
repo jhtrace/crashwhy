@@ -1,0 +1,87 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 35.5,
+ "tool_calls": 22,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file core",
+  "set solib-search-path /tmp/cases/case03",
+  "frame 1",
+  "x/12i $pc-30",
+  "p g_session",
+  "info symbol g_session",
+  "thread apply all bt 6",
+  "info functions -n",
+  "info line *0x559b6efd0cd7",
+  "disassemble /s ControlReader",
+  "disassemble /s HandleRequest",
+  "disassemble /s ServeSessions",
+  "disassemble 'ServeSessions()'",
+  "disassemble 0x559b6efd0024-0x200,0x559b6efd0024+0x40",
+  "disassemble OnDisconnect",
+  "disassemble CloseSession"
+ ],
+ "turns": 23,
+ "cost_usd": 0.2153269,
+ "usage": {
+  "input_tokens": 32,
+  "cache_creation_input_tokens": 36098,
+  "cache_read_input_tokens": 384809,
+  "output_tokens": 3239,
+  "output_tokens_details": {
+   "thinking_tokens": 436
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 36098,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 674,
+    "cache_read_input_tokens": 44693,
+    "cache_creation_input_tokens": 572,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 572
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-close of a global session pointer. The fault is in our code, not in the vendor library or plugin.so.\n\n**What the core shows**\n- Thread 1 died with SIGSEGV in `strlen`, called from `HandleRequest(\"stats\")` at `app.cpp:455`.\n- The faulting instruction loads `g_session` and passes `g_session + 4` (the session's name string) to `strlen`.\n- In the core, `g_session` is `0x0`, so `strlen` reads address 4.\n- `main`/`ServeSessions` sets `g_session` with `calloc(0x24)`. It stores the fd from `dup(1)` at offset 0 and the name `\"operator\"` at offset 4.\n- `CloseSession` runs from the `OnDisconnect` thread. It sets `g_session = NULL`, closes the fd and frees the struct.\n- `HandleRequest` reads `g_session` with no null check and no lock.\n- The main thread is blocked in `std::thread::join` for this crashing thread (`app.cpp:466`). The other threads are idle pool workers, `StatsPoller` sleepers and `ControlReader`, so there is no deadlock.\n\nI did not trace which thread runs after `OnDisconnect`. The evidence is the null global and `CloseSession`, which is the only code I found that nulls it. `libvendor.so` has no symbols and does not appear in the crash path.\n\nRoot cause: `HandleRequest` (`app.cpp:455`) dereferences the global `g_session` without a null check, and `CloseSession`/`OnDisconnect` had already set it to NULL and freed it. The request therefore ran `strlen(NULL + 4)` after the session was torn down.\n\nFix here: in `app.cpp`, make `HandleRequest` (line 455) take a snapshot of `g_session` under a lock and return early if it is null. Also make `CloseSession` hold that same lock, or use a refcount/`shared_ptr`, so the session can't be freed or nulled while a request is using it.",
+ "error": null
+}

@@ -1,0 +1,75 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 24.7,
+ "tool_calls": 15,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case03/core",
+  "set solib-search-path /tmp/cases/case03",
+  "bt 15",
+  "frame 1",
+  "info locals",
+  "list app.cpp:440,460",
+  "x/14i 0x0000559b6efd18de-45",
+  "info registers rdi rsi rax rbx rbp rsp",
+  "info symbol 0x559b6efd5128",
+  "x/gx 0x559b6efd5128",
+  "thread apply all bt 6"
+ ],
+ "turns": 16,
+ "cost_usd": 0.1342247,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 24444,
+  "cache_read_input_tokens": 136287,
+  "output_tokens": 2278,
+  "output_tokens_details": {
+   "thinking_tokens": 118
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 24444,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 739,
+    "cache_read_input_tokens": 19665,
+    "cache_creation_input_tokens": 13947,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 13947
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null-pointer dereference in our own code, in the thread running `HandleRequest(\"stats\")`.\n\n**Evidence**\n- Thread 1 died with SIGSEGV inside `strlen`. The call chain is `HandleRequest(what=\"stats\")` at `/src/fabd/app.cpp:455`, called from a `std::thread` that `ServeSessions` (`app.cpp:466`) started and is now joining.\n- Just before the crash, `HandleRequest` loads the global `g_session` and calls `strlen(g_session + 4)`. That is a `char name[]` field at offset 4 of the session struct.\n- In the core, `g_session` (in fabd's `.bss`) is `0x0`. `rax` and `rdi` are both `0x4`, so `strlen` was handed address 4 and faulted.\n- The other 21 threads are idle: pool workers waiting on `g_poolWake`, `StatsPoller` sleeping, and `ControlReader` blocked in `read`. None of them is in `libvendor.so` or `plugin.so`, so they didn't cause this.\n- I didn't find where `g_session` is meant to be set. `app.cpp` source wasn't available and `libvendor.so` has no symbols. So I can't say whether it was never assigned or was reset before the request ran. Either way, the request handler assumes it is non-null.\n\nRoot cause: `HandleRequest` (`app.cpp:455`) dereferences the global `g_session` without a null check. `g_session` was still NULL when a \"stats\" request ran on a worker thread, so `strlen(g_session->name)` read address 0x4 and crashed.\n\nFix here: in `/src/fabd/app.cpp`, `HandleRequest` around line 455. Check that `g_session` is non-null before using it, and return an error if it is null. Also make sure `g_session` is created before `ServeSessions` starts the request threads, or guard it with a lock or an atomic pointer.",
+ "error": null
+}

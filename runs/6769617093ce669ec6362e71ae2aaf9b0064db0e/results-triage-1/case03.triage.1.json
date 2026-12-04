@@ -1,0 +1,61 @@
+{
+ "case": "case03",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 13.1,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "list app.cpp:435,470",
+  "info locals",
+  "print g_session",
+  "x/12i $pc-30"
+ ],
+ "turns": 8,
+ "cost_usd": 0.054654,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 8401,
+  "cache_read_input_tokens": 69260,
+  "output_tokens": 1410,
+  "output_tokens_details": {
+   "thinking_tokens": 68
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8401,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 703,
+    "cache_read_input_tokens": 16666,
+    "cache_creation_input_tokens": 903,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 903
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`fabd` crashed with SIGSEGV in thread 1, inside `strlen`, called from `HandleRequest` at `app.cpp:455`. That call was handling the request \"stats\".\n\n- **What the code does:** `HandleRequest` loads the global `g_session` and passes `g_session->name`, which is at offset 4, to `strlen`. I read this from the disassembly: `mov rax,[g_session]`, then `lea rdi,[rax+4]`, then `call strlen`. The fault address is 0x4.\n- **State at the crash:** `g_session` is NULL in the core (`print g_session` gives `0x0`), so `strlen` was handed the address 4.\n- **How it became NULL:** the triage says `CloseSession` (`app.cpp:442`) clears `g_session`. It is called from `OnDisconnect` (`app.cpp:449`), and `main` sets it at `app.cpp:461`. I couldn't confirm this myself, because the source isn't in the dump environment.\n- **What looks like a race:** the disconnect handler cleared `g_session` while `HandleRequest` was still running on another thread. `HandleRequest` doesn't check for NULL, and nothing stops the two from overlapping.\n- **Not involved:** the vendor library `libvendor.so` isn't on the crash stack. The other threads are idle pool workers, stats pollers and a reader.\n\nRoot cause: `OnDisconnect` calls `CloseSession`, which sets the global `g_session` to NULL while `HandleRequest` is still using it. `HandleRequest` then reads `g_session->name` (`app.cpp:455`) with no NULL check and no synchronization, so `strlen` gets address 0x4.\n\nFix here: in `fabd`'s `app.cpp`, make `HandleRequest` (line 455) take a local reference to the session, for example a `shared_ptr` copy taken under a mutex, and return an error if it is NULL. Also make `CloseSession` (line 442) and `OnDisconnect` (line 449) clear `g_session` only after in-flight requests have finished, or under that same lock.",
+ "error": null
+}

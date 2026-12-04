@@ -1,0 +1,68 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 25.4,
+ "tool_calls": 11,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "thread apply all bt full",
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "thread apply all bt 15",
+  "print g_cfgLock",
+  "list /src/fabd/app.cpp:480,515",
+  "disassemble SpawnHelper",
+  "info functions pthread_atfork|fork|Lock|Cfg"
+ ],
+ "turns": 12,
+ "cost_usd": 0.0810183,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 11403,
+  "cache_read_input_tokens": 116803,
+  "output_tokens": 2369,
+  "output_tokens_details": {
+   "thinking_tokens": 441
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 11403,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 976,
+    "cache_read_input_tokens": 18344,
+    "cache_creation_input_tokens": 2227,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2227
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The helper process hung on a lock that was copied into it already locked, so its own watchdog aborted it.\n\n**What the core shows**\n- The core is from a forked child of `fabd --role 10` (pid 2958). The watchdog thread called `abort()` from `WatchdogExpired()` at `app.cpp:70`. That is the SIGABRT.\n- The main thread was blocked in `pthread_mutex_lock(&g_cfgLock)` from `ReadConfig()` at `app.cpp:486`. The call chain was `SpawnHelper()` at `app.cpp:498`, then `ServeHelpers()` at `app.cpp:510`, then `main` at `app.cpp:539`.\n- `g_cfgLock` is a normal, non-recursive mutex. It is locked (`__lock=2`) and its owner TID is 2957. That is neither thread in this process (2958 and 2959), so the owner is a thread in the parent process.\n- The disassembly of `SpawnHelper` shows the sequence. It calls `fork()`. The child then calls `StartWatchdog()`, then `ReadConfig()`, then `_exit(0)`. The parent only calls `waitpid()`.\n\n**What happened**\n- A parent thread held `g_cfgLock` at the moment of `fork()`. Only the forking thread exists in the child, but the child got a copy of the mutex in its locked state.\n- The thread that owned the lock does not exist in the child, so nothing can ever unlock it. The child's `ReadConfig()` waited forever, and the watchdog killed it.\n- I could not see which parent thread held the lock, because the core is only the child. It could be in `plugin.so` or in the vendor library.\n- The stuck lock is in our code, so this is not a defect in the vendor library.\n\nRoot cause: `SpawnHelper()` calls `fork()` while another thread of the parent holds `g_cfgLock`. The child inherits the locked mutex, and its `ReadConfig()` (`app.cpp:486`) blocks forever on a lock no thread in the child can release. The watchdog then aborts the child.\n\nFix here: in `SpawnHelper()` (`app.cpp:~498`), don't take `g_cfgLock` in the forked child. Either read the config before `fork()` and pass it to the child, or take `g_cfgLock` around the `fork()` using `pthread_atfork` prepare/parent/child handlers. Better still, use `posix_spawn` or `exec` the helper instead of running the config-reading logic in a forked copy of a multithreaded process.",
+ "error": null
+}

@@ -1,0 +1,77 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 27.1,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case02/",
+  "core-file /tmp/cases/case02/core",
+  "set solib-search-path /tmp/cases/case02",
+  "frame 1",
+  "info proc mappings",
+  "info sharedlibrary",
+  "x/12i 0x55e792c022fd-40",
+  "info symbol 0x00007fd411877160",
+  "info functions Timer|Plugin|Unload|Load",
+  "x/6i 0x55e792c022f8",
+  "info registers rbx rbp r14 rip",
+  "info line app.cpp:296"
+ ],
+ "turns": 17,
+ "cost_usd": 0.09712470000000001,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 14285,
+  "cache_read_input_tokens": 142847,
+  "output_tokens": 2566,
+  "output_tokens_details": {
+   "thinking_tokens": 233
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 14285,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 858,
+    "cache_read_input_tokens": 22391,
+    "cache_creation_input_tokens": 1061,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1061
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call through a stale function pointer. The pointer points into plugin.so's old address range, and that range is no longer mapped.\n\n- **Crash site:** Thread 1 took SIGSEGV with `rip = 0x7fd411877160`. That address has no symbol and no mapping. The call was `call *%rbp` at `RunTimers()` (`/src/fabd/app.cpp:296`). It ran from the `ServePlugins` worker thread (`app.cpp:328`).\n- **Timer table:** `RunTimers` walks a global table of 24-byte entries. Under a mutex it copies out each entry's callback (`rbp = 0x7fd411877160`) and its argument (`r14 = 0x55e7cbd08d60`). It then unlocks the mutex and calls `callback(arg)`.\n- **Unmapped range:** The address falls in a gap between libgcc_s (ends at `0x7fd411871000`) and libvendor.so (starts at `0x7fd41187b000`). Only the main binary and the system and vendor libraries appear in the core's mappings, and plugin.so is not among them. The loader normally places plugin.so in a gap like this one, so it was probably loaded there and then `dlclose`d. I did not find a `dlclose` call directly.\n- **What the entry holds:** The table entry still holds a function pointer into that unmapped region. It was likely registered by plugin code and never removed when the plugin was unloaded.\n- **Race:** `RunTimers` copies the callback and then calls it with the lock released. An unload can therefore happen between the copy and the call, even if the unload code does clean up the table.\n\nlibvendor.so is not involved. It is mapped and intact, and the crash is not inside it.\n\nRoot cause: A plugin.so timer callback was left registered in fabd's global timer table after the plugin was unloaded (`dlclose`). `RunTimers` (`app.cpp:296`) then called the stale pointer `0x7fd411877160`, which is unmapped, and the process took SIGSEGV. The lock is also released before the call, so unloading can race with a call that is already in progress.\n\nFix here: In fabd's plugin unload path, remove or cancel all of the plugin's timers under the timer mutex before `dlclose`. Also change `RunTimers` (`app.cpp:~290-300`) so a callback cannot run after its plugin is unloaded. Either hold a reference on the plugin, or wait for in-flight callbacks to finish, until the call returns. Better still, have plugin.so unregister its timers in its own shutdown or teardown hook.",
+ "error": null
+}
