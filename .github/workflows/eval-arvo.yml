@@ -85,7 +85,7 @@ jobs:
 
   astore:
     needs: acollect
-    if: always()
+    if: always() && needs.acollect.result != 'skipped'
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
@@ -221,4 +221,55 @@ jobs:
         cp -r /tmp/run/collected/. runs/a-$GITHUB_SHA/
         git add -f runs
         git commit -m "arvo ab results $GITHUB_SHA" || true
+        for i in 1 2 3 4; do git push origin ab-results && break; git pull --rebase origin ab-results; done
+
+  # "[arvowin]": the same real bugs built for Windows with MSVC (eval/arvo/winpicks.txt),
+  # crashed on their PoCs, full dumps written by WER.
+  wcollect:
+    if: "contains(github.event.head_commit.message, '[arvowin]')"
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+    - run: git config --global core.autocrlf false
+    - uses: actions/checkout@v4
+    - uses: ilammy/msvc-dev-cmd@v1
+    - name: Port files
+      shell: bash
+      run: |
+        git fetch -q origin +refs/heads/ab-results:refs/remotes/origin/ab-results
+        git archive origin/ab-results arvo/5f13979c4f4ab8d8325a1e0d56834973602a73c3 | tar -x
+        mv arvo/5f13979c4f4ab8d8325a1e0d56834973602a73c3 /d/asrc
+    - name: Build and crash
+      shell: pwsh
+      run: pwsh -File eval\arvo\wincollect.ps1 D:\asrc D:\wout *>&1 | Tee-Object D:\wout-log.txt
+    - name: Keep
+      if: always()
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force wkeep | Out-Null
+        Copy-Item D:\wout-log.txt, D:\wout\status.txt wkeep\ -ErrorAction SilentlyContinue
+        Get-ChildItem D:\wout\bin -Directory | ForEach-Object { New-Item -ItemType Directory -Force "wkeep\$($_.Name)" | Out-Null; Copy-Item "$($_.FullName)\build.log" "wkeep\$($_.Name)\" -ErrorAction SilentlyContinue }
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with: { name: wkeep, path: wkeep }
+    - uses: actions/upload-artifact@v4
+      with: { name: wbin, path: "D:\\wout\\bin", compression-level: 6 }
+
+  wstore:
+    needs: wcollect
+    if: always() && needs.wcollect.result != 'skipped'
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/download-artifact@v4
+      with: { name: wkeep, path: /tmp/wkeep }
+    - run: |
+        git config user.name explore-bot
+        git config user.email explore-bot@users.noreply.github.com
+        git fetch origin +refs/heads/ab-results:refs/remotes/origin/ab-results
+        git checkout -B ab-results origin/ab-results
+        rm -rf arvowin/$GITHUB_SHA && mkdir -p arvowin/$GITHUB_SHA
+        cp -r /tmp/wkeep/. arvowin/$GITHUB_SHA/
+        git add -f arvowin
+        git commit -m "arvo windows collect $GITHUB_SHA" || true
         for i in 1 2 3 4; do git push origin ab-results && break; git pull --rebase origin ab-results; done
