@@ -1,0 +1,72 @@
+{
+ "case": "case03",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 45.5,
+ "tool_calls": 13,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "triage_threads",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "Bash",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".exr -1; .ecxr; kb 8; r; ln 00007ff6`1b2b5f97",
+  ".srcpath; lsa pcre2_fuzzer!pcre2_match_8+0x367; dt pcre2_fuzzer!pcre2_real_match_data_8 00000288`ddddb830; dt pcre2_fuzzer!pcre2_real_code_8 00000288`ddda9df0 top_bracket top_backref",
+  "dt pcre2_fuzzer!pcre2_real_match_data_8 00000288`ddddb830",
+  "dt pcre2_fuzzer!pcre2_real_code_8 00000288`ddda9df0",
+  "!heap -p -a 00000288`ddddb880",
+  ".cxr 000000efadd9cac0+0 ; .exr 000000efadd9cac0; dd 000000efadd9cfb0 L4; !address 00000288ddddb880; ub 00007ff61b2b5f97 8",
+  ".srcpath+ D:\\wout\\work\\pcre2-42539342\\src;.lines;.sympath;lsf pcre2_fuzzer!pcre2_match_8",
+  "ls D:/wout/work/pcre2-42539342/src/pcre2_match.c D:/wcases/case03; grep -n \"START_FRAMES_SIZE\\|frame_size\" D:/wout/work/pcre2-42539342/src/pcre2_match.c | head -40",
+  ".srcpath D:\\wout\\work\\pcre2-42539342\\src; u pcre2_fuzzer!pcre2_match_8+0x2c0 pcre2_fuzzer!pcre2_match_8+0x370",
+  "u pcre2_fuzzer!pcre2_match_8+0x2c0 pcre2_fuzzer!pcre2_match_8+0x370"
+ ],
+ "turns": 14,
+ "cost_usd": 0.18539110000000006,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 27943,
+  "cache_read_input_tokens": 248551,
+  "output_tokens": 4872,
+  "output_tokens_details": {
+   "thinking_tokens": 2140
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 27943,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1410,
+    "cache_read_input_tokens": 35372,
+    "cache_creation_input_tokens": 1763,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1763
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a stack buffer overrun in `pcre2_match_8`, caused by a first match frame that is larger than the fixed stack buffer it is placed in. I couldn't read `pcre2_match.c`, because the source path in the PDB doesn't exist on this machine. This is from the disassembly, the dump and the stack frame variables.\n\n- **How it crashed:** the first failure was an access violation inside `memset`, called from `pcre2_match_8+0x367` at `pcre2_match.c:6228`. The destination was `0xefadd9ff80`, and the write ran past the top of the thread stack at `0xefadda0000`. The `/GS` handler then found the stack cookie corrupted and raised the fail-fast `c0000409` (`FAST_FAIL_STACK_COOKIE_CHECK_FAILURE`).\n- **The pattern:** it has 965 capture groups (`top_bracket = 0x3c5`). The subject is `(^)++|(^)++|\u2026`, run with options `0x200d`.\n- **The frame size:** each match frame is `0x88 + top_bracket*16` bytes, which is 15,576 bytes (`0x3cd8`).\n- **The buffer:** the frames live in the local `stack_frames_vector`, which holds 1280 pointers, or `0x2800` (10,240) bytes. The disassembly at `pcre2_match_8+0x2c0` to `+0x370` loads `0x2800` and computes `0x2800 - (0x2800 % frame_size)`. With a frame larger than the buffer, that comes out as 0 usable bytes.\n- **The overrun:** the code still takes the stack buffer as the first frame, then does `memset(frame->ovector, 0xff, \u2026)` on it. That writes about 5 KB past the buffer, over the cookie, the saved registers and the stack top.\n- **Not the cause:** `match_data->oveccount` is only 0x20 and the match context is bogus (`0xffffffff'ffffffff`). The match context value is a symptom of the smashed stack frame, not the cause.\n\nRoot cause: in `pcre2_match_8`, the first match frame (15,576 bytes for a pattern with 965 capture groups) is larger than the 10,240-byte on-stack frame buffer, and the code never checks that before `memset`-ing it. The overrun corrupts the stack and trips the `/GS` cookie check.\n\nFix here: `pcre2_match.c` in `pcre2_match_8`, around line 6228, where the frame vector is set up and the ovector is `memset`. Before using `stack_frames_vector`, check that `frame_size` fits in it (`frame_size <= START_FRAMES_SIZE`). If it doesn't, allocate the frames on the heap through the memctl, sized to at least one frame, and honour the heap limit. Also check that the size arithmetic uses `top_bracket` consistently.",
+ "error": null
+}

@@ -1,0 +1,74 @@
+{
+ "case": "case07",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 45.6,
+ "tool_calls": 14,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "Bash",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "Read",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".lines; .ecxr; kn 12; ln round_trip_fuzzer!LLVMFuzzerTestOneInput+0x362; u round_trip_fuzzer!LLVMFuzzerTestOneInput+0x320 round_trip_fuzzer!LLVMFuzzerTestOneInput+0x368; !heap -p -a 00000293`47bcff5f",
+  "!heap -x 00000293`47ba9290; !heap -p -a 00000293`47ba9290; db 00000293`47ba9290-10 L40",
+  "sed -n 55,125p /d/wout/work/lz4-42513177/ossfuzz/round_trip_fuzzer.c; ls /d/wcases/case07",
+  ".frame 7; dv; !heap -p -a 00000293`47bcff5f; lsa round_trip_fuzzer!LLVMFuzzerTestOneInput+0x362",
+  "!heap -x 00000293`47bcff5f; !heap -p -a 00000293`47bcff40; db 00000293`47bcff40 L40; uf round_trip_fuzzer!LLVMFuzzerTestOneInput",
+  "!heap -x 00000293`47bcff5f; !heap -p -a 00000293`47bcff40; db 00000293`47bcff40 L40",
+  ".srcpath; lsf round_trip_fuzzer.c; ln 00007ff7`c7f6c212",
+  ".srcpath D:\\wout\\work\\lz4-42513177\\ossfuzz; .reload /f; lsa 0x00007ff7c7f6c212",
+  "u round_trip_fuzzer!LLVMFuzzerTestOneInput+0xe0 round_trip_fuzzer!LLVMFuzzerTestOneInput+0x200",
+  "ub 00007ff7`c7f6c212 L12; ? @rsi; ? @r15; ? @r13; ? @r14; ? @r12",
+  "u round_trip_fuzzer!LLVMFuzzerTestOneInput round_trip_fuzzer!LLVMFuzzerTestOneInput+0xe0"
+ ],
+ "turns": 15,
+ "cost_usd": 0.16798310000000002,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 23701,
+  "cache_read_input_tokens": 275031,
+  "output_tokens": 4562,
+  "output_tokens_details": {
+   "thinking_tokens": 1673
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 23701,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1126,
+    "cache_read_input_tokens": 29981,
+    "cache_creation_input_tokens": 2912,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2912
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Quick status: I've traced the crash to the `free()` at `round_trip_fuzzer.c:112`, and I'm confirming it against the disassembly.\n\n**What happened**\n- The process died with `0xc0000374` (heap corruption). The heap manager detected it inside `RtlFreeHeap`, called from `free` at `LLVMFuzzerTestOneInput+0x362`, which is `round_trip_fuzzer.c` line 112.\n- The pointer passed to `free` was `0x0000029347bcff5f`. It is not the start of a heap block. `!heap -x` puts it inside the block whose user address is `0x29347bbff60` (size 0x10020), at offset `0xFFFF`.\n- The prologue of `LLVMFuzzerTestOneInput` shows how that pointer came about:\n  - `r13 = malloc(LZ4_compressBound(size) + 0xFFFF)`\n  - `rsi = r13 + 0xFFFF`, which is the compressed buffer. It is passed to `LZ4_compress_default`, `LZ4_decompress_safe` and the `_usingDict` calls. The `r13 + 0xFBFF` pointers passed to those calls are dictionary/prefix pointers inside the same allocation.\n- At the cleanup, the code runs `free(r15)`, then `free(rsi)`, then `free(r12)`. The `free(rsi)` call is the one that crashed. `rsi` is `r13 + 0xFFFF`, so the code frees an interior pointer. `0x29347bcff5f \u2212 0xFFFF = 0x29347bbff60`, which matches the block start.\n- The decompress calls themselves returned fine, and the data compared equal. LZ4 did not corrupt anything. The harness frees the wrong pointer.\n\nI couldn't open the source file because `D:\\wout\\...` isn't on this machine. This is based on the disassembly, the PDB line info and the heap state.\n\nRoot cause: In `ossfuzz/round_trip_fuzzer.c`, the compressed buffer is `rsi = r13 + 0xFFFF`, a pointer into the middle of the `malloc(compressBound + 0xFFFF)` block `r13`. The cleanup at line 112 calls `free()` on that offset pointer instead of the original allocation, and the heap manager aborts with `0xc0000374`.\n\nFix here: `ossfuzz/round_trip_fuzzer.c` line ~112 (the cleanup after the last `_usingDict` check). Free the original malloc'd base pointer (`free(compressedBase)`, which is `r13`). Do not free the offset pointer (`compressed = compressedBase + 0xFFFF`). Keep the base pointer in its own variable and free that one on every exit path.",
+ "error": null
+}

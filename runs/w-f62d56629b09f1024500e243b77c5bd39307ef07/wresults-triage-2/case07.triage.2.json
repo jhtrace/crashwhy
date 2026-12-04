@@ -1,0 +1,74 @@
+{
+ "case": "case07",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 347.2,
+ "tool_calls": 15,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "triage_threads",
+  "run_cdb_command",
+  "Bash",
+  "run_cdb_command",
+  "run_cdb_command",
+  "Read",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".ecxr; kb 3; .frame 0n15; dv /V; ln 00007ff7c7f6c212; lsa 00007ff7c7f6c212",
+  ".srcpath; lsa round_trip_fuzzer!LLVMFuzzerTestOneInput+0x362; ? 0x0000029347bcff5f - 0x0000029347bcff00; db 0000029347bcff40 L40; !heap -p -a 0000029347bcff5f",
+  "ls D:/wout/work/lz4-42513177/ossfuzz/ D:/wcases/case07; sed -n 60,125p D:/wout/work/lz4-42513177/ossfuzz/round_trip_fuzzer.c",
+  "db 0000029347bcff40 L40",
+  "!heap -p -a 0000029347bcff5f",
+  ".shell -ci \"\" cmd /c \"more +60 D:\\wout\\work\\lz4-42513177\\ossfuzz\\round_trip_fuzzer.c\"",
+  ".shell -i - cmd /c \"more +60 D:\\wout\\work\\lz4-42513177\\ossfuzz\\round_trip_fuzzer.c\"",
+  ".shell cmd /c more +55 D:\\wout\\work\\lz4-42513177\\ossfuzz\\round_trip_fuzzer.c",
+  ".srcpath D:\\wout\\work\\lz4-42513177\\ossfuzz; .lines; .ecxr; .frame 0n15; lsa round_trip_fuzzer!LLVMFuzzerTestOneInput+0x362-0x0,0 ; .frame 0n15",
+  "uf round_trip_fuzzer!LLVMFuzzerTestOneInput"
+ ],
+ "turns": 16,
+ "cost_usd": 0.2496813,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 47204,
+  "cache_read_input_tokens": 237133,
+  "output_tokens": 3710,
+  "output_tokens_details": {
+   "thinking_tokens": 886
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 47204,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1401,
+    "cache_read_input_tokens": 25653,
+    "cache_creation_input_tokens": 30742,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 30742
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The heap check fired because `LLVMFuzzerTestOneInput` freed a pointer that `malloc` never returned.\n\n**Evidence from the dump**\n- The exception is `0xc0000374`. The stack is `RtlFreeHeap`, then `ucrtbase!free_base`, then `round_trip_fuzzer!LLVMFuzzerTestOneInput+0x362` (`round_trip_fuzzer.c:112`).\n- The triage output reports `HEAP_FAILURE_INVALID_ARGUMENT` for block `0x0000029347bcff5f`. That is an odd address, so it can't be a real heap block start.\n- In the disassembly, the function does `r13 = malloc(LZ4_compressBound(size) + 0xFFFF)`. It then sets `rsi = r13 + 0xFFFF` and uses `rsi` as the compressed-data buffer `dst`. The offset leaves 64 KB in front of it as dictionary or prefix space.\n- At `+0x35a` it calls `free(rsi)`, the offset pointer, at `00007ff7c7f6c20c`. The crash is the next free, at `+0x362`.\n- The pointer in `rsi` is the `dst = 0x\u2026bcff5f` that triage lists.\n- `r13` is overwritten with the dictionary buffer (`malloc(0xFFFF)`) around `+0x296`. The original allocation base is no longer held in a variable at cleanup.\n\n**Not verified:** the source isn't on this machine, so this comes from the disassembly and the triage variable list, not from reading line 112. I also didn't confirm which of the two `free` calls near `+0x35a` and `+0x362` the stack's `+0x362` return address belongs to. Both come from the same `rsi` and `r12` cleanup, and `rsi` is the invalid pointer either way.\n\nThe LZ4 library calls themselves look fine. The bug is in the fuzzer harness cleanup.\n\nRoot cause: The harness `ossfuzz/round_trip_fuzzer.c` allocates `dstBuf = malloc(compressBound + 0xFFFF)` and uses `dst = dstBuf + 0xFFFF` for compression. Its cleanup then calls `free(dst)` on the offset pointer (`0x\u2026bcff5f`) instead of the original `malloc` result, so the heap rejects the free and raises `0xc0000374`.\nFix here: In `round_trip_fuzzer.c` near line 112, free the original allocation (`free(dstBuf)`) and keep it in its own variable, because `r13` gets reused for the dictionary buffer. Don't free the `+0xFFFF` pointer.",
+ "error": null
+}

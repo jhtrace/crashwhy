@@ -1,0 +1,61 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 36.0,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".ecxr; r; k 8; .exr -1; ln 00007ff6`1b2b5f97",
+  ".cxr 000000efadd9cac0; r; .exr 000000efadd9cac0+4d0; ub 00007ffa`a060d8f3 L1; u VCRUNTIME140!memset+0x130 L8",
+  ".cxr; ub pcre2_fuzzer!pcre2_match_8+0x367 L14; ln pcre2_fuzzer!pcre2_match_8; lsa pcre2_fuzzer!pcre2_match_8+0x367; dv /V",
+  "u pcre2_fuzzer!pcre2_match_8 pcre2_fuzzer!pcre2_match_8+0x308; .lines; ? 2800/88",
+  "dq 000000efadd9d248 L1; dw poi(000000efadd9d248)+74 L10; r $t0=poi(000000efadd9d248); ? wo(@$t0+78); ? wo(@$t0+7c); ? wo(@$t0+7e); ? wo(@$t0+74); dd @$t0+58 L2"
+ ],
+ "turns": 8,
+ "cost_usd": 0.16669609999999999,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 28582,
+  "cache_read_input_tokens": 177721,
+  "output_tokens": 3456,
+  "output_tokens_details": {
+   "thinking_tokens": 1624
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 28582,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1257,
+    "cache_read_input_tokens": 36729,
+    "cache_creation_input_tokens": 1044,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1044
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a stack buffer overrun inside `pcre2_match_8` (stack-cookie check, `FAST_FAIL_STACK_COOKIE_CHECK_FAILURE`, 0xc0000409). I read this from the dump's disassembly. I did not have source lines.\n\n- **Where it failed:** `memset` wrote past the top of the stack, to the unmapped address `0xefadda0000`. That memset is a call in `pcre2_match_8` at +0x367, with `rdx=0xFF`. The write destination is `[rbp]+0x88`, which sits inside the function's own stack buffer of `0x2800` (10240) bytes.\n- **How big the write was:** the compiled pattern's `top_bracket` (the `+0x78` field of the code struct) is 965. So the function sizes the frame at `0x88 + 965*16`, about `0x3cd8` (15,576) bytes, and memsets the whole frame.\n- **Why it overran:** 15,576 bytes is bigger than the 10,240-byte stack buffer. The code takes `0x2800 - (0x2800 % frame_size)` and never checks that a single frame fits. It then memsets the full frame into the stack buffer anyway. The overrun corrupted the security cookie, then ran off the stack, and the `__GSHandlerCheck` frame reports the failure.\n- **Trigger:** the fuzz input compiled to a pattern with about 965 capture groups. A frame that large does not fit the fixed stack buffer.\n\nRoot cause: `pcre2_match_8` memsets a match frame sized from `top_bracket` (`0x88 + 965*16`, about 15.5 KB) into a fixed 10 KB (`0x2800`) stack buffer without checking that it fits, so it overruns the stack.\n\nFix here: in `pcre2_match_8` (`pcre2_match.c`), at the point where `frame_size` is computed and the initial frame is memset to 0xFF. Fall back to heap-allocating the frames when `frame_size` exceeds the stack buffer (`START_FRAMES_SIZE`), or return an error. Also check that at least one frame fits before using the stack buffer.",
+ "error": null
+}

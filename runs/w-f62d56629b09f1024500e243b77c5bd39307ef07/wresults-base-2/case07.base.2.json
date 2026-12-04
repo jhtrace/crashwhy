@@ -1,0 +1,57 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 21.1,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".sympath+ D:\\wcases\\case07; .reload; .ecxr; ln 00007ff7`c7f6c212; u 00007ff7`c7f6c212-80 00007ff7`c7f6c212; dq 00000293`47bcff5f-0x10 L8; !heap -p -a 00000293`47bcff5f",
+  "u round_trip_fuzzer!LLVMFuzzerTestOneInput round_trip_fuzzer!LLVMFuzzerTestOneInput+0x370",
+  "!heap -p -a 0000029347bcff5f"
+ ],
+ "turns": 6,
+ "cost_usd": 0.1060823,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 19446,
+  "cache_read_input_tokens": 73843,
+  "output_tokens": 2089,
+  "output_tokens_details": {
+   "thinking_tokens": 607
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 19446,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1338,
+    "cache_read_input_tokens": 19129,
+    "cache_creation_input_tokens": 9510,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 9510
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a bad `free()` in the fuzzer harness, not in lz4. It frees a pointer from the middle of a heap block.\n\n**What the dump shows**\n- The exception is `0xc0000374` (heap corruption). It was raised by `RtlFreeHeap` called from `free` in `round_trip_fuzzer!LLVMFuzzerTestOneInput+0x362`. The call is at `0x7ff7c7f6c20c`, and the return address in the stack is `\u2026c212`.\n- The pointer being freed is `0x293 47bcff5f`. It isn't 16-byte aligned, so it can't be the start of an allocation.\n- In the disassembly, the harness does `cBuf = malloc(LZ4_compressBound(n) + 0xFFFF)` and keeps the result in `r13`. It then sets `rsi = r13 + 0xFFFF` (`lea rsi,[r13+0FFFFh]`). That `rsi` is the compressed output buffer for `LZ4_compress_default` and the `*_partial_usingDict` calls.\n- At the end of the function it calls `free(rsi)` at `\u2026c20c`, when it should free the original `r13` pointer. `rsi` is 0xFFFF bytes past the start of the block, so the heap manager aborts.\n- `r13` is overwritten partway through. It is reloaded from `[rsp+90h]`, which holds a different `0xFFFF`-byte allocation. The harness has to keep the original base pointer in its own variable.\n\nI did not find an overrun by an lz4 function. The failure is an invalid free, not a buffer overflow.\n\nI could not confirm this against source, because I only had the disassembly and PDB symbols.\n\nRoot cause: The harness's `LLVMFuzzerTestOneInput` allocates the compressed buffer with extra `0xFFFF` bytes of dictionary headroom. It then frees the offset pointer (`base + 0xFFFF`) instead of the pointer `malloc` returned, which corrupts the heap and aborts.\nFix here: In `LLVMFuzzerTestOneInput` in the round-trip fuzzer source, keep the original `malloc` result in its own variable and `free()` that. Do not free the `+0xFFFF` working pointer, and do not reuse the base variable for the second allocation. No change to lz4 is needed.",
+ "error": null
+}

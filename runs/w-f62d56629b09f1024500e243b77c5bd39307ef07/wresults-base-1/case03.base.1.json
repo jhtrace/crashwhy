@@ -1,0 +1,67 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 54.1,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "Bash",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".exr -1; .ecxr; kb 8; r; ub pcre2_fuzzer!pcre2_match_8+0x367 6; u pcre2_fuzzer!pcre2_match_8+0x367 L3",
+  ".frame /r 5; r; .frame /r 6; ub 00007ff61b2b5f97 8; dv; lsa 00007ff61b2b5f97",
+  "ub 00007ff61b2b5f97 L14; dq 00000288ddd9d660 L10; ln 00007ff61b2b5f97",
+  "dq @rbp L4; .frame 6; ? @rbp; dq 000000efadd9d300 L2; lm m pcre2_fuzzer; .lines; ln 00007ff61b2b5f92; u 00007ff61b2b5c30 L25",
+  ".srcpath; lsa 00007ff61b2b5f92 ; dq 000000efadd9c8d0-60 L14; dq 000000efadd9c8d0+28e0 L2",
+  "ls D:/wout/work/pcre2-42539342/src/pcre2_match.c; ls D:/wcases/case03",
+  "u 00007ff61b2b5cc4 00007ff61b2b5f38",
+  "dw 00000288ddda9df0+78 L6; dd 00000288ddda9df0+58 L2; dq 000000efadd9c9b0 L4; db 000000efadd9d1f0 L10; !address 000000efadd9d200"
+ ],
+ "turns": 11,
+ "cost_usd": 0.2206363,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 34533,
+  "cache_read_input_tokens": 248103,
+  "output_tokens": 5765,
+  "output_tokens_details": {
+   "thinking_tokens": 3329
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 34533,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1590,
+    "cache_read_input_tokens": 40055,
+    "cache_creation_input_tokens": 3671,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3671
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a stack buffer overrun in `pcre2_match_8`. I couldn't read `pcre2_match.c` here, so the code-level reading comes from the disassembly and PDB line info (`pcre2_match.c` around line 6219).\n\n**What happened**\n- The exception is `c0000409`, `FAST_FAIL_STACK_COOKIE_CHECK_FAILURE`. It was raised from `__report_gsfailure`, called by `__GSHandlerCheck` during exception dispatch.\n- The dispatched exception was an access violation inside `VCRUNTIME140!memset` (`vmovdqa [rcx+80h]`). It was called from `pcre2_match_8+0x367`, at `pcre2_match.c` ~6219.\n- The caller's stack beyond that frame reads as `ffffffff`, so `memset(..., 0xFF, ...)` wrote far past its buffer. That is why the stack is garbage and the cookie check failed.\n\n**Why it overran**\n- `pcre2_match_8` keeps a fixed local frame buffer of `0x2800` (10240) bytes at `rbp+0xE0`.\n- The code computes the per-frame size as `top_bracket*16 + 0x88`. Here `top_bracket` is `0x3c5` (965), read from the compiled pattern at `+0x78`. That makes the frame about `0x3cd8` (15576) bytes, which is larger than the whole buffer.\n- It then does `memset(frame + 0x88, 0xFF, top_bracket*16)`, which is 15440 bytes, into that 10240-byte buffer. Nothing checks that one frame fits or switches to a heap allocation. The write runs up the stack, over the cookie and return addresses, until it hits the end of the stack region and faults.\n- In short, a pattern with many capture groups overflows the fixed stack frame buffer in `pcre2_match_8`.\n\nRoot cause: `pcre2_match_8` (`pcre2_match.c` ~6200\u20136219) uses its fixed 10240-byte stack frame buffer without checking that one frame fits. For a pattern with `top_bracket` = 965, the frame is about 15.5 KB, and the `memset` of the ovector (`top_bracket*16` bytes of 0xFF) runs off the buffer. It smashes the stack and the cookie, and the process dies with a GS failure.\n\nFix here: `pcre2_match.c` in `pcre2_match_8`, at the frame-size setup just before the `memset` (~line 6219). Compute `frame_size = offsetof(heapframe, ovector) + top_bracket*2*sizeof(PCRE2_SIZE)`. If it exceeds the stack buffer (`START_FRAMES_SIZE`), allocate the frames on the heap, with an error return if that fails, instead of using the local buffer. Also check why the local buffer is 10240 bytes, since upstream PCRE2 uses 20480.",
+ "error": null
+}

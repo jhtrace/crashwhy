@@ -1,0 +1,61 @@
+{
+ "case": "case06",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 28.2,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".ecxr; .frame 1; dv /t; !heap -p -a 000001e231a47fc0; dt png_struct_def @$t0 width rowbytes pixel_depth row_buf transformations",
+  "dt libpng_read_fuzzer!png_struct_def 000001e231a3faf0 width height rowbytes pixel_depth row_buf transformations interlaced pass iwidth num_rows; !heap -p -a 000001e231a47fc0; ub 00007ff73a77f20f L8",
+  "dt libpng_read_fuzzer!png_struct_def 000001e231a3faf0 color_type bit_depth flags num_trans filler background_gamma_type; dt libpng_read_fuzzer!png_struct_def 000001e231a3faf0 row_info; .frame 2; ln @rip; !heap -p -a 000001e231a47fc0",
+  ".frame 3; dv /t; .lines; ln @rip",
+  "dt libpng_read_fuzzer!PngObjectHandler png_handler; uf libpng_read_fuzzer!LLVMFuzzerTestOneInput"
+ ],
+ "turns": 8,
+ "cost_usd": 0.1673233,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 31874,
+  "cache_read_input_tokens": 118353,
+  "output_tokens": 2796,
+  "output_tokens_details": {
+   "thinking_tokens": 894
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 31874,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1085,
+    "cache_read_input_tokens": 22691,
+    "cache_creation_input_tokens": 18374,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 18374
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The harness allocates its row buffer for the 16-bit gray image. It then adds transforms that make each row twice as big, and libpng writes the bigger row into the small buffer.\n\n**What the dump shows**\n- The crash is an access violation on a write, inside `memcpy` called from `png_combine_row`. That was called from `png_read_row`, which `LLVMFuzzerTestOneInput` called at `libpng_read_fuzzer.cc:177`.\n- The input is a 32\u00d70x2020, 16-bit grayscale PNG with no interlacing.\n- The row buffer holds 0x40 bytes, which is 32 pixels at 16 bits each. The failing write was 0x80 bytes (`row_width` = 0x80, `pixel_depth` = 32), so it ran past the end of the buffer. The fault address was `\u202648000`, a page boundary right after the buffer.\n- The harness asks libpng for the row size right after `png_read_info`, at line 139. It passes that size to `png_malloc` for the row buffer.\n- Later, at lines 167\u2013170, it calls `png_set_gray_to_rgb`, `png_set_expand`, `png_set_scale_16` and `png_set_add_alpha(0xFFFF, PNG_FILLER_AFTER)`. Together these turn a 16-bit gray row into an 8-bit RGBA row, 4 bytes per pixel.\n- It then calls `png_start_read_image` and `png_read_row` without calling `png_read_update_info`. libpng therefore never recomputes `rowbytes` for the transformed output, and the buffer stays at 0x40 bytes.\n\nRoot cause: In `libpng_read_fuzzer.cc`, the harness sizes the row buffer from `png_get_rowbytes` (line 139) before it applies the transforms (lines 167\u2013170). It never calls `png_read_update_info` afterwards, so the 0x40-byte buffer receives 0x80-byte rows and `png_read_row` overruns it.\n\nFix here: `libpng_read_fuzzer.cc`, lines 139\u2013173. Call the `png_set_*` transforms first, then `png_read_update_info(png_ptr, info_ptr)`, then `png_get_rowbytes` and `png_malloc` for the row buffer, and only then `png_start_read_image` and `png_read_row`. This is a harness bug rather than a libpng library bug. libpng's `png_combine_row` did what it was told, so I didn't find a defect in the library itself.",
+ "error": null
+}

@@ -1,0 +1,57 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 27.5,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".ecxr; .frame 1; dv /t; ?? png_ptr->width; ?? png_ptr->row_buf; ?? png_ptr->rowbytes; ?? png_ptr->pixel_depth; ?? png_ptr->transformations; ?? png_ptr->info_rowbytes; !heap -p -a @rcx",
+  ".frame 3; dv /t; ?? png_ptr->pixel_depth; ?? png_ptr->color_type; ?? png_ptr->bit_depth; ?? png_ptr->usr_bit_depth; ?? png_ptr->usr_channels; !heap -p -a 000001e231a47fc0",
+  ".frame 3; ?? png_handler; !heap -p -a 000001e231a47fc0; lsa libpng_read_fuzzer!LLVMFuzzerTestOneInput+0x3b0"
+ ],
+ "turns": 6,
+ "cost_usd": 0.084121,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 12577,
+  "cache_read_input_tokens": 96050,
+  "output_tokens": 2418,
+  "output_tokens_details": {
+   "thinking_tokens": 784
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 12577,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1034,
+    "cache_read_input_tokens": 21211,
+    "cache_creation_input_tokens": 557,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 557
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow in the fuzzer harness. libpng itself is behaving correctly.\n\n**What the dump shows**\n- The access violation is a write in `memcpy`, called from `png_combine_row+0x531`. That was called from `png_read_row`, which `LLVMFuzzerTestOneInput+0x3b0` called.\n- The destination is `png_handler.row_ptr` (`0x1e231a47fc0`). Its buffer ends exactly at the page boundary `0x1e231a48000`, which is the usual layout under Application Verifier page heap. The copy needed 0x80 bytes, so it ran off the end of the buffer.\n- The test image is 16-bit grayscale (`color_type` 0, `bit_depth` 16) with `width` 0x20. That makes a raw row 0x20 \u00d7 2 = 0x40 (64) bytes, which is the size the row buffer was allocated at.\n- When `png_read_row` ran, `png_ptr->pixel_depth` was 0x20 (32 bits per pixel), so `row_width` was 0x80 (128) bytes, twice the buffer size. `png_ptr->transformations` is 0x700d000, which means libpng was applying output transformations that widen each pixel.\n- `png_ptr->info_rowbytes` is 0. That suggests the row size was never refreshed after the transforms were set up.\n\n**Why it happened**\nThe harness sized `row_ptr` from the image header (or from `png_get_rowbytes`) before the transformations were finalized. It then called `png_read_row` without calling `png_read_update_info` first. libpng wrote the transformed 128-byte row into a 64-byte buffer.\n\nRoot cause: The harness allocated `row_ptr` for the untransformed row size (64 bytes: 16-bit gray, width 32). Output transforms had widened the row to 32 bits per pixel (128 bytes) by the time `png_read_row` ran. `png_combine_row` then wrote 64 bytes past the end of the buffer.\n\nFix here: In `LLVMFuzzerTestOneInput` in `libpng_read_fuzzer.cc`, set all the `png_set_*` transforms first. Then call `png_read_update_info(png_ptr, info_ptr)`. Only after that, allocate `row_ptr` with `png_get_rowbytes(png_ptr, info_ptr)`. The `row_ptr` allocation is the line to change.",
+ "error": null
+}

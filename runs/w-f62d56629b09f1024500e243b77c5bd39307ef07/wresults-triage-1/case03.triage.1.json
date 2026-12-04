@@ -1,0 +1,63 @@
+{
+ "case": "case03",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 30.2,
+ "tool_calls": 9,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "ToolSearch",
+  "triage_threads",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".ecxr; dv /V; ? 0n1280*8; lsa pcre2_fuzzer!pcre2_match_8+0x367",
+  ".srcpath D:\\wout\\work\\pcre2-42539342\\src; .lines; ln pcre2_fuzzer!pcre2_match_8+0x367; !for_each_module \"lmvm @#ModuleName\" ; dt pcre2_fuzzer!heapframe",
+  ".srcpath; ln 00007ff61b2b5f97; ub 00007ff61b2b5f97 L25",
+  "ln 00007ff61b2b5f97",
+  "ub 00007ff61b2b5f97 L22"
+ ],
+ "turns": 10,
+ "cost_usd": 0.126033,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 20713,
+  "cache_read_input_tokens": 168810,
+  "output_tokens": 2626,
+  "output_tokens_details": {
+   "thinking_tokens": 723
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 20713,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1396,
+    "cache_read_input_tokens": 28212,
+    "cache_creation_input_tokens": 1694,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1694
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a stack buffer overrun in `pcre2_match_8`. The `/GS` cookie check caught it and stopped the process (fail-fast, `c0000409`).\n\n- **Stack buffer:** `pcre2_match_8` keeps its first match frames in a fixed on-stack array. In the dump that array is `stack_frames_vector`, 0x2800 (10240) bytes.\n- **Frame size:** The pattern is `(^)++|(^)++|\u2026`, repeated many times. This makes the compiled pattern's bracket count large, so each match frame is large. The debugger shows `frame_size = 0x3cd8` (15576 bytes), which is bigger than the whole 10240-byte array.\n- **Missing check:** The disassembly just before the crash does the following:\n  - It loads `mov ecx,2800h` and computes the remainder of 0x2800 divided by the frame size.\n  - It then calls `memset(frames + 0x88, 0xFF, \u2026)` on the first frame, using the stack array as the frame storage.\n  - It never compares the frame size to the 0x2800-byte array. A frame that doesn't fit should go to a heap allocation instead.\n- **Overrun:** The `memset` runs past the end of the stack array. It overwrites the `/GS` cookie and the stack around it. The function's exception handler (`__GSHandlerCheck`) then detects the bad cookie and aborts.\n\nI could not read the PCRE2 source because `D:\\wout\\work\\pcre2-42539342\\src` is not on this machine. I did not check the exact line in `pcre2_match.c`. The reading above comes from the locals and the disassembly. The debugger shows `pcre2_match.c:6228`, and I'd start there.\n\nRoot cause: `pcre2_match_8` in `pcre2_match.c` (near line 6228) uses its fixed 10240-byte on-stack frame array without checking that one match frame fits. For the `(^)++|\u2026` pattern a frame is 15576 bytes. The initial `memset` of the first frame writes past the array and corrupts the stack cookie.\n\nFix here: `pcre2_match.c`, in `pcre2_match_8` where `frame_size` is computed and the stack array is first used (near line 6228). Before using `stack_frames_vector`, check whether `frame_size` exceeds the array size, or whether the array holds zero whole frames. If it does, allocate the frames on the heap through the match context's memory functions, and free them on exit. That is what upstream PCRE2 does. Also check that your build still has this check.",
+ "error": null
+}

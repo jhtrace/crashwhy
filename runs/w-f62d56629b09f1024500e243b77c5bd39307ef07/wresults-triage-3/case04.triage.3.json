@@ -1,0 +1,57 @@
+{
+ "case": "case04",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 24.2,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".ecxr; u polygonToCellsExperimental polygonToCellsExperimental+0x110; dv /V; !heap -p -a 0000027fed46dfe0",
+  ".frame 1; dv /V; ub fuzzerPolygonToCellsExperimental!LLVMFuzzerTestOneInput+0x13a",
+  ".frame 1; dv; ?? esi; ?? edi; r rsi,rdi; .ecxr; dt iter; dx -r1 *(IterCellsPolygon*)(@rbp-0x80)"
+ ],
+ "turns": 6,
+ "cost_usd": 0.0884547,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 14769,
+  "cache_read_input_tokens": 78447,
+  "output_tokens": 2151,
+  "output_tokens_details": {
+   "thinking_tokens": 726
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 14769,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1024,
+    "cache_read_input_tokens": 23192,
+    "cache_creation_input_tokens": 769,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 769
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow: `polygonToCellsExperimental` wrote one cell past the end of the output array.\n\n**Evidence**\n- The exception is an access violation on a write at `polyfill.c:720` (`polygonToCellsExperimental+0xe0`): `mov [r14+rbx*8], rcx`.\n- `r14` is `out` (0x27fed46dfe0) and `rbx` is the loop index `i`, which is 4. The write address is 0x27fed46e000, which is the end of the buffer. The process has Application Verifier page heap enabled, so the page after the block is inaccessible and the write faults.\n- The caller, `LLVMFuzzerTestOneInput` (via the inlined `run`), allocated the buffer with `calloc(sz, 8)`, and `sz` is 3. That is 24 bytes, which page heap rounds up to 32. Indexes 0\u20133 fit, and the write at index 4 faulted.\n- The value being written is `0x080c1fffffffffff`, a valid resolution-0 cell. The polygon expands to at least five cells, but the size estimate said 3. I did not recover the exact `res` and `flags` the fuzzer used, so this rests on the cell value and the sizes above.\n\n**Why:** `polygonToCellsExperimental` fills `out` without checking against the allocated size. The size estimate it relies on (`maxPolygonToCellsSizeExperimental`) is lower than the number of cells the iterator actually produces for this input.\n\nRoot cause: `maxPolygonToCellsSizeExperimental` underestimates the cell count for this polygon (3 against at least 5 produced at low resolution), and the loop in `polygonToCellsExperimental` (`polyfill.c:720`) writes `out[i]` with no bounds check, so it overruns the `calloc(3, 8)` buffer.\nFix here: `src/h3lib/lib/polyfill.c`. Make the size estimate in `maxPolygonToCellsSizeExperimental` an upper bound that also covers the low-resolution and base-cell case. You could also pass the capacity to the `out[i] = ...` loop in `polygonToCellsExperimental` and stop with an error when it is reached.",
+ "error": null
+}

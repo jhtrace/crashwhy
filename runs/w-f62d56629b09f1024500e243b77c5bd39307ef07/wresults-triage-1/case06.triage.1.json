@@ -1,0 +1,65 @@
+{
+ "case": "case06",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 27.6,
+ "tool_calls": 9,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".ecxr; dv /t; !heap -p -a 000001e231a47fc0; dt png_struct @$t0; ?? 0",
+  ".frame 2; dv /t; .frame 1; dv /t",
+  "dt png_struct 000001e231a3faf0 width height rowbytes usr_width info_rowbytes pixel_depth bit_depth color_type channels transformations interlaced pass row_number flags row_buf big_row_buf; !heap -p -a 000001e231a47fc0; ln 00007ff73a7a5640; ub 00007ff73a7a5640 20",
+  "dt png_struct 000001e231a3faf0 width rowbytes usr_width info_rowbytes pixel_depth bit_depth color_type channels transformations interlaced pass row_number; !heap -p -a 000001e231a47fc0; ub 00007ff73a7a5640 20",
+  "dt png_struct 000001e231a3faf0 width rowbytes usr_width pixel_depth bit_depth color_type interlaced pass",
+  "!heap -p -a 000001e231a47fc0",
+  "dt png_struct 000001e231a3faf0 transformations flags usr_bit_depth usr_channels channels transformed_pixel_depth maximum_pixel_depth filler; .frame 2; dt row_info; uf libpng_read_fuzzer!LLVMFuzzerTestOneInput"
+ ],
+ "turns": 10,
+ "cost_usd": 0.16777219999999998,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 31113,
+  "cache_read_input_tokens": 153542,
+  "output_tokens": 2793,
+  "output_tokens_details": {
+   "thinking_tokens": 632
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 31113,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1034,
+    "cache_read_input_tokens": 25247,
+    "cache_creation_input_tokens": 15059,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 15059
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow in the fuzzer harness, not in libpng's own logic.\n\n**What happened**\n- `memcpy` faulted writing to `0x1e231a48000`. That is the page boundary just past the 0x40-byte row buffer at `0x1e231a47fc0`.\n- The stack is `png_read_row` \u2192 `png_combine_row` \u2192 `memcpy`. `png_combine_row` was copying a row of `row_width` 0x80 bytes (32 pixels \u00d7 32 bits).\n- The image is 32 pixels wide, 16-bit grayscale (color_type 0, bit_depth 16). `png_ptr->rowbytes` is 0x40.\n- libpng's `row_info` shows the transformed row format: 4 channels, 8-bit, rowbytes 0x80.\n- The buffer is sized for the untransformed 16-bit gray row (0x40 bytes), but libpng writes the transformed RGBA row (0x80 bytes). That overruns the buffer by 0x40 bytes.\n\n**Why the sizes differ**\nIn `LLVMFuzzerTestOneInput`, the order of calls is:\n1. `png_read_info`\n2. `png_get_rowbytes`\n3. `png_malloc(rowbytes)`, which allocates 0x40 bytes\n4. `png_set_gray_to_rgb`, `png_set_expand`, `png_set_scale_16`, `png_set_add_alpha(0xFFFF, PNG_FILLER_AFTER)` and `png_set_interlace_handling`\n5. `png_start_read_image`\n6. `png_read_row` into the 0x40-byte buffer\n\nThe transforms change the output format to 8-bit RGBA, which is 4 bytes per pixel. `png_read_update_info` is never called after the transforms, and the row size was read before them.\n\nRoot cause: The harness sized its row buffer with `png_get_rowbytes` before it set the transforms (gray\u2192RGB, add alpha, scale 16\u21928). It never called `png_read_update_info`. The buffer was 0x40 bytes, and `png_read_row` wrote 0x80-byte RGBA rows into it.\n\nFix here: In `LLVMFuzzerTestOneInput` in the harness, set all the `png_set_*` transforms first. Then call `png_read_update_info(png_ptr, info_ptr)`. Only after that call `png_get_rowbytes` and `png_malloc` the row buffer, and then run the `png_read_row` loop.",
+ "error": null
+}

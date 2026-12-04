@@ -1,0 +1,59 @@
+{
+ "case": "case04",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 36.4,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".lines; .ecxr; ln 00007ff6ada9d700; uf fuzzerPolygonToCellsExperimental!polygonToCellsExperimental; dv /V",
+  ".frame 1; dv /V; !heap -p -a 0000027fed46dfe0; uf fuzzerPolygonToCellsExperimental!LLVMFuzzerTestOneInput",
+  ".frame 0; dx -r2 iter; .frame 1; dd @rsp+20 L8; uf fuzzerPolygonToCellsExperimental!maxPolygonToCellsSizeExperimental",
+  "dq 0000027fed46dfe0 L4; dx -r3 *(GeoPolygon*)0xd8265efbf0; dx -r1 ((BBox*)0x27fed46ff20)[0]; dd 000000d8265efab0 L20"
+ ],
+ "turns": 7,
+ "cost_usd": 0.18046050000000002,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 31871,
+  "cache_read_input_tokens": 151545,
+  "output_tokens": 3779,
+  "output_tokens_details": {
+   "thinking_tokens": 1750
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 31871,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1499,
+    "cache_read_input_tokens": 39224,
+    "cache_creation_input_tokens": 1840,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1840
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow in H3's `polygonToCellsExperimental`. The output buffer is sized by `maxPolygonToCellsSizeExperimental`, and the fill loop writes more cells than that estimate allows.\n\n**What the dump shows**\n- It's an access violation on a write, at `polyfill.c:720` in `polygonToCellsExperimental`. The instruction is `out[i++] = iter.cell`, with `i = 4` and `out = 0x27fed46dfe0`.\n- The address it hit, `0x27fed46e000`, is the page right after the buffer. Application Verifier page heap put the buffer at the very end of a page, so the first out-of-bounds write faults at once.\n- The caller is `LLVMFuzzerTestOneInput` (`fuzzerPolygonToCellsExperimental.c:97`). It calls `maxPolygonToCellsSizeExperimental` and gets `sz = 3`. The `sz < 3D0900h` check passes, so it calls `calloc(sz, 8)`, which is 24 bytes. It then calls `polygonToCellsExperimental` with that buffer.\n- The fill loop has already stored 4 cells (`0x08075fff\u2026`, `0x08083fff\u2026`, `0x08099fff\u2026`, `0x080adfff\u2026`). It is now trying to store a 5th, `0x080c1fffffffffff`, so the iterator produces at least 5 cells against an estimate of 3.\n- The input is a degenerate polygon:\n  - The outer loop has 1 vertex at (0,0).\n  - It has 6 holes with 1 vertex each. At least one hole has a garbage longitude of about -2e304.\n  - The resolution is 0 and the flags are 2 (overlapping containment).\n- The fill loop at `polyfill.c:713-720` has no bounds check against the buffer size.\n\n**Root cause: the size estimate undercounts for this input.** `maxPolygonToCellsSizeExperimental` (`polyfill.c:743-790`) sums `cellToChildrenSize` over the compact cells. That gave 3, but `polygonToCellsExperimental` iterates more res-0 cells for this degenerate polygon with overlapping containment. I couldn't pin down exactly which step adds the extra cells. The mismatch between the two is clear from the dump.\n\nRoot cause: `maxPolygonToCellsSizeExperimental` returns 3 for a degenerate polygon (1-vertex loop, 6 one-vertex holes with out-of-range coordinates, res 0, overlapping flag), but `polygonToCellsExperimental` emits at least 5 cells. The unchecked `out[i++]` at `polyfill.c:720` then writes past the 24-byte buffer.\n\nFix here: `src/h3lib/lib/polyfill.c`.\n- Make `maxPolygonToCellsSizeExperimental` (lines 743-790) a true upper bound for the cells the iterator can emit, including the overlapping-flag and degenerate-polygon cases.\n- Also reject or sanitize invalid polygons up front, such as loops with fewer than 3 vertices and non-finite or out-of-range coordinates.\n- As a safety net, check `i` against the buffer size in the fill loop at lines 713-720.",
+ "error": null
+}

@@ -1,0 +1,59 @@
+{
+ "case": "case04",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 24.4,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".ecxr; u polygonToCellsExperimental polygonToCellsExperimental+0x100; ln @r14; !heap -p -a @r14; dv /V; .frame 1; dv /V",
+  ".frame 1; lsa; ? @@c++(sz); !heap -p -a 0x0000027fed46dfe0; dx -r1 iter",
+  "!heap -p -a 0x0000027fed46dfe0",
+  ".frame 2; dv /V; ub fuzzerPolygonToCellsExperimental!LLVMFuzzerTestOneInput+0x13a L25"
+ ],
+ "turns": 7,
+ "cost_usd": 0.0968147,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 15946,
+  "cache_read_input_tokens": 100427,
+  "output_tokens": 2296,
+  "output_tokens_details": {
+   "thinking_tokens": 658
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15946,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1169,
+    "cache_read_input_tokens": 22861,
+    "cache_creation_input_tokens": 2276,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2276
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow in H3's experimental polygon fill. The output buffer was sized from an estimate that came out too small.\n\n**What the dump shows**\n- The crash is an access violation on a write, at `polygonToCellsExperimental+0xe0`. The source line is `polyfill.c:720`, which is the loop that stores each cell the iterator produces into `out[i]`.\n- At the fault, `i = 4` and `out = 0x27fed46dfe0`. The write target `out + 4*8 = 0x27fed46e000` is exactly the page-heap guard page, so the fifth cell went past the end of the allocation.\n- In `LLVMFuzzerTestOneInput`, the harness calls `maxPolygonToCellsSizeExperimental(...)` with `flags = 2`. The frame 1 local `sz` is 3. The harness checks the estimate is under 4,000,000, then runs `calloc(sz, 8)` and `polygonToCellsExperimental(..., out)`.\n- Page heap rounded the 24-byte buffer up to 32 bytes, so four cells fit. The iterator tried to emit a fifth, so the real number of cells was at least 5 against an estimate of 3.\n- The loop at `polyfill.c:720` has no bounds check against the allocated size, so it writes whatever the iterator yields.\n\n**Caveats**\n- I didn't recover the fuzz input, so I haven't confirmed which polygon shape triggers the undercount. The `flags = 2` case is the likely path.\n- `!heap -p -a` returned nothing for the buffer, so the buffer size comes from the `calloc` call and the page-heap boundary, not a heap query.\n- The debugger output suggested running a `triage_threads` step. I don't have that tool and didn't use it.\n\nRoot cause: `maxPolygonToCellsSizeExperimental` returned 3 for this polygon with `flags = 2`. The experimental polyfill iterator then produced at least 5 cells and wrote them into the 3-element buffer, which overran the heap block.\n\nFix here: Fix the size estimate in `maxPolygonToCellsSizeExperimental` in `src/h3lib/lib/polyfill.c` so it is a true upper bound for this flag mode. Also add a capacity check in the write loop at `polyfill.c:720`, so the output can never exceed the size the caller allocated.",
+ "error": null
+}

@@ -1,0 +1,66 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 35.5,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "Bash",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "Read",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".lines; ub round_trip_fuzzer!LLVMFuzzerTestOneInput+0x362 L1; uf round_trip_fuzzer!LLVMFuzzerTestOneInput; !heap -p -a 00000293`47bcff5f",
+  "ls D:/wcases/case07",
+  "!heap -p -a 0x29347bcff5f; .frame /c 0n15; u round_trip_fuzzer!LLVMFuzzerTestOneInput+0x2f0 L40",
+  "lsa round_trip_fuzzer!LLVMFuzzerTestOneInput+0x362; u round_trip_fuzzer!LLVMFuzzerTestOneInput+0x60 L40",
+  "!heap -x 0x29347bcff5f; dd 0x29347bcff40 L10; !heap -a 0x29347bb0000 -h 0 ",
+  ".srcpath; .lines -e; ln round_trip_fuzzer!LLVMFuzzerTestOneInput+0x362; ln round_trip_fuzzer!LLVMFuzzerTestOneInput+0x2f0; u round_trip_fuzzer!LLVMFuzzerTestOneInput+0x30 L8",
+  "u round_trip_fuzzer!LLVMFuzzerTestOneInput+0x20 L10; ln round_trip_fuzzer!LLVMFuzzerTestOneInput+0x362; !heap -p -a 0x29347bbff60"
+ ],
+ "turns": 11,
+ "cost_usd": 0.16147650000000002,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 27307,
+  "cache_read_input_tokens": 165425,
+  "output_tokens": 3567,
+  "output_tokens_details": {
+   "thinking_tokens": 1292
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 27307,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1113,
+    "cache_read_input_tokens": 35130,
+    "cache_creation_input_tokens": 1370,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1370
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap-corruption abort (0xc0000374) in the fuzzer harness, not in the lz4 library code. The harness frees a pointer that is 0xFFFF bytes past the start of its allocation.\n\n**Evidence**\n- The stack is `ntdll!RtlFreeHeap`, then `ucrtbase!free_base`, then `round_trip_fuzzer!LLVMFuzzerTestOneInput+0x362` (`ossfuzz\\round_trip_fuzzer.c`, around line 112). The heap manager rejected the `free()` argument and raised the fast-fail.\n- The pointer passed to `free` is `0x29347bcff5f`. It is not 16-byte aligned, so it can't be a `malloc` return value.\n- `!heap -x` puts that address inside the busy block at `0x29347bbff60`, which is 0x1000f bytes long. The pointer is exactly base + 0xFFFF, which is the last 16 bytes of that block.\n- The disassembly at the top of `LLVMFuzzerTestOneInput` shows how it got there. It computes `bound = LZ4_compressBound(...)`, calls `malloc(bound + 0xFFFF)` and keeps the result in r13. It then sets `rsi = r13 + 0xFFFF` and uses that as the compressed-data buffer, so the 64 KB in front can serve as dictionary or prefix space.\n- The cleanup path calls `free(rsi)`, the offset pointer, instead of `free(r13)`, the pointer `malloc` returned. The call just before the crash frees the `LZ4_decompress_safe_partial_usingDict` output buffer in r15, which is fine. The `free(rsi)` right after it is the one that aborts.\n\nI couldn't open the source file with my tools. This reading comes from the disassembly plus the line info in the PDB.\n\nRoot cause: `LLVMFuzzerTestOneInput` allocates `compressed = malloc(bound + 0xFFFF)` and then works with `compressed + 0xFFFF`. On cleanup it calls `free()` on the offset pointer, which is not the start of the heap block, so the heap detects a bad free and aborts with c0000374.\nFix here: `ossfuzz/round_trip_fuzzer.c` in the cleanup, around line 112 and every other exit path that frees the offset pointer. Keep the original `malloc` pointer in its own variable and `free` that one, not `compressed + 0xFFFF`.",
+ "error": null
+}

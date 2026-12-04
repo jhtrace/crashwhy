@@ -1,0 +1,77 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 38.6,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_in_background",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "PowerShell",
+  "run_cdb_command",
+  "run_cdb_command",
+  "Read",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".lines; .srcpath; ln round_trip_fuzzer!LLVMFuzzerTestOneInput+0x362; uf round_trip_fuzzer!LLVMFuzzerTestOneInput; !heap -p -a 00000293`47bcff5f",
+  ".srcpath D:\\wcases\\case07",
+  "uf round_trip_fuzzer!LLVMFuzzerTestOneInput",
+  "!heap -p -a 0000029347bcff5f",
+  "Get-ChildItem D:\\wcases\\case07 -Recurse | Select FullName,Length",
+  ".shell -ci \"dir /s /b D:\\wcases\\case07\" findstr /v /c:\"zzzz\"",
+  "ln 00007ff7c7f6c212",
+  ".shell -ci \"type D:\\wout\\work\\lz4-42513177\\ossfuzz\\round_trip_fuzzer.c\" findstr /n \".\"",
+  "!heap -x 0000029347bcff5f",
+  "u 00007ff7c7f6c212-0x90 00007ff7c7f6c218",
+  "lsa 00007ff7c7f6c212",
+  ".frame /c 10; r; dv; db 0000029347bcff40 L50"
+ ],
+ "turns": 17,
+ "cost_usd": 0.12456380000000002,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 16384,
+  "cache_read_input_tokens": 199998,
+  "output_tokens": 3898,
+  "output_tokens_details": {
+   "thinking_tokens": 1218
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 16384,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1436,
+    "cache_read_input_tokens": 23708,
+    "cache_creation_input_tokens": 1867,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1867
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap-corruption abort (0xc0000374). The program called `free()` on a pointer into the middle of a heap block, not on the pointer `malloc` returned.\n\n**Evidence from the dump**\n- The failing stack is `ucrtbase!free_base`, then `ntdll!RtlFreeHeap`, then `RtlpLogHeapFailure`, then the fatal heap error. The caller is `round_trip_fuzzer!LLVMFuzzerTestOneInput+0x362`, at `ossfuzz\\round_trip_fuzzer.c` line 112.\n- The pointer passed to `free` is `0x00000293'47bcff5f`. It is not the start of a heap allocation.\n- `!heap -x` puts that address inside the busy block whose user pointer is `0x293'47bbff60`. That block is `0x10020` bytes including its header.\n- The offset from the block start is `0x47bcff5f \u2212 0x47bbff60 = 0xFFFF`, which is 65535.\n- In the same frame, the local `dstSize` is 1 and `dst` is `0x293'47bcff5f`. So `dst` is the buffer base plus `0x10000 \u2212 dstSize`. That puts the 1-byte output at the very end of a 64 KiB region.\n- The heap manager sees a pointer with no valid heap-entry header in front of it and aborts.\n- The `free(dst)` call that crashes comes right after the matching `free` of the other buffers. The `LZ4_decompress_safe_partial_usingDict` round trip itself succeeded: the `memcmp` and size checks passed.\n\n**Limit of this analysis:** I couldn't open the `.c` file, because the file tools were unavailable and the `.shell` read returned nothing. The line numbers come from the PDB, and the explanation comes from the registers, locals and disassembly. I haven't checked it against the source text.\n\nRoot cause: In `round_trip_fuzzer.c`, the test harness (our fuzz code, not the lz4 library) moves its output pointer `dst` to the end of a 64 KiB buffer, `base + 0x10000 \u2212 dstSize`. It then calls `free(dst)` on that moved pointer at line 112. This frees an interior pointer and corrupts the heap. The lz4 decompression call itself behaved correctly.\n\nFix here: `ossfuzz\\round_trip_fuzzer.c`, around line 112. Keep the original `malloc` pointer in a separate variable, such as `dstBase`, and call `free(dstBase)` instead of `free(dst)`. Also check any other cleanup path that frees an offset pointer, such as `dstPlusLargePrefix` or `dstPlusSmallPrefix`.",
+ "error": null
+}

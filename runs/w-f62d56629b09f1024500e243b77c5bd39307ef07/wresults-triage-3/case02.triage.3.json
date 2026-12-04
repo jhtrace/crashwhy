@@ -1,0 +1,79 @@
+{
+ "case": "case02",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 103.9,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "triage_threads",
+  "run_cdb_command",
+  "run_cdb_command",
+  "Bash",
+  "run_cdb_command",
+  "Read",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "db 197f7e93560 L60; dt cmsIT8_load_fuzzer!_OwnedMem 197f7e41e30; dt cmsIT8_load_fuzzer!_OwnedMem 197f7e41f70; .srcpath; lsa cmsIT8_load_fuzzer!cmsIT8LoadFromMem",
+  "db 197f7e93500 L60; !heap -x 197f7e93580; !heap -p -a 197f7e93560",
+  "ls D:/wout/work/lcms-42534463/src/cmscgats.c D:/wcases/case02",
+  "!heap -x 197f7e93500; s -b 197f7e90000 L5000 62 61 61 61; dt cmsIT8_load_fuzzer!struct_it8 197f7e4ff60 id sy ValidKeywords; ? 197f7e4ff60",
+  ".srcpath D:\\wout\\work\\lcms-42534463\\src; .lines -e; dt cmsIT8_load_fuzzer!struct_it8 197f7e4ff60 -r1 Source ch str* ; x cmsIT8_load_fuzzer!*String*; x cmsIT8_load_fuzzer!*Alloc*",
+  "db 197f7e93300 L100; !heap -a 197f7e20000 -h 2>&1 | select -first 0",
+  "db 197f7e46110 L100; da 197f7e472b8; dt cmsIT8_load_fuzzer!struct_it8 197f7e4ff60 Source Allocator.Block* TablesCount nTable",
+  "dt cmsIT8_load_fuzzer!struct_it8 197f7e4ff60 MemoryBlock; db 197f7e46110+1080 L20; db 197f7e924d0 L40",
+  "uf cmsIT8_load_fuzzer!cmsIT8LoadFromMem",
+  "db 197f7e9d540 L80; dt cmsIT8_load_fuzzer!struct_it8 197f7e4ff60 Allocator; dt cmsIT8_load_fuzzer!struct_it8 197f7e4ff60 TablesCount Tab",
+  "uf cmsIT8_load_fuzzer!_cmsMalloc; uf cmsIT8_load_fuzzer!_cmsMallocDefaultFn",
+  "!heap -i 197f7e924f0; !heap -i 197f7e46110",
+  "!heap -i 197f7e924e0 -h 197f7e20000; !heap -i 197f7e93580 -h 197f7e20000"
+ ],
+ "turns": 18,
+ "cost_usd": 0.2855978,
+ "usage": {
+  "input_tokens": 34,
+  "cache_creation_input_tokens": 32389,
+  "cache_read_input_tokens": 397338,
+  "output_tokens": 11624,
+  "output_tokens_details": {
+   "thinking_tokens": 8190
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 32389,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1400,
+    "cache_read_input_tokens": 40848,
+    "cache_creation_input_tokens": 733,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 733
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The heap detected corruption while `cmsIT8LoadFromMem` was freeing its memory, and the damage came from an earlier write past the end of a buffer. I'm confident about where the overrun landed, but I couldn't confirm why the buffer was too small.\n\n**Crash:** the process died with `0xc0000374` (heap corruption). The call chain was `cmsIT8LoadFromMem` (cmscgats.c:2545) \u2192 `cmsIT8Free` (cmscgats.c:1164) \u2192 `_cmsFree` (cmserr.c:299) \u2192 `free` \u2192 `RtlFreeHeap`. This free runs on the error path, after `ParseIT8` failed. The parser state was `SSYNERROR`.\n\n**Evidence:**\n- `cmsIT8Free` was freeing the 0xA000-byte sub-allocator block at `0x197f7e93590`. Its 16-byte heap header at `\u202693580` had been overwritten, so the heap's checks failed.\n- The block just before it is `it8->MemoryBlock` at `\u2026924f0`. That is the copy of the input made in `cmsIT8LoadFromMem`: `_cmsMalloc(len+1)`, `strncpy(..., len)`, then `MemoryBlock[len] = 0`.\n- The usable space between `MemoryBlock` and that header is only 0x1090 bytes, but the input is 0x1094 bytes.\n- The bytes now sitting in the header are `61 a2 41 6f 00`. The first four are the last four bytes of the input (`\u202661 a2 41 6f`), and the `00` is the terminator written at `MemoryBlock[len]`.\n- That is a 5-byte spill past the end of `MemoryBlock`. The copy of the 4,244-byte input overran its buffer and trashed the neighbouring block's header.\n\n**What I couldn't resolve:** the disassembly shows the allocation as `len+1` (0x1095), which should fit. I don't know why the heap block is smaller. I couldn't read the source, because `D:\\wout\\work\\lcms-42534463\\src` isn't on this machine, so I worked from the disassembly alone. Enabling page heap (`gflags /p /enable cmsIT8_load_fuzzer.exe /full`) and re-running the same input would stop at the bad write.\n\nRoot cause: `cmsIT8LoadFromMem` copied the 0x1094-byte input into `it8->MemoryBlock` and wrote its terminator past the end of the allocation. That overwrote the next heap block's header (the `Allocator.Block` header), and `cmsIT8Free` hit the corruption when it freed that block.\n\nFix here: `cmsIT8LoadFromMem` in `src/cmscgats.c` (about lines 2530\u20132545). Check the `_cmsMalloc(len + 1)`, `strncpy` and `MemoryBlock[len] = 0` sequence so the buffer is always larger than the copied length plus the terminator. Also check the `len` passed in from `LLVMFuzzerTestOneInput`, and check that `_cmsMalloc` isn't returning a smaller block than requested.",
+ "error": null
+}

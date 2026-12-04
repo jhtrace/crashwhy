@@ -1,0 +1,61 @@
+{
+ "case": "case04",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 28.6,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".ecxr; ub @rip L12; u @rip L8; ln 0x27fed46dfe0; !heap -p -a 0x27fed46dfe0; dv; .lines; k 3",
+  ".srcpath; !heap -p -a 0x27fed46dfe0; dx -r1 iter; ?? polygon; .frame 1; dv /V",
+  "!for_each_frame dv",
+  ".frame 2; dx geoPolygon; dx geoPolygon.geoloop; dx -r2 geoPolygon.holes,4; !heap -p -a 0x27fed46dfe0",
+  "$$ source check\n.shell -ci \"dir D:\\wout\\work\\h3-372515086\\src\\h3lib\\lib\\polyfill.c\" findstr polyfill"
+ ],
+ "turns": 8,
+ "cost_usd": 0.09630860000000001,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 15009,
+  "cache_read_input_tokens": 97746,
+  "output_tokens": 2647,
+  "output_tokens_details": {
+   "thinking_tokens": 800
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15009,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1245,
+    "cache_read_input_tokens": 22751,
+    "cache_creation_input_tokens": 1451,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1451
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow. `polygonToCellsExperimental` writes past the end of the `out` array it was given.\n\n- **The crash:** The faulting instruction is `mov [r14+rbx*8],rcx` at `polyfill.c:720`, inside `polygonToCellsExperimental`. `r14` is `out` (`0x27fed46dfe0`) and `rbx` is `i = 4`. The write lands at `out+0x20`, which is `0x27fed46e000`, the first byte of the guard page (Application Verifier / page heap). It is a write fault.\n- **The buffer size:** The caller, `run` in `fuzzerPolygonToCellsExperimental.c:61`, has `sz = 3`. So `out` holds room for only 3 cells (24 bytes), but the loop is already writing index 4.\n- **The loop:** The loop is `do { out[i++] = iter.cell; iterStepChild(&iter); } while (iter.cell)`. It has no bound check against the allocated size. The value being written is a valid res-0 cell index, `0x080c1fffffffffff`.\n- **The input:** The fuzz input is a degenerate polygon: `geoloop` has 1 vertex, and there are 6 holes with 1, 18, 32 and 0 vertices (the debugger showed only the first 4 of the 6 holes). The fuzzer uses `flags = 2`, an experimental containment mode, and the cells are res 0. For this input the size estimate (3) is smaller than the number of cells the iterator actually yields (at least 5).\n\nI couldn't read `polyfill.c`, since the source isn't on this machine, so I haven't read the size-estimate function itself. The conclusion that it underestimates comes from `sz = 3` against at least 5 writes.\n\nRoot cause: the `maxPolygonToCellsSizeExperimental` estimate (3 cells) is smaller than the number of cells `polygonToCellsExperimental` generates for this degenerate, low-resolution, multi-hole polygon with `flags = 2`. The write loop at `polyfill.c:720` doesn't check the buffer size, so it overruns `out` at index 4 and hits the guard page.\n\nFix here: `src/h3lib/lib/polyfill.c`, in `maxPolygonToCellsSizeExperimental` and the output loop at line 720 of `polygonToCellsExperimental`. Make the size estimate a true upper bound for the flags and resolution used, including res 0 and polygons with fewer than 3 vertices. Also stop the loop before writing past the allocated size, and return an error code (for example `E_MEMORY_BOUNDS`) when it would.",
+ "error": null
+}

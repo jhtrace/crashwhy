@@ -1,0 +1,64 @@
+{
+ "case": "case02",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 47.5,
+ "tool_calls": 9,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "triage_threads",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  "db 00000197`f7e93560 L80; !heap -p -a 00000197`f7e93590",
+  "!heap -x 00000197`f7e93560; db 00000197`f7e93500 L60; .frame /c 0; dt cmsIT8_load_fuzzer!_OwnedMem 00000197f7e41e30; dt cmsIT8_load_fuzzer!struct_it8 00000197f7e4ff60",
+  ".srcpath+ D:\\wout\\work\\lcms-42534463\\src; lsa cmscgats!x",
+  "dt cmsIT8_load_fuzzer!_SubAllocator 00000197f7e4ff60+423f0; !heap -s -a 00000197f7e924f0; db 00000197f7e924e0 L20; ln 00007ff600b79f5c; x cmsIT8_load_fuzzer!*AllocChunk*; x cmsIT8_load_fuzzer!*SubAlloc*",
+  "!heap -x -v 00000197f7e924f0; ?? 0x93585-0x924f0; u cmsIT8_load_fuzzer!cmsIT8LoadFromMem L30",
+  "u cmsIT8_load_fuzzer!_cmsMalloc L14; ?? (char*)(*(void**)(0x197f7e4ff60+0x424f0))-0x197f7e92000; dd 00000197f7e92450 L4; dq 197f7e92440 L8"
+ ],
+ "turns": 10,
+ "cost_usd": 0.1503049,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 21152,
+  "cache_read_input_tokens": 150209,
+  "output_tokens": 5064,
+  "output_tokens_details": {
+   "thinking_tokens": 2710
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 21152,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1269,
+    "cache_read_input_tokens": 28155,
+    "cache_creation_input_tokens": 2188,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2188
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption (0xc0000374). It's detected when `cmsIT8Free` frees the IT8 sub-allocator chunk, but the damage was done earlier. I couldn't prove the exact overflowing write, because the lcms source isn't on this machine and the heap metadata was already damaged.\n\n**What the dump shows**\n- The failing call is `free()` on the sub-allocator chunk at `0x197f7e93590`. It comes from `cmsIT8Free` at `cmscgats.c:1164`, called from `cmsIT8LoadFromMem` at `cmscgats.c:2545`.\n- The loader hit a syntax error on the way (`sy = SSYNERROR`, `lineno = 245`), so it took the cleanup path.\n- The 16 bytes just before that chunk, which should be its heap header, hold `61 a2 41 6f 00 \u2026`. The leading `61` is an ASCII `a`, and the preceding bytes are a long run of `aaaa\u2026` from the fuzzer input.\n- `it8->MemoryBlock` is the private copy of the input, at `0x197f7e924f0`. The input is `len = 0x1094` bytes, and `cmsIT8LoadFromMem` allocates `len + 1` and `strncpy`s `len` bytes into it. The run of `a` bytes (`aaaa`) starting at that block reaches `0x197f7e93580`, which is the next heap block's header.\n- The terminating zero lands at `0x197f7e93584`, which is 0x1094 bytes past the start of the block. So the copy plus its terminator reached into the next block's header (`0x197f7e93580`).\n- That block's header is destroyed, so the heap's free-list check fails on the free.\n\n**Likely cause**\n- The input text and its terminator run past the end of the block that holds the input copy. They overwrite the header of the neighbouring heap block, which is the first chunk of the IT8 sub-allocator.\n- I couldn't confirm the allocated size of that block, so I can't rule out a smaller write elsewhere in the parser. The `len + 1` allocation looks right in the disassembly.\n- The faulting `free` is only where the damage was noticed.\n\n**How to confirm**\n- Run the same input with page heap on: `gflags /p /enable cmsIT8_load_fuzzer.exe /full`. It will stop at the bad write itself.\n- Or build with ASan.\n\nRoot cause: The input is copied into `it8->MemoryBlock` and its terminator is written at offset `len`, and the writes reach past the end of that heap block. This corrupts the header of the next block (the IT8 sub-allocator chunk). The later `free` in `cmsIT8Free` then aborts with `c0000374`.\n\nFix here: `cmsIT8LoadFromMem` in `cmscgats.c` (around line 2490\u20132545). Check the `len + 1` allocation and the `strncpy` copy and terminator there, and use `memcpy` with the right size. Rerun under page heap to confirm there's no other write past the end of `MemoryBlock` in the parser.",
+ "error": null
+}

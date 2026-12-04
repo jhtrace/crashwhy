@@ -1,0 +1,73 @@
+{
+ "case": "case07",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 71.3,
+ "tool_calls": 14,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "Bash",
+  "run_cdb_command",
+  "ToolSearch",
+  "triage_threads",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".frame /c 10; ln round_trip_fuzzer!LLVMFuzzerTestOneInput+0x362; .lines; u round_trip_fuzzer!LLVMFuzzerTestOneInput+0x2c0 L50; !heap -p -a 00000293`47bcff5f",
+  "!heap -p -a 00000293`47ba9290; dq 00000293`47ba9290-10 L8; .lines -e; ln 00007ff7c7f6c212; !heap -x 00000293`47ba9290",
+  "!heap -x 00000293`47ba9270; dq 00000293`47ba9260 L10; lsa round_trip_fuzzer!LLVMFuzzerTestOneInput+0x100; .srcpath; !for_each_frame",
+  "dc 00000293`47ba9270 L8; dc 00000293`47bbff60 L8; !heap -x 00000293`47bcff5f; !heap -x 00000293`47bbff60; dv /V; .srcpath+ D:\\wout\\work\\lz4-42513177\\ossfuzz; lsa round_trip_fuzzer!LLVMFuzzerTestOneInput+0x362",
+  ".srcpath D:\\wcases\\case07; dv size; ? @rbx; dd @rsp+0x20 L20; dq r13 L4; x round_trip_fuzzer!LZ4_*decompress*partial*; !address 00000293`47ba9270",
+  "ls -R /d/wcases/case07 | head -50",
+  "x round_trip_fuzzer!LZ4_decompress_safe_partial*; x round_trip_fuzzer!LZ4_decompress_*; dd 00000293`47ba9250 L20",
+  "!heap -p -a 00000293`47bcff60; db 00000293`47bcff40 L40; ub 00007ff7`c7f6c212 L1; u round_trip_fuzzer!LLVMFuzzerTestOneInput+0x1a0 L30",
+  "u round_trip_fuzzer!LLVMFuzzerTestOneInput L48",
+  "u round_trip_fuzzer!LLVMFuzzerTestOneInput+0x10d L22; dq @rsp+0x90 L2"
+ ],
+ "turns": 15,
+ "cost_usd": 0.2432919,
+ "usage": {
+  "input_tokens": 32,
+  "cache_creation_input_tokens": 33340,
+  "cache_read_input_tokens": 352379,
+  "output_tokens": 7463,
+  "output_tokens_details": {
+   "thinking_tokens": 4539
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 33340,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1747,
+    "cache_read_input_tokens": 40134,
+    "cache_creation_input_tokens": 2399,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2399
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is an invalid `free()` in the fuzzer harness, not a bug in the lz4 compression or decompression code.\n\n**What the dump shows**\n- The exception is `c0000374` (heap corruption). It is raised inside `RtlFreeHeap`, called from `free` in `LLVMFuzzerTestOneInput` (`round_trip_fuzzer.c:112`). It is the second `free` in the cleanup sequence, the one that takes `rsi`.\n- `rsi` is the harness variable `dst`, and it is `0x...47bcff5f`. The heap flagged that exact address as the invalid argument (`HEAP_FAILURE_INVALID_ARGUMENT`).\n- That address is not the start of any allocation. It sits at the end of the 0x10020-byte block whose user pointer is `0x...47bbff60`.\n- The prologue explains it. The function does `malloc(compressBound + 0xFFFF)` and keeps the result in `r13`. It then sets `dst = r13 + 0xFFFF`, which is the large-prefix layout the `usingDict` tests need. So `dst` points 0xFFFF bytes into the allocation, and `0x...47bbff60 + 0xFFFF` is `0x...47bcff5f`.\n- The cleanup then calls `free(dst)` on that interior pointer instead of the pointer `malloc` returned. The heap detects it and aborts.\n- The input was tiny (`dstSize = 1`), but the bug has nothing to do with the input. Any input reaches this free and crashes.\n- The other threads are idle. I did not find an overrun by the lz4 decompressor, and the stray bytes next to the `data` and `rt` blocks look like stale heap data.\n- I couldn't open the source, because `D:\\wout\\...` isn't on this machine. The cause comes from the disassembly and the registers.\n\nRoot cause: the harness frees `dst`, which is `dstPlusLargePrefix + LARGE_PREFIX` (an interior pointer 0xFFFF bytes into the block), instead of the base pointer returned by `malloc`, so the heap aborts with `c0000374` on the invalid free.\n\nFix here: `ossfuzz/round_trip_fuzzer.c` around line 112, in the cleanup of `LLVMFuzzerTestOneInput`. Change `free(dst)` to `free(dstPlusLargePrefix)`, the pointer from `malloc(dstCapacity + LARGE_PREFIX)`. Check the other prefix buffer (the 0xFFFF-byte `malloc`, `smallDict`/`largeDict`) in the same cleanup. It should be freed by its original base pointer too.",
+ "error": null
+}

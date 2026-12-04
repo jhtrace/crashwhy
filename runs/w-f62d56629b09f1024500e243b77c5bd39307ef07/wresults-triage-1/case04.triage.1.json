@@ -1,0 +1,59 @@
+{
+ "case": "case04",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 23.8,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".ecxr; lsa polyfill!720-ish; ln @rip; u @rip-0x40 @rip+0x20; dv /t; !heap -p -a 0x27fed46dfe0",
+  "u @rip-0x70 @rip+0x20; dv /t; !heap -p -a 0x27fed46dfe0",
+  ".frame 1; dv /t; ub 00007ff6`ada9ff4a L25",
+  ".frame 1; dx -r1 *(@$scriptContents), 0; ? 0; lsa fuzzerPolygonToCellsExperimental!maxPolygonToCellsSizeExperimental; uf fuzzerPolygonToCellsExperimental!maxPolygonToCellsSizeExperimental"
+ ],
+ "turns": 7,
+ "cost_usd": 0.1112176,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 19387,
+  "cache_read_input_tokens": 119376,
+  "output_tokens": 2170,
+  "output_tokens_details": {
+   "thinking_tokens": 552
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 19387,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 923,
+    "cache_read_input_tokens": 23361,
+    "cache_creation_input_tokens": 5219,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 5219
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow, an out-of-bounds write in h3's `polygonToCellsExperimental`. I didn't have the source file, so I inferred the size-estimate cause from the disassembly.\n\n- **Crash site:** the fault is at `polyfill.c:720`, on the instruction `mov [r14+rbx*8], rcx`. It writes `out[i]` with `i=4`, at address `0x27fed46e000`. That is the page-heap guard page right after the buffer.\n- **Buffer size:** the fuzzer harness (`LLVMFuzzerTestOneInput`) called `maxPolygonToCellsSizeExperimental`, which returned `sz = 3`. It then did `calloc(3, 8)`, a 24-byte buffer. `out` is `0x27fed46dfe0`, so Application Verifier placed the buffer flush against the guard page.\n- **What went wrong:** the loop in `polygonToCellsExperimental` didn't stop at 3 cells. It wrote a fifth cell, `out[4]`. Nothing in the loop checks the buffer size.\n- **Estimator:** `maxPolygonToCellsSizeExperimental` sums `cellToChildrenSize` over the cells from `_iterInitPolygonCompact`. It uses a heuristic area/`MAX_SIZE_CELL_THRESHOLD` loop to pick the starting resolution. For this fuzz input the estimate is smaller than the number of cells the fill actually emits.\n\nRoot cause: `maxPolygonToCellsSizeExperimental` returned 3 for this polygon, but `polygonToCellsExperimental` produced at least 5 cells. The write loop at `polyfill.c:720` has no bounds check, so it wrote past the end of the 3-cell `out` buffer.\n\nFix here: in h3's `src/h3lib/lib/polyfill.c`, make `maxPolygonToCellsSizeExperimental` return an upper bound for every cell the iterator can emit, including the flags/containment mode cells and cells outside the compact-cell cover. Also stop writing in `polygonToCellsExperimental` at line 720 once `i` reaches the size the caller supplied.",
+ "error": null
+}

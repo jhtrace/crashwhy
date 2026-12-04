@@ -1,0 +1,61 @@
+{
+ "case": "case04",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 27.0,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".ecxr; ln @rip; .lines; l-t; lsa 700,30; dv /V; ub @rip 12",
+  "u polygonToCellsExperimental polygonToCellsExperimental+0x100; ?? iter; k 3; u fuzzerPolygonToCellsExperimental!LLVMFuzzerTestOneInput+0xd0 LLVMFuzzerTestOneInput+0x13f",
+  ".srcpath D:\\wout\\work\\h3-372515086; .lines -e; lsa fuzzerPolygonToCellsExperimental!run+0; dv /V; .frame 1; dv /V; dx -r1 @$curframe.Locals",
+  ".frame 1; dv /V; u LLVMFuzzerTestOneInput+0xb0 LLVMFuzzerTestOneInput+0x13f",
+  "u fuzzerPolygonToCellsExperimental!LLVMFuzzerTestOneInput+0xa0 fuzzerPolygonToCellsExperimental!LLVMFuzzerTestOneInput+0x140"
+ ],
+ "turns": 8,
+ "cost_usd": 0.1081498,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 16999,
+  "cache_read_input_tokens": 143878,
+  "output_tokens": 2573,
+  "output_tokens_details": {
+   "thinking_tokens": 661
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 16999,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1195,
+    "cache_read_input_tokens": 23959,
+    "cache_creation_input_tokens": 2231,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2231
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow. `polygonToCellsExperimental` wrote one cell past the end of its output buffer.\n\n**Evidence from the dump**\n- The fault is an access violation on a write, in `polygonToCellsExperimental+0xe0` (`polyfill.c:720`). The instruction is `mov [r14+rbx*8], rcx`, where `r14` is the output array and `rbx` is the index `i`.\n- `i` is 4 and `out` is `0x27fed46dfe0`. The write address is `0x27fed46e000`, exactly `out + 0x20`. That is one element past the end of a 4-element array. The page-heap guard page stopped it.\n- The fuzzer, in `LLVMFuzzerTestOneInput`, sets the buffer size with `maxPolygonToCellsSizeExperimental(...)`. It then calls `calloc(size, 8)` and passes the result to `polygonToCellsExperimental`. The estimate was 4, so the buffer held 4 cells.\n- The polygon fill loop at `polyfill.c:720` stores `out[i++] = cell` with no check against that size. It was still producing non-zero cells at `i == 4`, so the real number of cells exceeded the estimate.\n- The cell being written is `0x080c1fffffffffff`. That looks like an invalid index (all-7 digits), not a normal cell. The iterator may therefore be emitting bogus or extra cells, in addition to the size being too small.\n\nI couldn't read the source, because `D:\\wout\\work\\h3-372515086` isn't on this machine. The diagnosis comes from the disassembly, registers and PDB line info. I haven't confirmed which of the two possible faults inside the estimator or iterator is the real one.\n\nRoot cause: `polygonToCellsExperimental` writes cells into the caller's buffer with no bounds check. `maxPolygonToCellsSizeExperimental` underestimates the count for this input (it returned 4, but a 5th cell, `0x080c1fffffffffff`, was produced), so the fifth write at `out[4]` ran off the end of the buffer.\n\nFix here: `src/h3lib/lib/polyfill.c`, in `maxPolygonToCellsSizeExperimental`. Make its bound cover every cell the iterator can emit for this polygon and flag combination. Also fix the loop at `polyfill.c:720` in `polygonToCellsExperimental` so it can't write past the size it was given. Then check why the iterator emits the invalid cell `0x080c1fffffffffff`.",
+ "error": null
+}

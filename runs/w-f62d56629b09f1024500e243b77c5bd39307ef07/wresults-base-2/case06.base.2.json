@@ -1,0 +1,63 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 37.2,
+ "tool_calls": 8,
+ "tools": [
+  "ToolSearch",
+  "open_cdb_dump",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command",
+  "run_cdb_command"
+ ],
+ "commands": [
+  ".ecxr; kb 4; dv /V; !heap -p -a @rcx; dt libpng_read_fuzzer!png_struct_def @rbx width rowbytes pixel_depth channels bit_depth color_type interlaced pass transformations row_number",
+  "!heap -p -a 1e231a47fc0; dt libpng_read_fuzzer!png_struct_def @rbx info_ptr row_buf maxcol_width user_width_max usr_width usr_channels usr_bit_depth flags; dt libpng_read_fuzzer!png_info_def -r0 width height rowbytes bit_depth channels 000001e2`31a3faf0; u libpng_read_fuzzer!png_combine_row+0x4f0 libpng_read_fuzzer!png_combine_row+0x535",
+  ".frame 3; dv /V; .frame 1; dv /V; !address 1e231a47fc0; ub libpng_read_fuzzer!png_combine_row+0x531 L12",
+  ".frame 3; dv; !address 1e231a47fc0",
+  ".ecxr; ub libpng_read_fuzzer!png_combine_row+0x531 L14; dt libpng_read_fuzzer!png_struct_def @rbx row_buf prev_row transformed_pixel_depth pass interlaced num_rows iwidth; ? poi(@rbx+0x248)-1",
+  "uf libpng_read_fuzzer!LLVMFuzzerTestOneInput"
+ ],
+ "turns": 9,
+ "cost_usd": 0.17249399999999998,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 30151,
+  "cache_read_input_tokens": 166400,
+  "output_tokens": 3521,
+  "output_tokens_details": {
+   "thinking_tokens": 1182
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 30151,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1035,
+    "cache_read_input_tokens": 24712,
+    "cache_creation_input_tokens": 14632,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 14632
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow in the fuzzer harness. The harness sizes its row buffer before it tells libpng which transformations to apply, so the buffer is too small.\n\n**What the dump shows**\n- The fault is an access violation on a write, inside `memcpy` called from `png_combine_row+0x531`. The call chain is `png_read_row` called from `LLVMFuzzerTestOneInput`.\n- The faulting address is `0x1e231a48000`, the first byte of a PageHeap guard page. The destination row buffer starts at `0x1e231a47fc0`, so it has exactly 0x40 (64) bytes before the guard page.\n- The image is 32 pixels wide, 16-bit grayscale (`color_type` 0). `png_ptr->rowbytes` is still 0x40 and `pixel_depth` is still 16.\n- `transformed_pixel_depth` is 0x20 (32 bits per pixel). `png_combine_row` therefore copies 32 \u00d7 32 / 8 = 0x80 bytes into a 0x40-byte buffer.\n\n**How the harness gets there** (from the disassembly of `LLVMFuzzerTestOneInput`)\n1. It calls `png_read_info`.\n2. It calls `png_get_rowbytes`, then `png_malloc(rowbytes)`. At this point the size is 64 bytes, because no transformations are set yet.\n3. It then calls `png_set_gray_to_rgb`, `png_set_expand`, `png_set_scale_16`, `png_set_add_alpha(0xFFFF, PNG_FILLER_AFTER)` and `png_set_interlace_handling`, followed by `png_start_read_image`.\n4. It never calls `png_read_update_info` after setting the transformations, so the row size is never recomputed.\n5. Each `png_read_row` call writes the transformed row, which is larger than the buffer from step 2.\n\nIn this dump the transformed row is 0x80 bytes, twice the 0x40-byte buffer. I only inferred that the 32-bit depth comes from those transformations. I didn't trace libpng's depth calculation.\n\nRoot cause: The harness allocates the row buffer from `png_get_rowbytes()` before it sets the transformations (gray\u2192RGB, expand, add alpha). It never calls `png_read_update_info()` afterwards. The buffer stays at 64 bytes while `png_read_row` writes 128-byte rows, so `png_combine_row`'s `memcpy` runs past the end of the heap block.\nFix here: In `LLVMFuzzerTestOneInput` in `libpng_read_fuzzer.cc`, call `png_read_update_info(png_ptr, info_ptr)` after the `png_set_*` transformation calls and before `png_get_rowbytes()` and `png_malloc()`. Then allocate the row buffer from the updated rowbytes. The `png_read_info` / `png_get_rowbytes` / `png_malloc` sequence at `LLVMFuzzerTestOneInput+0x299..+0x2b2` is where the order is wrong.",
+ "error": null
+}
