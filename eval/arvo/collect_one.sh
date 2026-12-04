@@ -6,8 +6,14 @@ img=n132/arvo:$id-vul
 d=$out/$id; mkdir -p $d/cores; chmod 777 $d/cores
 timeout 600 docker pull -q $img >/dev/null 2>&1 || { echo "$id pull failed"; return 0 2>/dev/null || exit 0; }
 timeout 2400 docker run --rm --ulimit core=-1 -v $d/cores:/cores $img bash -c '
-  export SANITIZER=none SANITIZER_FLAGS_none= FUZZING_ENGINE=libfuzzer
-  compile >/tmp/c.log 2>&1 || { echo "compile failed"; tail -5 /tmp/c.log; exit 0; }
+  eval "$(grep "^export " /bin/arvo | grep -v SANITIZER=)"
+  export FUZZING_ENGINE=libfuzzer SANITIZER=none SANITIZER_FLAGS_none=
+  if ! compile >/tmp/c.log 2>&1; then
+    # some build scripts accept only known sanitizers; coverage adds no memory checks
+    export SANITIZER=coverage
+    compile >/tmp/c.log 2>&1 || { echo "compile failed"; tail -5 /tmp/c.log; exit 0; }
+  fi
+  echo "built with $SANITIZER"
   bin=/out/'"$target"'
   [ -x "$bin" ] || bin=$(ls /out/* 2>/dev/null | while read f; do [ -x "$f" ] && file "$f" | grep -q ELF && echo $f; done | head -1)
   echo "binary $bin"
