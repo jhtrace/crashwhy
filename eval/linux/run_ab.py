@@ -30,6 +30,10 @@ SYZ_PROMPT = """This is a Linux kernel crash dump (vmcore) from a machine that c
 The kernel image (vmlinux) is next to it, with the module we maintain: {ours}. Use the debugger tools to find out why, and say what to fix.
 End with two lines: "Root cause: ..." and "Fix here: ...". Do not ask questions."""
 
+ARVO_PROMPT = """This core dump is from a Linux program that crashed: {core}
+The program ({binary}) is next to it, and its shared libraries are under sysroot/ next to it, at their original paths. The program feeds one input to the {project} library, which is our code. Use the debugger tools to find out why it crashed, and say what to fix.
+End with two lines: "Root cause: ..." and "Fix here: ...". Do not ask questions."""
+
 BASE_KERNEL = "git+https://github.com/walac/drgn-mcp@6a5abbcefd26c42c830e8441f1728d2e3851ab3b"
 
 BUILTINS = ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebFetch", "WebSearch", "Task",
@@ -38,6 +42,9 @@ BASE_PACKAGE = "mcp-gdb@0.1.3"
 
 
 def prompt_for(core, kernel, syz):
+    if os.environ.get("KIND") == "arvo":
+        info = json.loads((core.parent / "case.json").read_text())
+        return ARVO_PROMPT.format(core=str(core), binary=info["binary"], project=info["project"])
     if syz:
         label = core.parent / "ours.txt"
         ours = label.read_text().strip() if label.exists() else \
