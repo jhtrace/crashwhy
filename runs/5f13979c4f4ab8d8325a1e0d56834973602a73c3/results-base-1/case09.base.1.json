@@ -1,0 +1,82 @@
+{
+ "case": "case09",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 39.4,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case09/core",
+  "set solib-search-path /tmp/cases/case09",
+  "frame 1",
+  "info registers rdi rsi rip",
+  "disassemble HandleRequest",
+  "x/gx 0x55efb7102128",
+  "thread apply all bt 6",
+  "disassemble ServeSessions",
+  "disassemble 'ServeSessions()'",
+  "info symbol 0x55efb70fd024",
+  "disassemble /s 0x55efb70fcf40,0x55efb70fd040",
+  "disassemble 0x55efb70fe8a0,0x55efb70fe8b0",
+  "disassemble /s ControlReader",
+  "disassemble CloseSession"
+ ],
+ "turns": 20,
+ "cost_usd": 0.2341106,
+ "usage": {
+  "input_tokens": 32,
+  "cache_creation_input_tokens": 40497,
+  "cache_read_input_tokens": 367486,
+  "output_tokens": 3531,
+  "output_tokens_details": {
+   "thinking_tokens": 757
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 40497,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1108,
+    "cache_read_input_tokens": 49045,
+    "cache_creation_input_tokens": 619,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 619
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`fabd` crashed with a SIGSEGV in `strlen`, called from `HandleRequest(\"stats\")` at `app.cpp:455`. The global `g_session` was NULL, so `strlen` was handed `g_session + 4`, which is address 0x4. This crash is in our code. `libvendor.so` isn't at fault; it is only called after the crash point.\n\n- **Crash site:** `HandleRequest` runs on worker thread LWP 3206. At the `strlen` call, rdi is 0x4 (`g_session + 4`). The core confirms `g_session` is `0x0`.\n- **Who nulled it:** `CloseSession()`, reached through `OnDisconnect`, sets `g_session = nullptr`, closes `g_session->fd` and frees the session.\n- **Sequence in `ServeSessions`** (inlined into `main`, `app.cpp:464-466`), reconstructed from the disassembly:\n  1. It starts and joins a first thread.\n  2. It starts and joins a thread that runs `OnDisconnect`, which closes the session and sets `g_session` to NULL.\n  3. It starts and joins a second thread, which runs `HandleRequest`. Main was blocked in this join when the process died.\n\n  The second thread reads `g_session` after the session has been closed.\n- **Not verified:** the source isn't on disk, so I couldn't confirm which lambda is which. I also couldn't check whether other code besides `ServeSessions` can reset `g_session`.\n- **Unrelated threads:** the other threads are idle pool workers (waiting on `g_poolWake`), `StatsPoller` and `ControlReader`. None of them are involved.\n\nRoot cause: `HandleRequest` (`app.cpp:455`) calls `strlen(g_session->name)` on the global `g_session`, which `CloseSession()` (via `OnDisconnect`) had already set to NULL and freed. `ServeSessions` (`app.cpp:464-466`) runs the disconnect before it starts the request thread. It also never checks that a session exists, so there is a use-after-close.\n\nFix here: In `app.cpp`, `ServeSessions` (lines 464-466) and `HandleRequest` (line 455). Run `OnDisconnect`/`CloseSession` only after the request thread has finished, and have `HandleRequest` return early if `g_session` is NULL. A better fix is to pass the session to the thread as an argument, or guard `g_session` with a mutex or `shared_ptr`, so one thread can't free it while another still uses it. Both `CloseSession` and `HandleRequest` should read `g_session` once into a local variable and use that.",
+ "error": null
+}

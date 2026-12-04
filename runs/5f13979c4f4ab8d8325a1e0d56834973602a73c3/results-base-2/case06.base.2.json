@@ -1,0 +1,71 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 28.0,
+ "tool_calls": 13,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case06/core",
+  "set solib-search-path /tmp/cases/case06",
+  "thread apply all bt 15",
+  "print g_cfgLock",
+  "frame 5",
+  "disassemble SpawnHelper",
+  "info symbol 0x557147524a3d",
+  "info symbol g_cfgLock",
+  "x/3i 0x557147524990"
+ ],
+ "turns": 14,
+ "cost_usd": 0.085701,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 11773,
+  "cache_read_input_tokens": 136190,
+  "output_tokens": 2495,
+  "output_tokens_details": {
+   "thinking_tokens": 410
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 11773,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 868,
+    "cache_read_input_tokens": 20318,
+    "cache_creation_input_tokens": 621,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 621
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The process aborted because its watchdog thread timed out. The watchdog fired because the helper process's main thread was stuck on `g_cfgLock`, a mutex that was already locked when the process forked and that nothing in the helper can unlock.\n\n- **Crashing thread (LWP 3091):** `abort()` \u2190 `WatchdogExpired()` (`app.cpp:70`) \u2190 `Watchdog()` (`app.cpp:76`). This is our own watchdog thread, not a memory fault.\n- **Main thread (LWP 3090):** it is blocked in `pthread_mutex_lock(&g_cfgLock)`. The path is `main` (`app.cpp:539`) \u2192 `ServeHelpers` (`app.cpp:510`) \u2192 `SpawnHelper` (`app.cpp:498`) \u2192 `ReadConfig` (`app.cpp:486`).\n- **Fork:** the disassembly of `SpawnHelper` shows `fork()`. In the child it calls `StartWatchdog()`, which starts a thread, then `ReadConfig()`, then `_exit`.\n- **Lock state:** `g_cfgLock` is `__lock=2` (locked, with waiters) and `__owner=3089`. That is a thread ID that doesn't exist in this process. Only 3090 and 3091 exist here.\n- **How it got there:** some other thread in the parent held `g_cfgLock` at the moment of `fork()`. The child copied the locked mutex but not the thread that held it, so nothing can ever unlock it.\n- **Result:** `ReadConfig` waited forever, the watchdog expired and called `abort()`.\n\nI did not identify which parent thread held the lock. The vendor library has no debug symbols, so I couldn't rule it in or out.\n\nRoot cause: `SpawnHelper()` (`app.cpp:498`) calls `fork()` while another thread holds `g_cfgLock`. The child then calls `ReadConfig()` (`app.cpp:486`), which locks that same mutex, and the child's main thread deadlocks until the watchdog aborts it.\n\nFix here: in `SpawnHelper()`, don't take `g_cfgLock` in the forked child. Either read the config before `fork()` and pass it to the child, or take `g_cfgLock` around the `fork()` and release it in both the parent and the child. A `pthread_atfork` handler can do the same. Alternatively, use `posix_spawn`/`exec` instead of a bare `fork()`.",
+ "error": null
+}

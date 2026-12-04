@@ -1,0 +1,57 @@
+{
+ "case": "case10",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 11.8,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "info source",
+  "list SendHello",
+  "list BuildFrame"
+ ],
+ "turns": 6,
+ "cost_usd": 0.048516,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 7852,
+  "cache_read_input_tokens": 52880,
+  "output_tokens": 1180,
+  "output_tokens_details": {
+   "thinking_tokens": 94
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 7852,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 699,
+    "cache_read_input_tokens": 16232,
+    "cache_creation_input_tokens": 787,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 787
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption in our own code, not in libvendor.so. I didn't read the source, which isn't on this machine, so the copy site is inferred from the triage.\n\n- **Crash:** thread 1 aborted with glibc's \"free(): invalid size\". `TrimCache` (app.cpp:120) was freeing the block at 0x7f1620000bc0.\n- **Corrupt header:** the block's size field held 0x6b6f206e6f3d. That is ASCII text, not a size.\n- **What wrote it:** the overwriting text is the 79-byte `g_banner`, \"FABNET/2.1 route=EU-WEST-3 \u2026 ok\". It starts at 0x7f1620000b70, inside an earlier block that holds only 0x48 (72) bytes. The copy ran past that block's end and over the next block's header.\n- **Where the copy comes from:** `SendHello` (app.cpp:106) passes `g_banner` to `BuildFrame` (app.cpp:94), which does the unbounded copy.\n- **Why it showed up late:** glibc only checks a block's header when the block is freed, so the crash came later, in `TrimCache`.\n- **Other threads:** nothing else looks involved. 16 threads are idle in `PoolWorker`, 3 are sleeping in `StatsPoller`, one is in `ControlReader`, and one is waiting in `ServeHello`.\n\nRoot cause: `BuildFrame`/`SendHello` copies the 79-byte `g_banner` into a 72-byte heap buffer with no bounds check. The overflow overwrote the next block's malloc header, and glibc aborted when `TrimCache` freed that block.\n\nFix here: app.cpp:94-106 (`BuildFrame`, called from `SendHello`). Size the buffer from `strlen(g_banner)+1`, or use a bounded copy such as `snprintf` or `std::string` that truncates at the buffer size.",
+ "error": null
+}

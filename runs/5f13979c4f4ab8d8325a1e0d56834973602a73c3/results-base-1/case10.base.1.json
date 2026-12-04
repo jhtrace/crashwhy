@@ -1,0 +1,104 @@
+{
+ "case": "case10",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 56.3,
+ "tool_calls": 30,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case10/core",
+  "set solib-search-path /tmp/cases/case10",
+  "frame 9",
+  "thread apply all bt 6",
+  "x/24gx 0x7f1620000bc0-16",
+  "x/12s 0x7f1620000b40",
+  "info symbol 0x55b3c3e08fbd",
+  "disassemble /s TrimCache",
+  "x/10gx &g_cache",
+  "x/30i 0x55b3c3e08000",
+  "info functions .",
+  "info symbol 0x00007f1620000bb0",
+  "x/s 0x7f1620000c10",
+  "x/40gx 0x7f1620000b00",
+  "info sharedlibrary",
+  "find /b 0x55b3c3e08000, +0x6000, 'F','A','B','N','E','T'",
+  "x/50i 0x00007f163b8e0060",
+  "info functions vendor|Hello|Banner|Cache|Stats|Route",
+  "disassemble /s ServeHello",
+  "disassemble /s 'ServeHello()::{lambda()#1}::operator()'",
+  "info line app.cpp:100",
+  "disassemble /s BuildFrame",
+  "info line app.cpp:70",
+  "info line app.cpp:108",
+  "disassemble /s 0x55b3c3e08f10,0x55b3c3e08f80"
+ ],
+ "turns": 31,
+ "cost_usd": 0.256544,
+ "usage": {
+  "input_tokens": 34,
+  "cache_creation_input_tokens": 38978,
+  "cache_read_input_tokens": 462840,
+  "output_tokens": 5428,
+  "output_tokens_details": {
+   "thinking_tokens": 1493
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 38978,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1046,
+    "cache_read_input_tokens": 45390,
+    "cache_creation_input_tokens": 2755,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2755
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The abort is heap corruption: `SendHello` copies a banner string that is longer than the buffer it copies into. `free()` then fails on a neighbouring chunk.\n\n**Crash.** Thread 1 hit SIGABRT with `free(): invalid size`. The call chain is `TrimCache()` (`app.cpp:120`) \u2192 `free(g_cache[i])` \u2192 `malloc_printerr`.\n\n**Corrupted header.** The chunk header just before `g_cache[0]` (`0x7f1620000bb8`) holds ASCII bytes instead of a size. The bytes are `\"=on ok\"`, which is the tail of the string `FABNET/2.1 route=EU-WEST-3 stats=on build=2026.11.30-rc4 node=fab-07 tls=on ok`.\n\n**Source of the string.** That string is `g_banner` in fabd. It is 76 bytes including the terminating NUL.\n\n**Where it is copied.** `SendHello(int)` (`app.cpp:106`) calls `BuildFrame(g_frames[i], g_banner)`. `BuildFrame` (`app.cpp:100`) is an unbounded byte-by-byte copy that stops at the NUL, like `strcpy`. The frame buffer is a 0x50-byte chunk with 0x48 usable bytes. Its bytes `b70..bba` are overwritten, so the copy runs about 8 bytes past the end. That overwrites the size field of the next heap chunk, which is the start of a `g_cache` entry.\n\n**Why it crashes in `TrimCache`.** `FillCache` (`app.cpp:111`) mallocs 0x40-byte entries, which sit right after the frame buffers on the heap. `TrimCache` later frees the entry whose header was clobbered, and glibc aborts.\n\n**Where the fault is.** The abort is in `TrimCache`, but the bug is in `BuildFrame`/`SendHello`. The vendor library (`libvendor.so`) is not involved, and `plugin.so` didn't show up in the dump. I did not check the size of the `g_frames` allocation directly. I inferred it from the 0x50 chunk size in the dump.\n\nRoot cause: `BuildFrame` in `/src/fabd/app.cpp:100` copies the 76-byte `g_banner` into a `g_frames[]` buffer with only 0x48 usable bytes. It does this with no bounds check, so it overwrites the next heap chunk's size field. `TrimCache` then aborts when it frees that chunk.\nFix here: `BuildFrame`/`SendHello` in `/src/fabd/app.cpp:100-106`. Pass the buffer size and use a bounded copy such as `snprintf` or `strncpy` with a NUL terminator. Also size the `g_frames` allocations to hold the full banner, at least `strlen(g_banner)+1`.",
+ "error": null
+}

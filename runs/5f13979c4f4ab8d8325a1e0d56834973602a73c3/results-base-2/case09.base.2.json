@@ -1,0 +1,79 @@
+{
+ "case": "case09",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 28.7,
+ "tool_calls": 18,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case09/core",
+  "set solib-search-path /tmp/cases/case09",
+  "frame 1",
+  "x/14i $pc-45",
+  "info registers rdi rsi rax rbx",
+  "info symbol 0x55efb7102128",
+  "thread apply all bt 6",
+  "x/gx 0x55efb7102128",
+  "disassemble ServeSessions",
+  "info functions Session",
+  "x/30i HandleRequest+46",
+  "disassemble CloseSession"
+ ],
+ "turns": 19,
+ "cost_usd": 0.15806540000000002,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 27111,
+  "cache_read_input_tokens": 239394,
+  "output_tokens": 2563,
+  "output_tokens_details": {
+   "thinking_tokens": 138
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 27111,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 662,
+    "cache_read_input_tokens": 35659,
+    "cache_creation_input_tokens": 618,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 618
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in our code, `fabd`. A worker thread dereferenced `g_session` after `CloseSession()` had set it to NULL.\n\n**Evidence**\n- Thread 1 (LWP 3206) died with SIGSEGV inside `strlen`, called from `HandleRequest(what=\"stats\")` at `app.cpp:455`.\n- The disassembly shows the call was `strlen(g_session + 4)`. `rdi` was 0x4, so `g_session` was NULL.\n- The core confirms `g_session` (a static in `.bss`) holds `0x0`.\n- `CloseSession()` (`app.cpp:439`) copies `g_session`, sets it to NULL, then calls `close()` on the fd and `free()`. It takes no lock.\n- `HandleRequest` reads `g_session` with no lock and no NULL check. It runs on worker threads started from `ServeSessions`, which the main thread is joining at `app.cpp:466`.\n- So a request thread can run `HandleRequest` while the session is being closed. Even without the NULL, it could read freed memory.\n- `libvendor.so` is not involved. The crash is in our `strlen` call before `vendor_render` is reached. `plugin.so` isn't in the crash path.\n\nI had no source files, so the race is inferred from the disassembly and the thread states, not from reading the code.\n\nRoot cause: `HandleRequest` (`app.cpp:455`) reads the global `g_session` without a lock or NULL check. `CloseSession()` can null and free it at the same time, which leaves a use-after-close race. Here `HandleRequest` saw NULL and called `strlen(NULL+4)`.\n\nFix here: In `app.cpp`, put `g_session` behind a mutex or a `shared_ptr`. `HandleRequest` should take a local copy under the lock and return early if it is NULL. `CloseSession()` should null and free it under the same lock, and `ServeSessions` should join or drain the request threads before closing the session.",
+ "error": null
+}

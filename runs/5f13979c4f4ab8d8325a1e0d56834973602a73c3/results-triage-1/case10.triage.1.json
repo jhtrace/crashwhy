@@ -1,0 +1,61 @@
+{
+ "case": "case10",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 15.1,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "list app.cpp:85,125",
+  "info symbol 0x7f1620000b70",
+  "disassemble SendHello",
+  "disassemble BuildFrame",
+  "x/s 0x55b3c3e0a5c0"
+ ],
+ "turns": 8,
+ "cost_usd": 0.058767,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 8921,
+  "cache_read_input_tokens": 87150,
+  "output_tokens": 1434,
+  "output_tokens_details": {
+   "thinking_tokens": 148
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8921,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 664,
+    "cache_read_input_tokens": 17291,
+    "cache_creation_input_tokens": 796,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 796
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've traced the crash to an unbounded string copy and have what I need to write it up.\n\nThe abort is glibc's `free(): invalid size`, raised in `TrimCache` (app.cpp:120). The block header it checked had been overwritten with ASCII text. The text is `g_banner`, 79 bytes with its NUL: \"FABNET/2.1 route=EU-WEST-3 \u2026 ok\".\n\n`SendHello` (app.cpp:106) passes `g_frames[i]` and `g_banner` to `BuildFrame`. The disassembly shows `BuildFrame` is a plain byte-by-byte copy that stops only at the NUL and takes no size. The destination block holds only 0x48 (72) bytes. The copy runs past the end of it and over the next chunk's header, and glibc found that when `TrimCache` freed the chunk.\n\nI couldn't open app.cpp, because the source isn't on this machine. So the line numbers come from the debug info, and I haven't read the allocation of `g_frames` itself. `libvendor.so` and the other threads aren't involved. They're all idle or waiting.\n\nRoot cause: `BuildFrame` in fabd copies `g_banner` (79 bytes with the NUL) into a 72-byte `g_frames[]` buffer with no bounds check. The overflow overwrites the next heap chunk's header, and `TrimCache` (app.cpp:120) hits that damage when it calls `free()`, so glibc aborts with \"free(): invalid size\".\n\nFix here: `BuildFrame(char*, const char*)` and its caller `SendHello` (app.cpp:106). Pass the destination size and use a bounded copy such as `snprintf` or `strlcpy`. Also size the `g_frames[]` allocations to at least `strlen(g_banner)+1`.",
+ "error": null
+}

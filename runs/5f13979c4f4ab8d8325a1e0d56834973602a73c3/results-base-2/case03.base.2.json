@@ -1,0 +1,81 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 36.2,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case03/core",
+  "set solib-search-path /tmp/cases/case03",
+  "thread apply all bt 8",
+  "print g_dbLock",
+  "info sharedlibrary",
+  "info functions vendor",
+  "info line app.cpp:419",
+  "info symbol 0x558a68c45884",
+  "info functions -n",
+  "info line *0x558a68c45884",
+  "info functions ^[A-Z]",
+  "disassemble /s SaveRecord",
+  "disassemble /s HandleRequest"
+ ],
+ "turns": 20,
+ "cost_usd": 0.1932509,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 32375,
+  "cache_read_input_tokens": 318949,
+  "output_tokens": 3180,
+  "output_tokens_details": {
+   "thinking_tokens": 518
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 32375,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 881,
+    "cache_read_input_tokens": 38501,
+    "cache_creation_input_tokens": 3040,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3040
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The watchdog aborted `fabd` because the DB lock was never released. The thread that held it has already exited.\n\n**Evidence**\n- The crashing thread (LWP 2963) is in `Watchdog()` \u2192 `WatchdogExpired()` \u2192 `abort()` (`app.cpp:70` and `:76`). The watchdog fired because the process stopped making progress.\n- Threads 4, 13 and 25 are blocked in `FlushDb()` at `app.cpp:419`, waiting on `g_dbLock`.\n- `g_dbLock` is locked (`__lock=2`, `__nusers=1`) with owner `__owner=2964`. No thread with LWP 2964 exists in the core, so the owner exited while still holding the mutex. Nobody can ever unlock it.\n- The other threads are idle pool workers, stats pollers and the control reader. `libvendor.so` is not on any stack, so it isn't involved.\n- The disassembly of `SaveRecord(const char*)` (`app.cpp:408-415`) shows the leak.\n  - It locks `g_dbLock` at the start (line 410).\n  - If the argument is NULL or an empty string (the `je` branches at +31 and +36), it jumps to +64, sets `eax=-1` and returns.\n  - That path skips the `pthread_mutex_unlock` at line 413. Only the success path unlocks.\n- So one call to `SaveRecord(NULL)` or `SaveRecord(\"\")` from a thread that then exits leaves the mutex held for good.\n- I didn't check which caller passed the bad record. The disassembly doesn't need that to show the bug.\n\nRoot cause: `SaveRecord()` in `fabd` (`app.cpp:408-415`) takes `g_dbLock` and then returns -1 early on a NULL or empty record without unlocking it. The `FlushDb()` threads then block forever on that lock, and the watchdog aborts the process.\n\nFix here: `SaveRecord()` in `/src/fabd/app.cpp`, lines 410-413. Use `std::lock_guard` or `std::scoped_lock` so every return path unlocks, or validate the record before taking the lock. Also check that callers don't pass NULL or empty records.",
+ "error": null
+}
