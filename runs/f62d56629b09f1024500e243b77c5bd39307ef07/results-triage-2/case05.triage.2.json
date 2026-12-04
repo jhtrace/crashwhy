@@ -1,0 +1,50 @@
+{
+ "case": "case05",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 10.1,
+ "tool_calls": 2,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump"
+ ],
+ "commands": [],
+ "turns": 3,
+ "cost_usd": 0.041472800000000004,
+ "usage": {
+  "input_tokens": 8,
+  "cache_creation_input_tokens": 7033,
+  "cache_read_input_tokens": 36648,
+  "output_tokens": 966,
+  "output_tokens_details": {
+   "thinking_tokens": 61
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 7033,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 800,
+    "cache_read_input_tokens": 14837,
+    "cache_creation_input_tokens": 1363,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1363
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The core dump shows a lock that was held across `fork()` and never released in the child. I took this from the automated triage and didn't check the source myself.\n\n- **Crash:** Thread 1 (LWP 2806) is a watchdog. `Watchdog` (app.cpp:76) calls `WatchdogExpired` (app.cpp:70), which calls `abort()` and produces the SIGABRT. The abort is the symptom, not the cause.\n- **Stuck thread:** Thread 2 (LWP 2805) is the main thread. It is blocked in `pthread_mutex_lock` on `g_cfgLock`, called from `ReadConfig` (app.cpp:486), which `SpawnHelper` calls at app.cpp:498 and `ServeHelpers` calls at app.cpp:510.\n- **Lock owner:** `g_cfgLock` is owned by LWP 2804. That thread isn't in this process. It belongs to the parent, probably the config-reload thread (`ReloadLoop`, app.cpp:477), which also takes this lock.\n- **Sequence:** The parent's other thread held `g_cfgLock` while `SpawnHelper` called `fork()` at app.cpp:494. The child got a copy of the locked mutex but not the thread that owned it. `ReadConfig` then tried to take the lock in the child and waited forever. The watchdog saw no progress and aborted.\n- **Other vendors' code:** `libvendor.so` isn't involved.\n\nRoot cause: `SpawnHelper` (app.cpp:494) calls `fork()` while another thread holds `g_cfgLock`. The child inherits the locked mutex with no owner, and its call to `ReadConfig` (app.cpp:486, called from app.cpp:498) deadlocks until `WatchdogExpired` aborts.\n\nFix here: In `SpawnHelper` (app.cpp:494\u2013498), don't take locks in the forked child. Read the config before the `fork()`, or after it in the parent, and pass the result to the child. The child should call only async-signal-safe functions until `exec()`. Alternatively, register a `pthread_atfork` handler that takes `g_cfgLock` before the fork and releases it in both parent and child.",
+ "error": null
+}

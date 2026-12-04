@@ -1,0 +1,72 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 24.0,
+ "tool_calls": 14,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case08/",
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "frame 1",
+  "x/14i $pc-40",
+  "info symbol 0x00007fc25d0ecdb4",
+  "x/gx &g_session",
+  "info registers rdi rax",
+  "info symbol g_session"
+ ],
+ "turns": 15,
+ "cost_usd": 0.07800099999999999,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 10913,
+  "cache_read_input_tokens": 136590,
+  "output_tokens": 2065,
+  "output_tokens_details": {
+   "thinking_tokens": 150
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 10913,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 779,
+    "cache_read_input_tokens": 19518,
+    "cache_creation_input_tokens": 562,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 562
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a NULL `g_session` dereference in fabd's `HandleRequest`. I couldn't check where `g_session` gets set, because the source isn't available and I didn't look at the other threads.\n\n- **Where it crashed:** thread 1 (LWP 2922) died with SIGSEGV inside `strlen`. The caller is `HandleRequest(what=\"stats\")` at `/src/fabd/app.cpp:455`, running on a worker thread started through `std::thread`.\n- **The faulting call:** the disassembly shows `mov g_session(%rip),%rax; lea 0x4(%rax),%rdi; call strlen`. That is `strlen(g_session->field_at_offset_4)`.\n- **The value:** the static `g_session` in `fabd` is `0x0`. `rdi` is `0x4`, so `strlen` read from address 4.\n- **What happens next:** the result of `strlen` goes to `vendor_render(buf, 0x60, what, len)` in `libvendor.so`. That library isn't at fault. It was never reached.\n- **Why it's NULL:** the request was handled while no session existed. Either the session hadn't been created yet or it had already been torn down. Nothing checks for NULL, and nothing synchronizes the worker thread with the code that sets or clears `g_session`.\n\nRoot cause: `HandleRequest` in `fabd` (`app.cpp:455`) dereferences the global `g_session` without a NULL check. A worker thread handled a \"stats\" request while `g_session` was still NULL (or had been cleared), so `strlen(g_session + 4)` read address 0x4 and segfaulted.\n\nFix here: in `fabd`'s `app.cpp`, at `HandleRequest` around line 455, check that `g_session` is non-NULL and reject or return early if it isn't. Also make sure the session is created before worker threads start accepting requests, and that shutdown doesn't clear it while they are still running. Use a lock or `shared_ptr` for that.",
+ "error": null
+}

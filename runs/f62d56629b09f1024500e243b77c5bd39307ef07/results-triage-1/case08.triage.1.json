@@ -1,0 +1,59 @@
+{
+ "case": "case08",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 12.9,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "list app.cpp:435,470",
+  "p g_session",
+  "thread apply 2 22 bt"
+ ],
+ "turns": 7,
+ "cost_usd": 0.0534264,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 8503,
+  "cache_read_input_tokens": 68904,
+  "output_tokens": 1250,
+  "output_tokens_details": {
+   "thinking_tokens": 29
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8503,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 664,
+    "cache_read_input_tokens": 16334,
+    "cache_creation_input_tokens": 1336,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1336
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`fabd` crashed with SIGSEGV in `HandleRequest` (app.cpp:455) because the global `g_session` was NULL. I confirmed `g_session = 0x0` in the core and that the fault address was 0x4. The source file isn't available here, so I didn't read the code at 442, 449 or 455. The cause rests on the automated triage and the stack.\n\n- **Crash:** thread 1 was in `strlen`, called from `HandleRequest(\"stats\")`. It had dereferenced a field of the NULL `g_session` and passed that to `strlen`.\n- **Who cleared it:** the triage says `CloseSession` (app.cpp:442) clears `g_session`. `OnDisconnect` (app.cpp:449) calls it, and `main` sets it at app.cpp:461.\n- **Race:** the clear ran while `HandleRequest` was still using the session. Nothing makes the request path wait for disconnect, or the reverse.\n- **Other threads:** none of the other 21 is holding a lock or stuck. The pool workers are idle, the stats pollers are sleeping, and `main` is in `join` at app.cpp:466. The crash is a use-after-clear race, not a deadlock.\n- **Third-party code:** `libvendor.so` isn't on the crashing stack.\n\nRoot cause: `OnDisconnect` calls `CloseSession`, which sets the global `g_session` to NULL (app.cpp:442/449) while `HandleRequest` (app.cpp:455) is still running. `HandleRequest` reads `g_session` unchecked and passes one of its fields to `strlen`, which faults at address 0x4.\n\nFix here: in app.cpp, stop `CloseSession` from clearing `g_session` while requests are in flight. Either hold a lock or a `shared_ptr` reference across `HandleRequest`, or drain the request threads before clearing it. As a second line of defence, have `HandleRequest` copy `g_session` once and return an error if it is NULL.",
+ "error": null
+}

@@ -1,0 +1,57 @@
+{
+ "case": "case02",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 12.4,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "info symbol BuildFrame",
+  "list app.cpp:95,125",
+  "disassemble BuildFrame"
+ ],
+ "turns": 6,
+ "cost_usd": 0.050223699999999996,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 7925,
+  "cache_read_input_tokens": 69497,
+  "output_tokens": 1155,
+  "output_tokens_details": {
+   "thinking_tokens": 37
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 7925,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 660,
+    "cache_read_input_tokens": 16631,
+    "cache_creation_input_tokens": 461,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 461
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The abort comes from heap corruption, and our own code caused it. `BuildFrame` copies a string byte by byte until it reaches the NUL. It has no destination size.\n\n- **The crash:** glibc aborted with SIGABRT and \"free(): invalid size\". It happened when `TrimCache` (app.cpp:120) freed the block at 0x7f3d00000bc0. That block's size header held ASCII text (0x6b6f206e6f3d, which reads as \"=on ok\").\n- **The overrun:** the banner text starts at 0x7f3d00000b70, inside a 0x48-byte block. The text is \"FABNET/2.1 route=EU-WEST-3 \u2026 ok\", which is 79 bytes with its NUL. It ran past the end of that block and overwrote the next block's header.\n- **The code:** `SendHello` (app.cpp:106) calls `BuildFrame(buf, g_banner)`. The disassembly of `BuildFrame` is an unbounded loop that copies from `rsi` to `rdi` until the NUL. It is our own code, in the `fabd` binary, not `libvendor.so`.\n- **Why it showed up late:** glibc only checks a block's header when the block is freed. `TrimCache` hit the damage long after the overrun.\n\nI could not read the app.cpp source, because it isn't on this machine. The `SendHello` call and the buffer size come from the triage output and the disassembly, not from the source.\n\nRoot cause: `BuildFrame` copies `g_banner` (79 bytes with its NUL) with no bounds check into a 0x48-byte heap buffer from `SendHello`. This overwrote the next heap block's header, and glibc aborted when `TrimCache` freed that block.\n\nFix here: `BuildFrame` and its caller `SendHello` (app.cpp:106). Pass the destination size and use a bounded copy such as `snprintf` or `strlcpy`. Or size the buffer to at least `strlen(g_banner)+1`.",
+ "error": null
+}

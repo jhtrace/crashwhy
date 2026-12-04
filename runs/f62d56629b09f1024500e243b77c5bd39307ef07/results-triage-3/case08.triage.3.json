@@ -1,0 +1,67 @@
+{
+ "case": "case08",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 16.8,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "info locals",
+  "list app.cpp:435,470",
+  "x/12i $pc-30",
+  "info symbol g_session",
+  "thread apply 2 22 bt",
+  "disassemble 'CloseSession()'",
+  "disassemble 'OnDisconnect()'"
+ ],
+ "turns": 11,
+ "cost_usd": 0.0688085,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 10411,
+  "cache_read_input_tokens": 87865,
+  "output_tokens": 1835,
+  "output_tokens_details": {
+   "thinking_tokens": 171
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 10411,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 762,
+    "cache_read_input_tokens": 18662,
+    "cache_creation_input_tokens": 915,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 915
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've read the crash site and the code that clears the pointer, and I'm about to write up the conclusion.\n\n**What the core shows**\n\n- Thread 1 crashed in `strlen`, called from `HandleRequest` (app.cpp:455). The fault address is 0x4.\n- The disassembly shows `HandleRequest` loading the global `g_session` and calling `strlen(g_session + 4)`. `g_session` was NULL, so `strlen` read address 0x4.\n- `CloseSession` (app.cpp:442) saves `g_session`, sets the global to NULL, closes the fd and frees the struct. `OnDisconnect` (app.cpp:449) is a bare tail call to `CloseSession`.\n- Nothing synchronizes the two functions. `HandleRequest` doesn't check for NULL, and it doesn't take a lock or hold a reference.\n- Another thread can therefore disconnect and clear the session while `HandleRequest` is running or about to run. Even if `HandleRequest` had loaded the pointer first, it would be reading freed memory.\n- I could not see which thread called `OnDisconnect`. The other threads are idle pool workers, stats pollers, the control reader, and main in `join`. The clear happened earlier. I also didn't read the source, because `/src/fabd/app.cpp` isn't available here, so this comes from the disassembly and symbols.\n- `libvendor.so` and `plugin.so` aren't implicated in the stacks. The bug is in our `fabd` code.\n\nRoot cause: `HandleRequest` (app.cpp:455) reads the global `g_session` without a lock or NULL check, and `CloseSession` (app.cpp:442, called from `OnDisconnect` at app.cpp:449) sets it to NULL and frees it from another thread. `strlen(g_session + 4)` then faulted at address 0x4.\n\nFix here: Synchronize `g_session` in app.cpp. Guard it with a mutex, or make it a `shared_ptr` that `HandleRequest` copies once at entry. Return early if it is NULL. Make `CloseSession` swap the pointer out under the same lock or reference count, so the struct is freed only after in-flight requests finish.",
+ "error": null
+}

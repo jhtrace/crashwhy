@@ -1,0 +1,90 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 47.4,
+ "tool_calls": 23,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case07/core",
+  "set solib-search-path /tmp/cases/case07",
+  "info files",
+  "info registers rip rsp rbp rax rdi",
+  "x/gx $rsp",
+  "frame 1",
+  "list app.cpp:330,375",
+  "x/gx 0x55aa5bf4d9d8",
+  "disassemble ComputeFee",
+  "info symbol 0x55aa5bb4a650",
+  "info sharedlibrary",
+  "shell objdump -d --start-address=0x4a670 --stop-address=0x4a680 /tmp/cases/case07/fabd | tail -5; nm -D /tmp/cases/case07/libvendor.so; ls /tmp/cases/case07; objdump -d /tmp/cases/case07/libvendor.so --start-address=0x1060 --stop-address=0x1296 | head -60",
+  "shell objdump -d /tmp/cases/case07/fabd | grep -A4 '<_Z10ComputeFeeii>:'; nm -D /tmp/cases/case07/plugin.so; nm -D /tmp/cases/case07/fabd | grep -i -E 'dl|plugin'; strings -a /tmp/cases/case07/fabd | grep -i -E 'plugin|dlsym|\\.so'",
+  "x/8xb 0x55aa5bf4a674",
+  "x/6i 0x55aa5bf4a650",
+  "shell cd /tmp && gdb -q -batch -ex 'core-file /tmp/cases/case07/core' -ex 'dump binary memory /tmp/t_core.bin 0x55aa5bf48000 0x55aa5bf4b000' /tmp/cases/case07/fabd >/dev/null 2>&1; python3 -I -c \"\na=open('/tmp/t_core.bin','rb').read();b=open('/tmp/cases/case07/fabd','rb').read()[0x3000:0x6000]\nprint(len(a),len(b),[(hex(i+0x3000),hex(a[i]),hex(b[i])) for i in range(min(len(a),len(b))) if a[i]!=b[i]][:20])\"",
+  "thread apply all bt 6",
+  "shell gdb -q -batch -ex 'core-file /tmp/cases/case07/core' -ex 'dump binary memory /tmp/t_core.bin 0x55aa5bf48000 0x55aa5bf4b000' /tmp/cases/case07/fabd >/dev/null 2>&1; dd if=/tmp/cases/case07/fabd bs=4096 skip=3 count=3 of=/tmp/t_disk.bin 2>/dev/null; cmp -l /tmp/t_core.bin /tmp/t_disk.bin | head"
+ ],
+ "turns": 24,
+ "cost_usd": 0.29006269999999995,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 49691,
+  "cache_read_input_tokens": 405587,
+  "output_tokens": 5068,
+  "output_tokens_details": {
+   "thinking_tokens": 1296
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 49691,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1145,
+    "cache_read_input_tokens": 58125,
+    "cache_creation_input_tokens": 732,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 732
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash isn't a bug in our code. A single bit of `fabd`'s own code was flipped in memory, so the process jumped to an address that isn't mapped.\n\n**What the core shows**\n- Thread 1 (the `ServeBilling` worker) died with SIGSEGV at `0x55aa5bb4a650`. That address is outside every mapping in the core and has no code.\n- Frame 1 is `ComputeFee(plan=0, units=10)` at `app.cpp:347`. The instruction at `ComputeFee+4` is a direct `call` whose target should be `RateFor(int)` at `0x55aa5bf4a650`.\n- On disk that instruction is `e8 d7 ff ff ff`, a call to `RateFor`. In the core it is `e8 d7 ff bf ff`, which lands at `0x55aa5bb4a650`.\n- I dumped the whole 12 KB `.text` region from the core and compared it with the file on disk. Exactly one byte differs, `0xff` in the file and `0xbf` in the core. That is a single flipped bit (bit 6).\n- `RateFor` itself is intact in the core, and the `call` is the only changed byte in `.text`. The crash is not a bad function pointer.\n- `plugin.so` was not loaded when the process died. `libvendor.so` is loaded, but only its own address range is mapped and nothing from it is on the crashing stack. The other 21 threads are idle in a pool wait, `StatsPoller` sleeps and `ControlReader`.\n\n**Why I think hardware or an outside writer**\n- `.text` is mapped read-only, so our code can't write there by accident. A wild pointer would normally damage more than one byte.\n- A lone bit flip in a read-only code page points to a memory fault (a failing DIMM, or no ECC). The other possibility is something external patching the process through `/proc/pid/mem` or ptrace. I can't tell which from the core alone.\n- Nothing in the core points to `fabd`, `plugin.so` or the vendor library.\n\nRoot cause: A single-bit corruption (`0xff` became `0xbf`) of the read-only `call RateFor` instruction in `ComputeFee` (`fabd`, `.text` offset `0x5677`). It sent the call to unmapped address `0x55aa5bb4a650`. The cause looks like a memory hardware fault or an external memory writer, not a software defect.\n\nFix here: There is no source change to make in `fabd` or `plugin.so`. Run a memory test and check ECC/EDAC and `mcelog` on the host that produced this core. Replace the faulty DIMM or move the service to another host. Also rule out anything that writes to the process through `/proc/pid/mem` or ptrace.",
+ "error": null
+}

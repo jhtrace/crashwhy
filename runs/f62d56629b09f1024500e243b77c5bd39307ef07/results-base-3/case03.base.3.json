@@ -1,0 +1,84 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 35.6,
+ "tool_calls": 20,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case03/",
+  "core-file /tmp/cases/case03/core",
+  "set solib-search-path /tmp/cases/case03",
+  "info sharedlibrary",
+  "x/12i $pc-24",
+  "info registers",
+  "frame 1",
+  "info symbol 0x55a898d20000",
+  "info proc mappings",
+  "disassemble PumpRing",
+  "p/x *(long*)g_ring@4",
+  "info threads",
+  "info symbol 0x55a898d1e960",
+  "x/40gx g_ring",
+  "info symbol g_ring"
+ ],
+ "turns": 21,
+ "cost_usd": 0.1299417,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 18892,
+  "cache_read_input_tokens": 187657,
+  "output_tokens": 3556,
+  "output_tokens_details": {
+   "thinking_tokens": 826
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 18892,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1480,
+    "cache_read_input_tokens": 26534,
+    "cache_creation_input_tokens": 1525,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1525
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "**What I found**\n\n- Thread 1 (LWP 2723) crashed with SIGSEGV in `vendor_checksum()` in `libvendor.so`. The caller is our `PumpRing()` at `app.cpp:167`, running on a worker thread.\n- `PumpRing` loads the global `g_ring` and calls `vendor_checksum(g_ring->ptr, g_ring->len)`. It takes no lock and holds no ownership.\n- The `vendor_checksum` loop is a plain FNV-1a byte loop. It faulted at `rdi=0x55a898d20000`, which is just past the end of fabd's data segment. The end pointer was `ptr+len`, with `len=0x2bf93efe3f0869b8`, so the loop ran off the mapped memory. The vendor code is doing what it was told.\n- `g_ring` is a dangling pointer. The memory it points to (`0x55a8d6253e30`) no longer holds a ring:\n  - The first word, which `PumpRing` reads as `ptr`, is `0x55a898d1e960`. That is the vtable for `std::thread::_State_impl<... ServeRing()::{lambda()#3}>`, so the memory was freed and reused as a `std::thread` state object created in `ServeRing`.\n  - The second word, which `PumpRing` reads as `len`, is garbage.\n  - The adjacent chunk is a freed malloc chunk with `fd`/`bk` pointing at `main_arena`.\n- Other threads: the pool workers are idle on a futex, and the others are in sleep or read. Nothing else is in a faulting state.\n\nThis is a use-after-free (a race between `ServeRing` and `PumpRing`). `ServeRing` frees or replaces the ring while `PumpRing` is still reading `g_ring`. I couldn't read the source (`/src/fabd/app.cpp` isn't available), so I haven't confirmed where the free happens.\n\nRoot cause: `PumpRing` (`app.cpp:167`) reads the global `g_ring` without synchronisation or ownership after `ServeRing` has freed it. The memory was reused as a thread-state object, so it passed a bogus `ptr`/`len` to `vendor_checksum`, which ran past the end of the mapping. The bug is in our code, not in `libvendor.so`.\n\nFix here: in `fabd` (`app.cpp`), make `g_ring`'s lifetime safe. Either hold it with a `std::shared_ptr` that `PumpRing` copies before use, or guard the free in `ServeRing` and the read in `PumpRing` with the same mutex. Also have `ServeRing` join `PumpRing`'s thread, or stop it, before freeing the ring.",
+ "error": null
+}

@@ -1,0 +1,73 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 25.1,
+ "tool_calls": 14,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "bt 15",
+  "frame 1",
+  "info locals",
+  "list app.cpp:440,460",
+  "x/25i 0x000055fefbe868de-80",
+  "info registers rdi rsi rax rbx rcx rdx",
+  "x/14i CloseSession",
+  "thread apply all bt 6"
+ ],
+ "turns": 15,
+ "cost_usd": 0.1391552,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 25493,
+  "cache_read_input_tokens": 136732,
+  "output_tokens": 2347,
+  "output_tokens_details": {
+   "thinking_tokens": 233
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25493,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 874,
+    "cache_read_input_tokens": 20171,
+    "cache_creation_input_tokens": 14488,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 14488
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null `g_session` in our own `fabd` code: `HandleRequest` read it after another thread had closed the session. It is a race with no locking and no null check.\n\n- **Where it crashed:** thread 1 is in `strlen`, called from `HandleRequest(what=\"stats\")` at `app.cpp:455`. The disassembly shows `g_session` being loaded and `strlen(g_session + 4)` called, a string field at offset 4. `rdi` is `0x4`, so `g_session` was NULL.\n- **What cleared it:** `CloseSession()`, which `OnDisconnect()` calls, saves `g_session`, sets it to NULL, then closes the fd and frees the struct. Nothing in either function takes a lock.\n- **Why it races:** `HandleRequest` runs on a worker thread and has no null check. The other threads are idle pool workers, `StatsPoller` threads and the `ControlReader` thread. A disconnect that arrives during a \"stats\" request clears the pointer between the request starting and `HandleRequest` reading it.\n- **Not the vendor library:** `libvendor.so` isn't on any crashing stack. `HandleRequest` didn't reach `vendor_render`, and the crash happened before that call.\n- **What I couldn't confirm:** the source isn't in the core, so I couldn't see which thread called `OnDisconnect`. If it was `ControlReader` at `app.cpp:56`, that is our code too. If it is a callback from `libvendor.so`, the fix is still in our code.\n\nRoot cause: `g_session` is a global that `CloseSession`/`OnDisconnect` frees and sets to NULL with no synchronization, while `HandleRequest` (`app.cpp:455`) reads it without a check. A disconnect during a \"stats\" request makes `strlen(g_session + 4)` crash on NULL, a use-after-free/null race in our code.\n\nFix here: `fabd` `app.cpp`. Protect `g_session` with a mutex, or hold it as a `shared_ptr` that `HandleRequest` copies at entry. Check for null before the `strlen` at line 455, and make `CloseSession`/`OnDisconnect` swap the pointer and free it under the same lock.",
+ "error": null
+}

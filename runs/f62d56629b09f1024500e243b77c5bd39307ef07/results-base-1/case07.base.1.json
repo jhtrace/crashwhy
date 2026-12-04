@@ -1,0 +1,95 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 61.6,
+ "tool_calls": 25,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case07/core",
+  "set solib-search-path /tmp/cases/case07",
+  "info sharedlibrary",
+  "thread apply all bt 6",
+  "info proc mappings",
+  "thread 1",
+  "frame 1",
+  "x/12i $pc-30",
+  "info symbol 0x55aa5bf4a679",
+  "x/8i 0x55aa5bf4a650",
+  "x/6xb 0x55aa5bf4a674",
+  "info files",
+  "shell objdump -d --no-show-raw-insn /tmp/cases/case07/fabd --disassemble=_Z10ComputeFeeii | head -12; readelf -lW /tmp/cases/case07/fabd | grep LOAD; ls /tmp/cases/case07",
+  "shell xxd -s 0x5674 -l 8 /tmp/cases/case07/fabd; nm -C /tmp/cases/case07/fabd | grep -i -E \"plugin|RateFor\"; nm -D /tmp/cases/case07/plugin.so | head -20",
+  "info proc mappings",
+  "shell objdump -d --no-show-raw-insn -M intel /tmp/cases/case07/plugin.so | sed -n '/<plugin_init>/,$p' | head -60; objdump -d --no-show-raw-insn -M intel /tmp/cases/case07/libvendor.so | sed -n '/<RegisterTimer>/,$p' | head -80",
+  "shell objdump -d --no-show-raw-insn -M intel /tmp/cases/case07/plugin.so | sed -n '/<OnFlush>/,/<plugin_init>/p'; objdump -d --no-show-raw-insn -M intel /tmp/cases/case07/libvendor.so | sed -n '/<.text>/,$p;/<RegisterTimer/,$p' | head -90; nm -D /tmp/cases/case07/libvendor.so",
+  "shell nm -C /tmp/cases/case07/fabd | grep -i -E \"timer|Stats|g_\"; objdump -d --no-show-raw-insn -M intel /tmp/cases/case07/fabd | sed -n '/<RegisterTimer/,/^$/p;/<StatsPoller/,/^$/p' | head -80",
+  "x/16gx &g_timers",
+  "x/24xb 0x55aa5bf4a670",
+  "shell cd /tmp && gdb -batch -ex 'core-file /tmp/cases/case07/core' -ex 'dump binary memory /tmp/text_core.bin 0x55aa5bf48000 0x55aa5bf4b000' /tmp/cases/case07/fabd >/dev/null 2>&1; dd if=/tmp/cases/case07/fabd bs=4096 skip=3 count=3 2>/dev/null | cmp -l - /tmp/text_core.bin | head"
+ ],
+ "turns": 26,
+ "cost_usd": 0.34919690000000003,
+ "usage": {
+  "input_tokens": 34,
+  "cache_creation_input_tokens": 56965,
+  "cache_read_input_tokens": 581289,
+  "output_tokens": 6314,
+  "output_tokens_details": {
+   "thinking_tokens": 2146
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 56965,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1185,
+    "cache_read_input_tokens": 65128,
+    "cache_creation_input_tokens": 1003,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1003
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a single flipped bit in the loaded `fabd` code, so I found no software bug in `fabd`, `plugin.so` or `libvendor.so`.\n\n- **Crash site:** thread 1 (a `ServeBilling` worker) took SIGSEGV at `0x55aa5bb4a650`, an address that isn't mapped. The caller is `ComputeFee(plan=0, units=10)` at `app.cpp:347`, in its first instruction after the prologue (`ComputeFee+4`).\n- **Bad call:** that instruction is a direct call to `RateFor(int)`, which is at `0x55aa5bf4a650`. The call target is 0x400000 too low.\n- **Corrupt byte:** in the core, the call bytes are `e8 d7 ff bf ff`. The `fabd` file on disk has `e8 d7 ff ff ff`.\n- **One byte differs:** I dumped the whole 12 KB `.text` region from the core and compared it with the file. Exactly one byte differs, at `0x55aa5bf4a677`: `0xff` in the file, `0xbf` in memory, so bit 6 was cleared.\n- **Not our code:**\n  - `.text` is mapped read-only and executable, so no `fabd` or `plugin.so` store can reach it.\n  - `plugin.so` (`OnFlush`, `plugin_init`, `plugin_shutdown`) only touches its own `calloc`'d state.\n  - `libvendor.so` has just `vendor_checksum` and `vendor_render`.\n  - `g_timers` is empty in the core, so a stale timer is not involved.\n- **Other threads:** all other threads are idle in `PoolWorker` waits, `StatsPoller` sleeps or `ControlReader`'s read, and the main thread is joining the crashed worker. None of them is hung.\n- **Caveat:** this core can't tell a hardware fault from tampering. A bit flip in RAM, the page cache or the disk copy is the likeliest cause. A tool or process patching the executable's page would look the same.\n\n**Root cause:** One bit of the `fabd` executable's code page was corrupted in memory (the call to `RateFor` at `ComputeFee+4`), so `ComputeFee` called an unmapped address and crashed with SIGSEGV. The cause is a memory, hardware or tampering fault, not a logic error in `fabd`, `plugin.so` or `libvendor.so`.\n\n**Fix here:** Nothing in the source needs changing. Run memtest or check ECC/MCE logs on the host that ran this process, and replace the host or DIMM if they show errors. Redeploy `/opt/fabd/fabd` and check its hash against the build, because the page cache may hold the bad copy. Look for anything that writes to the process's code pages, such as a debugger, injector or live patcher. If it recurs on healthy hardware, collect another core and diff `.text` against the binary again.",
+ "error": null
+}
