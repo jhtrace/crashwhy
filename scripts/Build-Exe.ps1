@@ -97,6 +97,8 @@ VSVersionInfo(
 "@ | Set-Content -Path $versionFile -Encoding utf8NoBOM
 
 $promptsData = "{0};mcp_windbg/prompts" -f (Join-Path $repo "src\mcp_windbg\prompts\*.prompt.md")
+# draw_crash_map reads its page template through Path(__file__).parent too.
+$crashMapData = "{0};mcp_windbg" -f (Join-Path $repo "src\mcp_windbg\crash_map.html")
 
 $pyinstallerArgs = @(
     "--noconfirm"
@@ -106,6 +108,7 @@ $pyinstallerArgs = @(
     "--name", "mcp-windbg"
     "--paths", (Join-Path $repo "src")
     "--add-data", $promptsData
+    "--add-data", $crashMapData
     "--version-file", $versionFile
     "--icon", (Join-Path $repo "assets\mcp-windbg.ico")
     "--distpath", $OutputPath

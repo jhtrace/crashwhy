@@ -125,6 +125,25 @@ class TriageThreads(BaseModel):
     timeout_seconds: Optional[int] = Field(default=None, description="Override the timeout (seconds) for each debugger command the triage runs.")
 
 
+class StoryStep(BaseModel):
+    """One step of the AI's own account of what happened, drawn on the crash map."""
+    text: str = Field(description="One or two sentences: what happened at this step, naming the source line to check.")
+    threads: List[int] = Field(default_factory=list, description="Thread indexes (as triage_threads numbers them) this step is about.")
+    functions: List[str] = Field(default_factory=list, description="Functions on those threads' stacks this step is about, module!function or function.")
+    objects: List[str] = Field(default_factory=list, description="Variables or locks this step is about, as the triage names them (e.g. app!g_config).")
+    source: Optional[str] = Field(default=None, description="file:line to show next to the step.")
+    title: Optional[str] = Field(default=None, description="A short heading, e.g. 'Likely order, 2 of 4'.")
+
+
+class DrawCrashMap(BaseModel):
+    """Parameters for drawing a user-mode session as a crash map page."""
+    session_id: str = Field(description="A session_id from open_cdb_dump or open_cdb_remote.")
+    output_path: Optional[str] = Field(default=None, description="Where to write the .html page. Default: crash-map-<session>.html next to the dump, or in the temp folder.")
+    source_dirs: List[str] = Field(default_factory=list, description="Folders to look in for source files the PDB names, when the paths it records do not exist on this machine (for example a build server's D:\\a\\... paths). Files are matched by name and by trailing path.")
+    story: List[StoryStep] = Field(default_factory=list, description="Your own account of what happened, in order, once you have checked the triage against the code. Each step is drawn as AI reasoning, after the steps the triage reads from the dump and the code.")
+    timeout_seconds: Optional[int] = Field(default=None, description="Override the timeout (seconds) for each debugger command, if the triage has to run.")
+
+
 class CloseCdbSession(BaseModel):
     """Parameters for closing a user-mode (cdb) session."""
     session_id: str = Field(description="The cdb session_id to close.")
@@ -284,6 +303,22 @@ def _all_tools():
             On a running remote target the first command breaks in, as with run_cdb_command.
             """,
             inputSchema=TriageThreads.model_json_schema(),
+        ),
+        Tool(
+            name="draw_crash_map",
+            description="""
+            Draw a user-mode session (open_cdb_dump, open_cdb_remote) as one offline HTML page for a
+            person to look at: each group of threads is a column of its stack frames, the variables
+            and locks the triage followed sit above them, and lines join each frame to what it
+            reads, writes, holds or waits for. A step-by-step story walks through the evidence,
+            and every step says whether it was read from the dump, read from the code, or inferred
+            (the likely order of events, to check against the source). Pass `story` to add your
+            own account of what happened, drawn as AI reasoning. Source lines are shown next to
+            each step when the source files are on this machine (pass source_dirs when the PDB's
+            paths are from another machine). Returns the page's path; tell the user to open it.
+            Uses the result of the last triage_threads on the session, or runs it.
+            """,
+            inputSchema=DrawCrashMap.model_json_schema(),
         ),
         Tool(
             name="open_core_dump",

@@ -1,5 +1,6 @@
 import os
 import functools
+import tempfile
 import re
 from collections import deque
 import traceback
@@ -18,7 +19,7 @@ from .debug_session import DEFAULT_WAIT_FOR_BREAK_TIMEOUT, MAX_RETAINED_LINE_CHA
 from .kd_session import KDSession
 from .gdb_session import GDBSession
 from .filter_script import FilterScript, load_filter_script
-from . import kernel_triage, thread_triage
+from . import crash_map, kernel_triage, thread_triage
 from .server_api import (
     ListDumps,
     OpenCdbDump,
@@ -28,6 +29,7 @@ from .server_api import (
     RunCdbCommand,
     RunKdCommand,
     TriageThreads,
+    DrawCrashMap,
     OpenCoreDump,
     RunGdbCommand,
     CloseGdbSession,
@@ -577,6 +579,11 @@ def _create_server(
                     _handle_triage_threads, TriageThreads(**arguments), timeout
                 ), call_id)
 
+            if name == "draw_crash_map":
+                return filter_tool_content(name, await _run_debugger_handler(
+                    _handle_draw_crash_map, DrawCrashMap(**arguments), timeout
+                ), call_id)
+
             if name == "close_cdb_session":
                 close_args = CloseCdbSession(**arguments)
                 return filter_tool_content(name, await _run_debugger_handler(
@@ -906,8 +913,49 @@ def _create_server(
         if kind == "kd":
             report = kernel_triage.triage_kernel(session, effective)
         else:
-            report = thread_triage.triage_threads(session, effective)
+            triage = thread_triage.run_triage(session, effective)
+            # Kept so draw_crash_map can draw it without running the triage again.
+            record["last_triage"] = triage
+            report = thread_triage.render(triage)
         return [TextContent(type="text", text="".join(init) + report)]
+
+    def _handle_draw_crash_map(args: DrawCrashMap, server_timeout) -> list[TextContent]:
+        record = _sessions.get(args.session_id, {})
+        if record and record.get("kind") != "cdb":
+            raise MCPError(INVALID_PARAMS, (
+                "draw_crash_map works on user-mode sessions (open_cdb_dump, open_cdb_remote) for now; "
+                f"{args.session_id} is a {record.get('kind')} session."))
+        session = _require_session(args.session_id, "cdb")
+        triage = record.get("last_triage")
+        if triage is None:
+            effective = _effective_timeout(args.timeout_seconds, CDB_COMMAND_TIMEOUT, server_timeout)
+            pending = record.pop("pending_init", None)
+            if pending:
+                _init_sections(session, pending, effective)
+            triage = thread_triage.run_triage(session, effective)
+            record["last_triage"] = triage
+        path = args.output_path
+        if not path:
+            label = record.get("label", "")
+            dump = label[5:] if label.startswith("dump ") else ""
+            folder = os.path.dirname(dump) if dump and os.path.isdir(os.path.dirname(dump) or ".") else ""
+            folder = folder or tempfile.gettempdir()
+            path = os.path.join(folder, f"crash-map-{args.session_id}.html")
+        story = [step.model_dump() for step in args.story]
+        written, model = crash_map.write_map(triage, path, story=story, source_dirs=args.source_dirs)
+        found = len(model["sources"])
+        wanted = len({s["source"].rsplit(":", 1)[0] for s in model["steps"] if s.get("source")})
+        lines = [
+            f"Crash map written to {written}",
+            f"{len(model['towers'])} thread groups, {len(model['objects'])} objects, {len(model['steps'])} steps "
+            f"({sum(1 for s in model['steps'] if s['evidence'] == 'inferred')} inferred, "
+            f"{sum(1 for s in model['steps'] if s['evidence'] == 'ai')} yours).",
+        ]
+        if wanted and not found:
+            lines.append("No source file was found on this machine, so the page shows file:line without the "
+                         "code. Pass source_dirs with the folder that holds the source to show it.")
+        lines.append("Open it in a browser; it needs no network.")
+        return [TextContent(type="text", text="\n".join(lines))]
 
     def _handle_close(session_id, kind, resume=None) -> list[TextContent]:
         try:

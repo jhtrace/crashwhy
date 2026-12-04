@@ -1868,7 +1868,12 @@ def _machine(session, timeout: int) -> Tuple[int, bool]:
 
 
 def triage_threads(session, timeout: int) -> str:
-    """Collect, analyze and render in one call.
+    """Collect, analyze and render in one call."""
+    return render(run_triage(session, timeout))
+
+
+def run_triage(session, timeout: int) -> Triage:
+    """Collect and analyze, returning the result for :func:`render` or the crash map.
 
     Two passes: the first ranks the threads, the second reads variables on the
     frames the ranking picked. Line information is switched off again at the
@@ -1893,4 +1898,4 @@ def triage_threads(session, timeout: int) -> str:
             "the dump with a 32-bit tool instead: C:\\Windows\\SysWOW64\\taskmgr.exe, "
             "or procdump without -64."
         ))
-    return render(triage)
+    return triage
