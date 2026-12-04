@@ -59,7 +59,9 @@ async def one(call, kind, target, out):
     tool, arg = OPEN[kind]
     args = {arg: str(dump)}
     if kind in ("cdb", "kd"):
-        args["symbols_path"] = str(dump.parent)
+        # The runner has no _NT_SYMBOL_PATH: without Microsoft's symbols the system frames
+        # (critical sections, heap, fail fast) cannot be read.
+        args["symbols_path"] = f"{dump.parent};srv*C:\\symcache*https://msdl.microsoft.com/download/symbols"
         args["timeout_seconds"] = 900
     if kind == "gdb":
         exe = next((x for x in dump.parent.iterdir() if x.is_file() and x.stat().st_mode & 0o111
@@ -71,7 +73,12 @@ async def one(call, kind, target, out):
     text = opened.content[0].text
     session = re.search(r"session_id: (\S+)", text).group(1)
     html = out / f"{kind}-{name}.html"
+    (out / f"{kind}-{name}.open.txt").write_text(text, encoding="utf-8")
     try:
+        if kind in ("cdb", "kd"):
+            triage = await call(None, CallToolRequestParams(name="triage_threads", arguments={
+                "session_id": session, "timeout_seconds": 900}))
+            (out / f"{kind}-{name}.triage.md").write_text(triage.content[0].text, encoding="utf-8")
         drawn = await call(None, CallToolRequestParams(name="draw_crash_map", arguments={
             "session_id": session, "output_path": str(html), "source_dirs": [str(dump.parent)],
             "timeout_seconds": 900}))

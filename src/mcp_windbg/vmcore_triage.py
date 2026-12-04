@@ -2355,12 +2355,16 @@ def picture(tr: "Triage") -> dict:
             fs = tr.fault_frames() if not hang else list(tr.prog.stack_trace(crashed))
         except Exception:
             fs = []
+        # khungtaskd only reports a task that is blocked: the hang is in the tasks it names.
+        reporter = comm(crashed) in ("khungtaskd",) or bool(re.search(r"blocked for more than", tr.oops or ""))
         threads.append({"ids": [pid(crashed)], "aliases": ["pid %d" % pid(crashed), "`%s`" % comm(crashed)],
                         "title": "%s (pid %d)" % (comm(crashed), pid(crashed)),
-                        "label": "panicking task", "event": True, "frames": frames(fs)})
+                        "label": "reported the hang" if reporter else "panicking task", "event": not reporter,
+                        "important": True, "frames": frames(fs)})
     for t, why in tr.focus[:8]:
         if crashed is not None and t.value_() == crashed.value_():
-            threads[0]["label"] = why
+            if threads[0]["event"]:
+                threads[0]["label"] = why
             continue
         try:
             fs = list(tr.prog.stack_trace(t))
