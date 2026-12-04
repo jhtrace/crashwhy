@@ -1,0 +1,86 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 33.2,
+ "tool_calls": 21,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case07/",
+  "core-file /tmp/cases/case07/core",
+  "set solib-search-path /tmp/cases/case07",
+  "info sharedlibrary",
+  "info frame",
+  "frame 1",
+  "info proc mappings",
+  "disassemble RunTimers",
+  "info functions Timer|Plugin|plugin",
+  "info variables",
+  "x/24gx &g_timers",
+  "info symbol 0x00007f28eab6d060",
+  "info symbol 0x000055b7b7f45840",
+  "x/s 0x000055b7b7f470d8",
+  "info symbol 0x00007f28eab69000",
+  "info functions ^(Register|Unload|Load|Serve|Timer|Add|Remove)"
+ ],
+ "turns": 22,
+ "cost_usd": 0.117877,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 17214,
+  "cache_read_input_tokens": 171270,
+  "output_tokens": 3185,
+  "output_tokens_details": {
+   "thinking_tokens": 538
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 17214,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 827,
+    "cache_read_input_tokens": 25282,
+    "cache_creation_input_tokens": 1100,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1100
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call through a timer callback that points into `plugin.so` after the plugin was unloaded.\n\n**Evidence**\n- Thread 1 died with SIGSEGV at `0x7f28eab68160`. That address is in no mapping, and `plugin.so` is absent from the module list and the mappings.\n- The caller is `RunTimers()` at `app.cpp:296`, on a `ServePlugins` worker thread. The faulting instruction is `call *%rbp`.\n- `g_timers` is an array of 24-byte entries: callback, argument, name.\n  - Entry 0 is `HeartbeatTimer` with the name `\"heartbeat\"`. It lives in `fabd` and is fine.\n  - Entry 1 has callback `0x7f28eab68160`, which is the crashing PC. Its name pointer is `0x7f28eab69000`, also unmapped.\n- The callback and its name string both sat in the plugin's code and rodata, so the plugin was loaded at that address once. I can't tell from the core how it was unloaded, because the only sign of it is the missing mapping. `dlclose` is the likely cause.\n- The `g_timers` entry was not removed. `RunTimers` copies the callback under `g_timerLock`, releases the lock, then calls it. Unloading the plugin can therefore happen between the copy and the call, or any time before it.\n\nI couldn't read `app.cpp`, because the source isn't on this machine. The above comes from the disassembly and the core.\n\nRoot cause: A timer registered by `plugin.so` stayed in `fabd`'s `g_timers` table after the plugin was unloaded. `RunTimers` then called the stale function pointer into unmapped memory.\n\nFix here: In `fabd`'s plugin unload path, remove every timer the plugin registered from `g_timers` before `dlclose`. Do this under `g_timerLock`, and make `RunTimers` wait for any in-flight callback to finish, since it currently calls outside the lock. Have `plugin.so` also cancel its own timers in its shutdown hook.",
+ "error": null
+}

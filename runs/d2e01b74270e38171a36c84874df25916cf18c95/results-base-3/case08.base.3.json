@@ -1,0 +1,82 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 33.0,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case08/",
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "frame 1",
+  "x/25i $pc-70",
+  "info registers rdi rsi rax rbx",
+  "x/12i 0x560bad88c870",
+  "thread apply all bt 6",
+  "disassemble ControlReader",
+  "info symbol 0x560bad88c8a0",
+  "info functions vendor_",
+  "find /b 0x560bad88b000, 0x560bad88d000, 0xa0, 0xc8, 0x88, 0xad",
+  "disassemble ServeSessions",
+  "disassemble 0x560bad88afc0,0x560bad88b0a0"
+ ],
+ "turns": 20,
+ "cost_usd": 0.1815714,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 30576,
+  "cache_read_input_tokens": 283914,
+  "output_tokens": 3082,
+  "output_tokens_details": {
+   "thinking_tokens": 433
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 30576,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 822,
+    "cache_read_input_tokens": 36753,
+    "cache_creation_input_tokens": 2989,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2989
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`fabd` crashed in `HandleRequest` (`/src/fabd/app.cpp:455`) because it read `g_session` after another thread had freed it and set it to NULL. I couldn't see which thread called `OnDisconnect`. I also had no source and didn't read the `ServeSessions` threads, so the race is inferred from the crash state and the disassembly.\n\n- **Crash:** thread 1 died with SIGSEGV inside `strlen`. The caller is `HandleRequest(\"stats\")`, which does `strlen(g_session + 4)`. `rdi` and `rax` are both `0x4`, so `g_session` was NULL when it was read.\n- **How it got NULL:** `OnDisconnect()` jumps to `CloseSession()`. That function copies `g_session`, sets the global to NULL, then calls `close(fd)` and `free()` on the old pointer. It takes no lock.\n- **Why it races:** `HandleRequest` loads `g_session` and dereferences it without a lock. It also doesn't check for NULL. A disconnect that lands between the two leaves it reading a NULL or freed pointer. Even without a NULL, it could read freed memory.\n- **Other threads:** the rest of the core looks like a normal idle state. Workers are waiting on `g_poolWake`, `StatsPoller` threads are sleeping, `ControlReader` is blocked in `read`, and `main` is joining the `ServeSessions` threads.\n- **Vendor code:** `libvendor.so` isn't at fault. The crash is in our `strlen` call, before `vendor_render` is called.\n\nRoot cause: `g_session` is shared between threads with no synchronization. `CloseSession`/`OnDisconnect` frees it and sets it to NULL while `HandleRequest` is still using it, and `HandleRequest` doesn't check for NULL.\n\nFix here: in `/src/fabd/app.cpp`, guard `g_session` with a mutex or `shared_ptr` in `CloseSession` and in `HandleRequest` (line 455). `HandleRequest` should take a reference or snapshot under the lock, return an error if the session is NULL, and keep the session alive until it finishes.",
+ "error": null
+}

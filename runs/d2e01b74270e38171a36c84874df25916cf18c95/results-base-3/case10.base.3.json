@@ -1,0 +1,77 @@
+{
+ "case": "case10",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 28.6,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case10/core",
+  "set solib-search-path /tmp/cases/case10",
+  "bt 15",
+  "info sharedlibrary",
+  "x/12i $pc-30",
+  "info registers",
+  "frame 1",
+  "info locals",
+  "x/25i 0x000055bfe54d40fb-80",
+  "info proc mappings",
+  "x/4gx 0x55bfe54d80e8",
+  "x/14i 0x55bfe54d40a0"
+ ],
+ "turns": 17,
+ "cost_usd": 0.10312660000000001,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 15782,
+  "cache_read_input_tokens": 140886,
+  "output_tokens": 2587,
+  "output_tokens_details": {
+   "thinking_tokens": 299
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15782,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 908,
+    "cache_read_input_tokens": 23632,
+    "cache_creation_input_tokens": 1316,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1316
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "PumpRing used `g_ring` after another thread had freed it, so the crash is a use-after-free race in our own code (fabd), not a bug in the vendor library.\n\n- **Crash site:** Thread 1 took SIGSEGV in `vendor_checksum+24` (`libvendor.so`), on `movzbl (%rdi),%edx`. `rdi` was `0x55bfe54d9000`, which is unmapped. It sits just past fabd's data segment.\n- **Caller:** The call came from `PumpRing()` at `app.cpp:167`. It loads `g_ring`, then calls `vendor_checksum(g_ring->data, g_ring->len)`.\n- **Bad arguments:** The length register held `0xc9f7dba393d3fc5f` (the end pointer is `rdi + len`), which is garbage. The data pointer is garbage too. `vendor_checksum` simply walked off the end of the mapped memory with those values.\n- **Where the garbage came from:** `ResetRing()` is the thread body of `ServeRing`'s lambda. It calls `free(g_ring->data)` and then `free(g_ring)`. It never sets `g_ring` to null and takes no lock that `PumpRing` also takes. The core shows `g_ring` still pointing at the freed block, `0x55c024db1e30`. That is the same value as `rbx`. Its memory has been recycled, and its first two fields now read as 0.\n- **Why it crashes:** `PumpRing` runs on another thread (there are 22 threads in the core). It read the stale `g_ring`, got reused heap contents as the buffer pointer and length, and passed them to the vendor checksum.\n\nRoot cause: Data race and use-after-free on the global `g_ring`. `ResetRing()` frees `g_ring->data` and `g_ring` while `PumpRing()` on another thread still reads them, with no synchronization and no nulling of the pointer. `PumpRing` then passed the stale pointer and length to `vendor_checksum`.\n\nFix here: In fabd's `app.cpp`, make `ResetRing` and `PumpRing` share one mutex, or use a `shared_ptr` or RCU-style swap. `ResetRing` should null or replace `g_ring` under the lock. `PumpRing` should hold the lock, or a reference, across the `vendor_checksum` call and check for null and a valid length first. `libvendor.so` needs no change.",
+ "error": null
+}

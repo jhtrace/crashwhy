@@ -1,0 +1,61 @@
+{
+ "case": "case08",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 13.8,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "list app.cpp:430,470",
+  "info locals",
+  "print g_session",
+  "x/8i $pc-20"
+ ],
+ "turns": 8,
+ "cost_usd": 0.0539946,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 8358,
+  "cache_read_input_tokens": 69786,
+  "output_tokens": 1356,
+  "output_tokens_details": {
+   "thinking_tokens": 42
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8358,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 659,
+    "cache_read_input_tokens": 16841,
+    "cache_creation_input_tokens": 683,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 683
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`HandleRequest` crashed in `strlen` because the global `g_session` was NULL. I couldn't read the source, since `app.cpp` isn't on this machine. The call chain below comes from the triage's line attributions plus the disassembly.\n\n- **Crash:** Thread 1 took SIGSEGV in `strlen` at fault address 0x4. It was called from `HandleRequest(\"stats\")` at `app.cpp:455`.\n- **Disassembly:** The code does `lea edi,[rax+0x4]` and then calls `strlen`. That means it passes `g_session->field` (at offset 4) to `strlen`.\n- **State:** `g_session` is `0x0` in the core, so the pointer passed to `strlen` was `NULL + 4`.\n- **Who cleared it:** The triage says `OnDisconnect` (`app.cpp:449`) calls `CloseSession` (`app.cpp:442`), which sets `g_session` to NULL. `main` sets it at `app.cpp:461`.\n- **Race:** `HandleRequest` has no NULL check and takes no lock against `CloseSession`. A request that was already running when a disconnect cleared the global therefore hit the NULL. The stats pollers or the control reader thread may be what races with the disconnect, but I didn't confirm which.\n\nRoot cause: `HandleRequest` (`app.cpp:455`) dereferences the global `g_session` with no check and no synchronization. `CloseSession`, called from `OnDisconnect` (`app.cpp:442`/`449`), set it to NULL while a request was in flight. The `strlen(g_session->field)` call then read address 0x4.\nFix here: In `app.cpp`, make `HandleRequest` take a local copy of the session pointer (a `shared_ptr` or a refcount) under the same mutex that `CloseSession` uses, and return early if it is NULL. `CloseSession` should only null or free the session under that mutex, after in-flight requests are done.",
+ "error": null
+}

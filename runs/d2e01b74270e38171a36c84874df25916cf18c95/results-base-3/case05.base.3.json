@@ -1,0 +1,80 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 36.5,
+ "tool_calls": 18,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case05/",
+  "core-file /tmp/cases/case05/core",
+  "set solib-search-path /tmp/cases/case05",
+  "info sharedlibrary",
+  "info proc mappings",
+  "x/3i $pc",
+  "frame 1",
+  "x/14i $pc-40",
+  "info symbol 0x55ea8b0a8679",
+  "x/8xb 0x55ea8b0a8674",
+  "info files",
+  "disassemble 0x00007fd7bb3a7060,0x00007fd7bb3a7296",
+  "info symbol 0x55ea8b0a8650"
+ ],
+ "turns": 19,
+ "cost_usd": 0.2119524,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 39153,
+  "cache_read_input_tokens": 187464,
+  "output_tokens": 3655,
+  "output_tokens_details": {
+   "thinking_tokens": 914
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 39153,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1232,
+    "cache_read_input_tokens": 40738,
+    "cache_creation_input_tokens": 7581,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 7581
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Status: I've traced the crash to a corrupted `call` instruction in `fabd`'s own code. The vendor library isn't involved.\n\n**What the core shows**\n- The program was `/opt/fabd/fabd --role 6`. Thread 1 died with SIGSEGV at PC `0x55ea8aca8650`, which isn't mapped. The mappings jump from nothing to `fabd` at `0x55ea8b0a3000`.\n- The stack is `ComputeFee(plan=0, units=10)` at `app.cpp:347`, called from the `ServeBilling` lambda at `app.cpp:371` on a `std::thread`. `plan=0` is a valid argument and nothing was dereferenced as null.\n- The faulting address is in `ComputeFee`'s first call. It starts at `0x55ea8b0a8670`, and its `call` at `+4` is `e8 d7 ff bf ff`.\n- A call that lands on `RateFor(int)` at `0x55ea8b0a8650` would have the offset `d7 ff ff ff`. The offset in memory is `d7 ff bf ff`, which is `0x400000` too low.\n- That puts the target at `0x55ea8aca8650`, which is exactly `RateFor`'s address minus `0x400000`.\n- The difference from the correct bytes is one bit in one byte (`0xff` became `0xbf`) inside the `.text` page of `fabd`.\n- `libvendor.so` (`vendor_checksum` and `vendor_render`) isn't on the stack. Its disassembly has no `mprotect` or code-patching calls.\n\n**What I did not check**\n- I couldn't compare the bytes against the on-disk `fabd` binary, so I haven't proved the file itself is fine. Tools were limited to the debugger.\n- The compiler doesn't emit a call like this, so the corruption most likely happened after the binary was built or loaded.\n- Candidate causes are a bad on-disk or deployed copy of `fabd`, a memory or page-cache bit flip, or something writing into the code page at runtime. Some code could have done that by calling `mprotect` on `.text` and then writing past a buffer.\n\nRoot cause: The `call RateFor` instruction at the start of `ComputeFee` (`app.cpp:347`) has one bit flipped in its offset (`ff` became `bf`). It jumps to unmapped address `0x55ea8aca8650`, which is `RateFor` minus `0x400000`, and the thread crashes with SIGSEGV. This is corrupted code in `fabd`'s `.text` page, not a logic bug in `ComputeFee` or in the vendor library.\n\nFix here: Check `/opt/fabd/fabd` against the build's checksum and redeploy a clean copy. If the on-disk file is fine, suspect the host's memory (ECC or memtest logs) or runtime writes into `fabd`'s code, such as `mprotect` on `.text` or a buffer overrun in our own code or `plugin.so`. There is no source change to make in `ComputeFee` itself.",
+ "error": null
+}

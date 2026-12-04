@@ -1,0 +1,89 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 36.5,
+ "tool_calls": 22,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case07/",
+  "core-file /tmp/cases/case07/core",
+  "set solib-search-path /tmp/cases/case07",
+  "info sharedlibrary",
+  "frame 1",
+  "info proc mappings",
+  "disassemble /s RunTimers",
+  "info symbol 0x00007f28eab68160",
+  "info variables timer",
+  "x/24gx 0x55b7b7f4a1c0",
+  "info symbol 0x00007f28eab6d100",
+  "info functions Timer|dlclose|Plugin|Unload|Load",
+  "ptype Timer",
+  "x/s 0x55b7b7f470d8",
+  "info functions ^_Z|^[A-Z]",
+  "x/s 0x00007f28eab69000",
+  "x/2i 0x00007f28eab68160",
+  "info functions Serve|Register|Timer|plugin"
+ ],
+ "turns": 23,
+ "cost_usd": 0.1285385,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 18215,
+  "cache_read_input_tokens": 197105,
+  "output_tokens": 3592,
+  "output_tokens_details": {
+   "thinking_tokens": 575
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 18215,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 914,
+    "cache_read_input_tokens": 26543,
+    "cache_creation_input_tokens": 838,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 838
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call into code that was unloaded. Timer slot 1 in `g_timers` still holds a callback from a plugin that has since been unmapped.\n\n**Evidence**\n- Thread 1 died with SIGSEGV at PC `0x7f28eab68160`. That address is in no mapping, and gdb can't read memory there.\n- Frame 1 is `RunTimers()` at `app.cpp:296`, called from the `ServePlugins` worker thread. It is at `call *%rbp`, which calls each registered timer's `fn` pointer.\n- `g_timers[8]` is a `Timer {fn, ctx, name}`.\n  - Slot 0 is valid. Its `fn` is in `fabd`, and its name is `\"heartbeat\"`.\n  - Slot 1 has `fn=0x7f28eab68160`, `ctx=0x55b7eb26cd60` (a heap pointer), and `name=0x7f28eab69000`. The callback and the name string both point into the same unmapped page range.\n- The mapping list shows `libvendor.so`, libc, libstdc++ and the others, but not `plugin.so`. The gap sits between `libgcc_s` and `libvendor.so`, so `plugin.so` was loaded at that address and then `dlclose`d.\n- The timer was never unregistered. `RunTimers` copies `fn` and `ctx` under `g_timerLock`, releases the lock, and then calls `fn` with no check. It has no way to know the entry is stale.\n\n**Caveats**\n- I didn't see the `dlclose` or the timer registration code, because the source isn't on this machine.\n- Because `plugin.so` isn't mapped, I couldn't name the callback. I'm inferring it was registered by `plugin.so` from where the addresses sit.\n- This isn't a bug in `libvendor.so`. It is mapped and not involved in the crash.\n\nRoot cause: A timer registered by `plugin.so` stayed in `fabd`'s `g_timers` table after the plugin was `dlclose`d. `RunTimers` later called its function pointer, which now points to unmapped memory, and that raised the SIGSEGV.\n\nFix here: In `fabd`, make the plugin unload path (`ServePlugins` in `app.cpp`) remove the plugin's timers from `g_timers` under `g_timerLock` before it calls `dlclose`. Also make `RunTimers` (`app.cpp:290-296`) safe against unload racing a callback. Either hold the lock or a reference on the plugin while calling `fn`, or have `plugin.so` unregister its timers in its own shutdown or destructor hook.",
+ "error": null
+}
