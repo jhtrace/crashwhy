@@ -1,0 +1,249 @@
+commit acad98420f5d8fd8177d9b36a0da408411a01b63
+Author: Daniel Lemire <lemire@gmail.com>
+Date:   Mon Mar 6 21:53:17 2023 -0500
+
+    Cleaning.
+---
+ README.md                  | 13 ++++++++++++-
+ cpp/roaring.hh             | 13 ++++++++++++-
+ fuzz/croaring_fuzzer.c     | 26 +++-----------------------
+ fuzz/croaring_fuzzer_cc.cc | 19 ++++++++++++-------
+ include/roaring/roaring.h  |  9 +++++++++
+ tests/cpp_example2.cpp     |  6 +++++-
+ 6 files changed, 53 insertions(+), 33 deletions(-)
+
+diff --git a/README.md b/README.md
+index f24f882..551d86a 100644
+--- a/README.md
++++ b/README.md
+@@ -287,6 +287,11 @@ int main() {
+     uint32_t expectedsize = roaring_bitmap_portable_size_in_bytes(r1);
+     char *serializedbytes = malloc(expectedsize);
+     roaring_bitmap_portable_serialize(r1, serializedbytes);
++    // For additional safety, you may replace roaring_bitmap_portable_deserialize by
++    // roaring_bitmap_portable_deserialize_safe.
++    // Note: it is expected that the input follows the specification
++    // https://github.com/RoaringBitmap/RoaringFormatSpec
++    // otherwise the result may be unusable.
+     roaring_bitmap_t *t = roaring_bitmap_portable_deserialize(serializedbytes);
+     assert(roaring_bitmap_equals(r1, t));  // what we recover is equal
+     roaring_bitmap_free(t);
+@@ -298,6 +303,9 @@ int main() {
+            expectedsize);  // sizeofbitmap would be zero if no bitmap were found
+     // we can also read the bitmap "safely" by specifying a byte size limit:
+     t = roaring_bitmap_portable_deserialize_safe(serializedbytes, expectedsize);
++    // It is still necessary for the content of seriallizedbytes to follow
++    // the standard: https://github.com/RoaringBitmap/RoaringFormatSpec
++    // This is guaranted when calling 'roaring_bitmap_portable_deserialize'.
+     assert(roaring_bitmap_equals(r1, t));  // what we recover is equal
+     roaring_bitmap_free(t);
+ 
+@@ -422,7 +430,10 @@ int main() {
+     uint32_t expectedsize = r1.getSizeInBytes();
+     char *serializedbytes = new char[expectedsize];
+     r1.write(serializedbytes);
+-    Roaring t = Roaring::read(serializedbytes);
++    // readSafe will not overflow, but the resulting bitmap
++    // is only valid and usable if the input follows the
++    // Roaring specification: https://github.com/RoaringBitmap/RoaringFormatSpec/
++    Roaring t = Roaring::readSafe(serializedbytes);
+     assert(r1 == t);
+     delete[] serializedbytes;
+ 
+diff --git a/cpp/roaring.hh b/cpp/roaring.hh
+index d48ebda..2e04995 100644
+--- a/cpp/roaring.hh
++++ b/cpp/roaring.hh
+@@ -567,7 +567,18 @@ public:
+     /**
+      * Read a bitmap from a serialized version, reading no more than maxbytes
+      * bytes.  This is meant to be compatible with the Java and Go versions.
+-     *
++     * The function itself is safe in the sense that it will not cause buffer overflows.
++     * However, for correct operations, it is assumed that the bitmap read was once
++     * serialized from a valid bitmap. If you provided an incorrect input (garbage), then the
++     * bitmap read may not be in a valid state and following operations may not lead
++     * to sensible results. It is your responsability to ensure that the input bytes
++     * follow the format specification if you want a usable bitmap:
++     * https://github.com/RoaringBitmap/RoaringFormatSpec
++     * In particular, the serialized array containers need to be in sorted order, and the
++     * run containers should be in sorted non-overlapping order. This is is guaranteed to
++     * happen when serializing an existing bitmap, but not for random inputs.
++     * Note that this function assumes that your bitmap was serialized in *portable* mode
++     * (which is the default with the 'write' method).
+      */
+     static Roaring readSafe(const char *buf, size_t maxbytes) {
+         roaring_bitmap_t * r =
+diff --git a/fuzz/croaring_fuzzer.c b/fuzz/croaring_fuzzer.c
+index 00d2cf4..c97f411 100644
+--- a/fuzz/croaring_fuzzer.c
++++ b/fuzz/croaring_fuzzer.c
+@@ -20,31 +20,11 @@
+ #include "roaring/roaring.h"
+ 
+ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size){
+-    roaring_statistics_t stats;
+-    bool answer = true;
++int LLVMFuzzerTestOneInput(const char *data, size_t size) {
++    // We test that deserialization never fails.
+     roaring_bitmap_t* bitmap = roaring_bitmap_portable_deserialize_safe(data, size);
+     if(bitmap) {
+-        /*
+-        uint64_t card1 = roaring_bitmap_get_cardinality(bitmap);
+-        roaring_bitmap_statistics(bitmap, &stats);
+-        unsigned universe_size = stats.max_value + 1;
+-        roaring_bitmap_t *inverted = roaring_bitmap_flip(bitmap, 0U, universe_size);
+-        if(inverted) {
+-            roaring_bitmap_t *double_inverted = roaring_bitmap_flip(inverted, 0U, universe_size);
+-            if(double_inverted)
+-            {
+-                answer = (roaring_bitmap_get_cardinality(inverted) + roaring_bitmap_get_cardinality(bitmap) == universe_size);
+-                if (answer) answer = roaring_bitmap_equals(bitmap, double_inverted);
+-                if (!answer) {
+-                    printf("Bad flip\n\nbitmap1:\n");
+-                    roaring_bitmap_printf_describe(bitmap);  // debug
+-                    printf("\n\nflipped:\n");
+-                    roaring_bitmap_printf_describe(inverted);  // debug
+-                }
+-                roaring_bitmap_free(double_inverted);
+-            }
+-            roaring_bitmap_free(inverted);
+-        }*/
++        // The bitmap may not be usable if it does not follow the specification.
+         roaring_bitmap_free(bitmap);
+     }
+     return 0;
+diff --git a/fuzz/croaring_fuzzer_cc.cc b/fuzz/croaring_fuzzer_cc.cc
+index e54b0bd..1c1e39e 100644
+--- a/fuzz/croaring_fuzzer_cc.cc
++++ b/fuzz/croaring_fuzzer_cc.cc
+@@ -129,17 +129,22 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+ 
+   // Safe read from serialized
+   std::vector<char> read_buffer = fdp.ConsumeBytes<char>(100);
+-  std::vector<char> write_buffer = {0};
+-  try {
++  {
+     roaring::Roaring read_safely =
+         roaring::Roaring::readSafe(read_buffer.data(), read_buffer.size());
+-    write_buffer.resize(read_safely.getSizeInBytes());
+-    read_safely.write(write_buffer.data(), fdp.ConsumeBool());
+-    assert(write_buffer == read_buffer);
+-  } catch (const std::runtime_error &) {
+-    // Do nothing.
++    // The above is guaranteed to be safe. However, read_safely is maybe
++    // in an improper state and it cannot be used safely (including for
++    // reserialization).
+   }
+ 
++  // The bitmap b can be serialized and re-read.
++  std::size_t expected_size_in_bytes = b.getSizeInBytes();
++  std::vector<char> buffer(expected_size_in_bytes);
++  std::size_t size_in_bytes = b.write(buffer.data());
++  assert(expected_size_in_bytes == size_in_bytes);
++  roaring::Roaring bread = roaring::Roaring::readSafe(buffer.data(), size_in_bytes);
++  assert(bread == b);
++
+   f.toString();
+ 
+   volatile int unused = 0;
+diff --git a/include/roaring/roaring.h b/include/roaring/roaring.h
+index 9fad8ec..04291c4 100644
+--- a/include/roaring/roaring.h
++++ b/include/roaring/roaring.h
+@@ -525,6 +525,15 @@ roaring_bitmap_t *roaring_bitmap_portable_deserialize(const char *buf);
+  * This is meant to be compatible with the Java and Go versions:
+  * https://github.com/RoaringBitmap/RoaringFormatSpec
+  *
++ * The function itself is safe in the sense that it will not cause buffer overflows.
++ * However, for correct operations, it is assumed that the bitmap read was once
++ * serialized from a valid bitmap (i.e., it follows the format specification).
++ * If you provided an incorrect input (garbage), then the bitmap read may not be in
++ * a valid state and following operations may not lead to sensible results.
++ * In particular, the serialized array containers need to be in sorted order, and the
++ * run containers should be in sorted non-overlapping order. This is is guaranteed to
++ * happen when serializing an existing bitmap, but not for random inputs.
++ *
+  * This function is endian-sensitive. If you have a big-endian system (e.g., a mainframe IBM s390x),
+  * the data format is going to be big-endian and not compatible with little-endian systems.
+  */
+diff --git a/tests/cpp_example2.cpp b/tests/cpp_example2.cpp
+index 8e2b3cf..9c6ef39 100644
+--- a/tests/cpp_example2.cpp
++++ b/tests/cpp_example2.cpp
+@@ -73,7 +73,10 @@ int main() {
+     uint32_t expectedsize = r1.getSizeInBytes();
+     char *serializedbytes = new char[expectedsize];
+     r1.write(serializedbytes);
+-    Roaring t = Roaring::read(serializedbytes);
++    // readSafe will not overflow, but the resulting bitmap
++    // is only valid and usable if the input follows the
++    // Roaring specification: https://github.com/RoaringBitmap/RoaringFormatSpec/
++    Roaring t = Roaring::readSafe(serializedbytes);
+     assert_true(r1 == t);
+     delete[] serializedbytes;
+ 
+@@ -98,5 +101,6 @@ int main() {
+     Roaring rogue(5, manyvalues);
+     Roaring::const_iterator j = rogue.begin();
+     j.equalorlarger(4);  // *j == 4
++
+     return EXIT_SUCCESS;
+ }
+commit d51cedb8f85482afb97da233afebdecd4cdf3918
+Author: Daniel Lemire <daniel@lemire.me>
+Date:   Tue Mar 7 13:52:44 2023 -0500
+
+    Fixed cppexample2 typo (#443)
+---
+ README.md              | 2 +-
+ tests/cpp_example2.cpp | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/README.md b/README.md
+index 551d86a..b214a19 100644
+--- a/README.md
++++ b/README.md
+@@ -433,7 +433,7 @@ int main() {
+     // readSafe will not overflow, but the resulting bitmap
+     // is only valid and usable if the input follows the
+     // Roaring specification: https://github.com/RoaringBitmap/RoaringFormatSpec/
+-    Roaring t = Roaring::readSafe(serializedbytes);
++    Roaring t = Roaring::readSafe(serializedbytes, expectedsize);
+     assert(r1 == t);
+     delete[] serializedbytes;
+ 
+diff --git a/tests/cpp_example2.cpp b/tests/cpp_example2.cpp
+index 9c6ef39..cab1924 100644
+--- a/tests/cpp_example2.cpp
++++ b/tests/cpp_example2.cpp
+@@ -76,7 +76,7 @@ int main() {
+     // readSafe will not overflow, but the resulting bitmap
+     // is only valid and usable if the input follows the
+     // Roaring specification: https://github.com/RoaringBitmap/RoaringFormatSpec/
+-    Roaring t = Roaring::readSafe(serializedbytes);
++    Roaring t = Roaring::readSafe(serializedbytes, expectedsize);
+     assert_true(r1 == t);
+     delete[] serializedbytes;
+ 
+commit 2c6708ec84cb8d574c58463c0937e0a922e31f26
+Author: Daniel Lemire <daniel@lemire.me>
+Date:   Thu Mar 9 22:56:38 2023 -0500
+
+    Typo
+---
+ fuzz/croaring_fuzzer.c | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/fuzz/croaring_fuzzer.c b/fuzz/croaring_fuzzer.c
+index c97f411..27f7aa3 100644
+--- a/fuzz/croaring_fuzzer.c
++++ b/fuzz/croaring_fuzzer.c
+@@ -19,7 +19,6 @@
+ #include <stdlib.h>
+ #include "roaring/roaring.h"
+ 
+-int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size){
+ int LLVMFuzzerTestOneInput(const char *data, size_t size) {
+     // We test that deserialization never fails.
+     roaring_bitmap_t* bitmap = roaring_bitmap_portable_deserialize_safe(data, size);
