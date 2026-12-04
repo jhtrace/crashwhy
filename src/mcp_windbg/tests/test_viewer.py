@@ -149,3 +149,16 @@ def test_detect_reads_the_first_bytes(tmp_path):
     (tmp_path / "x.txt").write_bytes(b"hello")
     with pytest.raises(ValueError):
         viewer.detect(str(tmp_path / "x.txt"))
+
+
+def test_windows_output_loses_prompt_and_link_text():
+    from mcp_windbg.code_refs import _db_bytes
+    from mcp_windbg.viewer import _clean_windows
+
+    db = ["0:000> 00007ff7`87960000  4d 5a 90 00 03 00 00 00-04 00 00 00 ff ff 00 00  MZ..............",
+          "00007ff7`87960010  b8 00 00 00 00 00 00 00-40 00 00 00 00 00 00 00  ........@......."]
+    # The first row carries the prompt; dropping it would shift every byte by 16.
+    assert _db_bytes(_clean_windows(db))[:2] == b"MZ"
+    lines = _clean_windows(["3: kd> Browse module", "Set bu breakpoint", "3: kd> (fffff800`10a01000)   nt!foo",
+                            "Unable to get a", "Unable to get b", "Unable to get c", "1: kd> done"])
+    assert lines == ["(fffff800`10a01000)   nt!foo", "Unable to get a", "  (and 2 more like it)", "done"]

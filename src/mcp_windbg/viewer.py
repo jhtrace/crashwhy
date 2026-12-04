@@ -116,6 +116,31 @@ class _SourceFinder:
         self._found: Dict[str, Optional[Path]] = {}
 
 
+_PROMPT_RE = re.compile(r"^\s*(?:\d+:\d+(?::[\w-]+)?|\d+: kd)> ?")
+_DML_NOISE = ("Browse module", "Set bu breakpoint", "Building memory map:")
+
+
+def _clean_windows(lines: Sequence[str]) -> List[str]:
+    """Debugger output without the prompt the reply starts with and without the text of
+    WinDbg's clickable links (`ln` prints "Browse module" and "Set bu breakpoint")."""
+    out: List[str] = []
+    repeats = 0
+    for line in lines:
+        line = _PROMPT_RE.sub("", line)
+        if not line.strip() or line.strip().startswith(_DML_NOISE):
+            continue
+        if line.startswith("Unable to get ") and out and out[-1].startswith("Unable to get "):
+            repeats += 1
+            continue
+        if repeats:
+            out.append(f"  (and {repeats} more like it)")
+            repeats = 0
+        out.append(line)
+    if repeats:
+        out.append(f"  (and {repeats} more like it)")
+    return out
+
+
 class WindowsBackend(Backend):
     """cdb (user-mode) or kd (kernel) over a Windows dump."""
 
@@ -131,10 +156,14 @@ class WindowsBackend(Backend):
             from .cdb_session import CDBSession
             self.session = CDBSession(dump_path=dump, symbols_path=symbols, timeout=600)
         self._picture: Optional[Dict[str, Any]] = None
+        self._lines_on = False
 
     def run(self, command: str, timeout: int = 600) -> List[str]:
         with self.lock:
-            return self.session.send_command(command, timeout=timeout)
+            if not self._lines_on:
+                self.session.send_command(".lines -e", timeout=timeout)
+                self._lines_on = True
+            return _clean_windows(self.session.send_command(command, timeout=timeout))
 
     def crash_map(self):
         if self._map is None:

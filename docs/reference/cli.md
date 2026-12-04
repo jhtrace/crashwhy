@@ -8,6 +8,9 @@ python -m mcp_windbg --help
 
 The `mcp-windbg` entry point is equivalent, if its scripts directory is on your `PATH`.
 
+`mcp-windbg view <dump>` starts the dump viewer instead of the server; its options are on
+[Explore a dump in the browser](../scenarios/dump-viewer.md#options).
+
 ## All options
 
 | Option | Default | Description |
