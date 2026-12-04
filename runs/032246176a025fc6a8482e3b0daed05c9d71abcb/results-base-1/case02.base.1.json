@@ -1,0 +1,108 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 57.4,
+ "tool_calls": 32,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case02/core",
+  "set solib-search-path /tmp/cases/case02",
+  "thread apply all bt 8",
+  "frame 5",
+  "list app.cpp:55,80",
+  "thread 14",
+  "disassemble Watchdog",
+  "disassemble AcceptLoop",
+  "info variables g_",
+  "print g_configReady",
+  "info functions ^Load|^Config|^Init|^Reload",
+  "x/s g_cfgText",
+  "info functions app.cpp",
+  "info symbol 0x55c94dbdf16c",
+  "info functions -n",
+  "disassemble main",
+  "python import gdb; o=gdb.execute(\"disassemble /s main\",to_string=True); print(\"\\n\".join(l for l in o.splitlines() if \"g_config\" in l or \"call\" in l)[:6000])",
+  "python import gdb; o=gdb.execute(\"disassemble 0x55c94dbd9500,0x55c94dbdbc00\",to_string=True); print(\"\\n\".join(l for l in o.splitlines() if \"g_configReady\" in l or \"g_configPort\" in l))",
+  "python import gdb; o=gdb.execute(\"disassemble 0x55c94dbd9500,0x55c94dbdbc00\",to_string=True); print(\"\\n\".join(l for l in o.splitlines() if \"InitConfig\" in l and \"call\" in l or \"jmp\" in l and \"InitConfig\" in l))",
+  "info proc mappings",
+  "disassemble ServeAccept",
+  "disassemble 0x55c94dbdb7e0,0x55c94dbdb800",
+  "python import gdb; o=gdb.execute(\"disassemble main\",to_string=True); print(\"\\n\".join(l.replace(\"0x000055c94dbd\",\"\") for l in o.splitlines() if \"<+\" in l and 940<=int(l.split(\"<+\")[1].split(\">\")[0])<=1260))",
+  "python import gdb; o=gdb.execute(\"disassemble main\",to_string=True).splitlines(); idx=[i for i,l in enumerate(o) if \"ServeAccept\" in l]; print(idx); i=idx[0]; print(\"\\n\".join(x.replace(\"0x000055c94dbd\",\"\") for x in o[max(0,i-14):i+30] if \"<+\" in x))",
+  "disassemble InitConfig",
+  "x/s 0x55c94dbdc08c",
+  "print g_configPort"
+ ],
+ "turns": 33,
+ "cost_usd": 0.3182265,
+ "usage": {
+  "input_tokens": 42,
+  "cache_creation_input_tokens": 48370,
+  "cache_read_input_tokens": 665925,
+  "output_tokens": 5807,
+  "output_tokens_details": {
+   "thinking_tokens": 1389
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 48370,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1091,
+    "cache_read_input_tokens": 55998,
+    "cache_creation_input_tokens": 1538,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1538
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The watchdog aborted the process because `AcceptLoop` spun forever waiting for `g_configReady`. `InitConfig` never set that flag, because it can't parse the config string.\n\n**What the dump shows**\n- The crashing thread (thread 1) is `Watchdog` at `app.cpp:76`. It sleeps 2 seconds and then calls `WatchdogExpired()`, which calls `abort()` (SIGABRT).\n- The process was started as `fabd --role 7`.\n- Thread 14 is in `AcceptLoop` at `app.cpp:392`. It is stuck in `while (!g_configReady) {}`, a busy-wait on a volatile flag, and `g_configReady` is 0.\n- Every pool worker is idle and nothing is deadlocked.\n- `main` first starts and detaches `AcceptLoop`. It then runs the `ServeAccept` thread and joins it, and that thread's only job is `InitConfig(\"port=8080\")`. After the join, `main` goes to `sleep(10)`.\n- The only code that sets `g_configReady` and `g_configPort` is in `InitConfig`, behind a range check. `InitConfig` calls `strtol(arg, NULL, 10)` directly on the string `\"port=8080\"`. That string starts with the `port=` key, so `strtol` finds no digits and returns 0.\n- The port range check (1 to 65535) fails, so `InitConfig` returns -1 and skips the stores. The `ServeAccept` lambda ignores that return value.\n- The dump matches this: `g_configPort` is 0, `g_configReady` is 0, and `g_cfgText` is `\"port=8080\"`.\n\nThe failure is in our own `fabd` code. `libvendor.so` and `plugin.so` are not involved.\n\n**What to fix**\n1. `InitConfig` should parse `key=value`. It should skip past the `=` (for example `strchr(s,'=')+1`, or check that the key is `port`) before calling `strtol`.\n2. The `ServeAccept` lambda should check the return value of `InitConfig` and fail loudly on error.\n3. `AcceptLoop` should not busy-wait on a plain volatile flag. A condition variable or an atomic with a timeout and an error path would do.\n\nRoot cause: `InitConfig` calls `strtol` on the whole string `\"port=8080\"` without skipping the `port=` prefix. That gives 0, which fails the port range check, so it returns -1 and `g_configReady` is never set. `AcceptLoop` then spins on `g_configReady` until the 2-second watchdog calls `abort()`.\nFix here: `InitConfig` in `/src/fabd/app.cpp` (the `strtol` call near line 379). Parse the value after `=`, and make the `ServeAccept` lambda handle a failed return instead of ignoring it.",
+ "error": null
+}

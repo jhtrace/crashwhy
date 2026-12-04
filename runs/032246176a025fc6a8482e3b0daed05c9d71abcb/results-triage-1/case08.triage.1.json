@@ -1,0 +1,61 @@
+{
+ "case": "case08",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 13.7,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "list app.cpp:435,470",
+  "info locals",
+  "print g_session",
+  "thread apply 4 22 bt"
+ ],
+ "turns": 8,
+ "cost_usd": 0.055648699999999995,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 8808,
+  "cache_read_input_tokens": 69227,
+  "output_tokens": 1347,
+  "output_tokens_details": {
+   "thinking_tokens": 42
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8808,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 664,
+    "cache_read_input_tokens": 16649,
+    "cache_creation_input_tokens": 1326,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1326
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null-pointer read of the global `g_session`. `HandleRequest` ran after something else had cleared it.\n\n- **Crash site:** Thread 1 took SIGSEGV in `strlen`, called from `HandleRequest` at `app.cpp:455` (`what=\"stats\"`). The fault address is 0x4, so the code read a field at a small offset inside a null `Session*`.\n- **State in the core:** `print g_session` returns `(Session *) 0x0`.\n- **How it got cleared:** The triage found that `CloseSession` (`app.cpp:442`) sets `g_session` to NULL. `OnDisconnect` (`app.cpp:449`) calls `CloseSession`, and `main` sets the pointer at `app.cpp:461`. The request handler was still running when the disconnect cleared it.\n- **What I couldn't check:** The source isn't on this machine, so I didn't read those lines myself. The cleared-while-in-use sequence comes from the triage, not from my own read of the code.\n- **Other threads:** None of the others show a fault. The 16 pool workers are idle, the 3 stats pollers are sleeping, and the main thread is in `join` at `app.cpp:466`. `ControlReader` is blocked in `read`.\n- **Third-party code:** `libvendor.so` is not on the crashing stack.\n\nRoot cause: `HandleRequest` (`app.cpp:455`) dereferences the global `g_session` without a lock or a null check. `OnDisconnect` calls `CloseSession` (`app.cpp:442`), which sets it to NULL while a request is still in flight.\n\nFix here: In `app.cpp`, stop requests before clearing the session. In `CloseSession`/`OnDisconnect`, drain or join in-flight handlers first, or guard `g_session` with a mutex or a `shared_ptr` that `HandleRequest` copies at entry. Also add a null check at the top of `HandleRequest` (`app.cpp:455`).",
+ "error": null
+}

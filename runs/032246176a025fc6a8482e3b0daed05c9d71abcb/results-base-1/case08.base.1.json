@@ -1,0 +1,76 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 28.5,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case08/",
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "frame 1",
+  "x/30i $pc-90",
+  "info symbol 0x561d9cad28de",
+  "x/gx 0x561d9cad6128",
+  "disassemble CloseSession",
+  "thread apply all bt 6",
+  "info functions vendor",
+  "disassemble /s ControlReader"
+ ],
+ "turns": 17,
+ "cost_usd": 0.1526338,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 27155,
+  "cache_read_input_tokens": 174498,
+  "output_tokens": 2652,
+  "output_tokens_details": {
+   "thinking_tokens": 193
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 27155,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 931,
+    "cache_read_input_tokens": 34766,
+    "cache_creation_input_tokens": 1555,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1555
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-close race on `g_session`. `HandleRequest` read it after `CloseSession` (reached through `OnDisconnect`) had already set it to NULL and freed it. I couldn't find the thread that called `OnDisconnect`, and I had no source, so the race is inferred from the disassembly.\n\n- **Crash site:** Thread 1 died with SIGSEGV in `strlen` called from `HandleRequest(\"stats\")` at `app.cpp:455`. This is a worker thread started from `ServeSessions`, which is the thread `main` is joining.\n- **What `HandleRequest` does:** it loads the global `g_session` and calls `strlen(g_session + 4)` with no NULL check. The `+4` is a name field after an int fd. Disassembly: `mov g_session,%rax; lea 4(%rax),%rdi; call strlen`.\n- **State at the crash:** the core shows `g_session` = 0x0, so the argument to `strlen` was address 4.\n- **What `CloseSession` does:** `OnDisconnect` just jumps to `CloseSession`. That function reads `g_session`, sets it to NULL, calls `close(g_session->fd)`, then calls `free(g_session)`.\n- **Why it's a race:** nothing orders the disconnect path against request handling. There's no lock, no refcount, and no check that the session is still live. If `HandleRequest` loaded the pointer just before `CloseSession` ran, it would use freed memory. If it loaded after, it would read NULL, as it did here.\n- **Not involved:** the other threads are idle pool workers waiting on `g_poolWake`, `StatsPoller` threads sleeping in `usleep`, and `ControlReader` blocked in `read`. `libvendor.so` is not on the crashing stack; `vendor_checksum` and `vendor_render` are only imported by `fabd`. I didn't confirm whether the vendor library triggers the disconnect callback, so I'm not blaming it.\n\nRoot cause: `g_session` is a shared global that `CloseSession`/`OnDisconnect` nulls and frees with no synchronization. `HandleRequest` (`app.cpp:455`) uses it without a NULL check, so a disconnect racing a \"stats\" request makes it call `strlen(NULL+4)`.\n\nFix here: in `fabd/app.cpp`, protect `g_session` with a mutex or hold it as a `shared_ptr`. `HandleRequest` (line ~455) should take a local copy and return early if it is null. `CloseSession` should swap the pointer out under the same lock and only free it once no handler is still using it.",
+ "error": null
+}

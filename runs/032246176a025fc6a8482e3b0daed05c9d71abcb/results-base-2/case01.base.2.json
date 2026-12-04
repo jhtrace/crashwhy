@@ -1,0 +1,64 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 23.3,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case01/core",
+  "thread apply all bt 8",
+  "print g_logLock",
+  "thread 2",
+  "bt -full 14"
+ ],
+ "turns": 11,
+ "cost_usd": 0.1427486,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 28221,
+  "cache_read_input_tokens": 112926,
+  "output_tokens": 1854,
+  "output_tokens_details": {
+   "thinking_tokens": 150
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 28221,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 735,
+    "cache_read_input_tokens": 33083,
+    "cache_creation_input_tokens": 2555,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2555
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The core shows a self-deadlock, and the watchdog aborted the process because of it.\n\n**What happened**\n- Thread 1 is the watchdog. `Watchdog()` at `app.cpp:76` called `WatchdogExpired()` at `app.cpp:70`, which called `abort()` and raised SIGABRT. It fired because the main thread stopped making progress.\n- The main thread (thread 2) is stuck in `pthread_mutex_lock(&g_logLock)`.\n  - `main` calls `ServeLogs()` (`app.cpp:254`), which calls `LogWrite(\"rotating logs\")` (`app.cpp:233`).\n  - That call took `g_logLock` and then sat in `usleep(500ms)` while still holding it.\n  - A reload signal arrived during that sleep. The `OnReload` handler ran on the same thread and called `LogWrite(\"reload requested\")` (`app.cpp:229`).\n  - That second call tried to take `g_logLock` again.\n- `g_logLock` is a default, non-recursive mutex, and its owner is LWP 2668, the main thread itself. The thread is waiting on a lock it already holds, so it can never continue.\n- The other threads are healthy. The pool workers are idle in the condition-variable wait, `StatsPoller` threads are sleeping, and `ControlReader` is blocked in `read`. `libvendor.so` isn't in any stack.\n\nRoot cause: `LogWrite` holds the non-recursive `g_logLock` across a 500 ms `usleep`, and the `OnReload` signal handler calls `LogWrite` too. When the reload signal interrupts the sleeping main thread, the handler tries to take a lock that thread already holds. The main thread deadlocks, and the watchdog then calls `abort()`.\n\nFix here: In `fabd` (`/src/fabd/app.cpp`), stop calling `LogWrite`, and so `pthread_mutex_lock`, from the `OnReload` handler near line 229. Have the handler only set a `volatile sig_atomic_t` flag, or write to a self-pipe, and log from normal context. Also move the `usleep` at line 233 outside the `g_logLock` critical section.",
+ "error": null
+}

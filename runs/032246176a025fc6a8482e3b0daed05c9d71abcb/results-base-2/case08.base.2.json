@@ -1,0 +1,83 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 32.8,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case08/",
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "frame 1",
+  "info locals",
+  "x/12i $pc-30",
+  "print g_session",
+  "info symbol g_session",
+  "info registers rdi rax",
+  "thread apply all bt 6",
+  "disassemble ServeSessions",
+  "info functions Serve",
+  "disassemble 'ServeSessions()'",
+  "disassemble _Z13ServeSessionsv",
+  "x/30i 0x561d9cad1024-90"
+ ],
+ "turns": 20,
+ "cost_usd": 0.16853999999999997,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 27537,
+  "cache_read_input_tokens": 306020,
+  "output_tokens": 2773,
+  "output_tokens_details": {
+   "thinking_tokens": 243
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 27537,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 777,
+    "cache_read_input_tokens": 34826,
+    "cache_creation_input_tokens": 1878,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1878
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a null dereference of `g_session` in `HandleRequest`. It is not a bug in plugin.so or in libvendor.so. I couldn't see the source, because `/src/fabd/app.cpp` isn't on this machine. So I haven't confirmed where `g_session` should have been set.\n\n**What the core shows**\n- Thread 1 (LWP 2969) died with SIGSEGV inside `strlen`. It was called from `HandleRequest(what=\"stats\")` at `/src/fabd/app.cpp:455`.\n- The instructions just before the call load the global `g_session` and compute `lea 0x4(%rax),%rdi`. That passes `g_session + 4` to `strlen`, so the code treats a field at offset 4 as a C string.\n- At the crash, `g_session` is `(Session *)0x0`, and `rdi` and `rax` are both `0x4`. `strlen(0x4)` faults.\n- The thread is a `ServeSessions()` lambda, started and joined from `main` (`app.cpp:466`). The other 21 threads are idle: pool workers waiting on a condition variable, `StatsPoller` sleeping, and `ControlReader` blocked in a read.\n- Nothing in the crashing path checks `g_session` for null or waits for it to be set. In this core it is still null, so it was either never assigned or was cleared before this call.\n\n**What I did not check**\nI didn't find the code that assigns `g_session`, so I can't say whether it's a startup race or a teardown that resets the pointer.\n\nRoot cause: `HandleRequest` in `fabd` (`app.cpp:455`) reads `g_session->field` (a string at offset 4) while `g_session` is NULL, so `strlen(0x4)` segfaults. The \"stats\" request ran on a session thread before `g_session` was set, or after it was cleared, with no null check.\n\nFix here: `app.cpp` around line 455 in `HandleRequest`. Check `g_session` for null before using it, and return an error if it is null. Also make sure `g_session` is assigned before `ServeSessions` starts its threads, or protect it with a lock or `std::atomic`. If another thread resets it, that code needs fixing too.",
+ "error": null
+}

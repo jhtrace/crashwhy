@@ -1,0 +1,75 @@
+{
+ "case": "case09",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 29.5,
+ "tool_calls": 15,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case09/core",
+  "set solib-search-path /tmp/cases/case09",
+  "info sharedlibrary",
+  "bt 15",
+  "info frame",
+  "frame 1",
+  "info proc mappings",
+  "disassemble /s RunTimers",
+  "info functions Plugin|Timer|plugin",
+  "x/24gx &g_timers",
+  "thread apply all bt 8"
+ ],
+ "turns": 16,
+ "cost_usd": 0.1640865,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 30361,
+  "cache_read_input_tokens": 144325,
+  "output_tokens": 2817,
+  "output_tokens_details": {
+   "thinking_tokens": 378
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 30361,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1162,
+    "cache_read_input_tokens": 23915,
+    "cache_creation_input_tokens": 15613,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 15613
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call into a plugin that had already been unloaded. `fabd` registers a timer callback from `plugin.so`, `plugin.so` is later `dlclose`d, and the timer is never removed.\n\n**Evidence**\n- Thread 1 crashed with SIGSEGV at `0x7f4d5b4fb160`, and gdb shows `?? ()` for that frame. The call came from `RunTimers()` at `app.cpp:296`, an indirect `call *%rbp`. `RunTimers` was running on the timer thread started by the lambda in `ServePlugins` (`app.cpp:328`).\n- The faulting address is in none of the process's mappings. The `info proc mappings` output has no `plugin.so` entry at all. Only `libvendor.so` is mapped nearby, from `0x7f4d5b4ff000`. So the code at that address was unmapped, and the most likely cause is `dlclose` of `plugin.so`.\n- `g_timers` is a static array of `{callback, arg}` slots. Slot 1 still holds callback `0x7f4d5b4fb160` and arg `0x5558a01ffd60`. The arg looks like a heap pointer, probably plugin state. Slot 0 points into `fabd` itself and is fine.\n- In the disassembly, `RunTimers` locks `g_timerLock`, copies the callback and arg, unlocks, and only then calls the callback. Nothing keeps the plugin loaded during the call. Even if the plugin removed its timer before `dlclose`, a copy already taken could still be called after the unload.\n- The main thread is in `ServePlugins` at `app.cpp:334`, in a `sleep` loop. I didn't confirm the `dlclose` call site, because the `fabd` source isn't available here, so the unload path is inferred from the unmapped address.\n\n**What to fix**\n1. At plugin unload, remove every timer the plugin registered, under `g_timerLock`, before calling `dlclose`.\n2. Make `RunTimers` safe against a concurrent unload. Either hold a reference on the plugin while its callback runs, or wait for in-flight callbacks to finish before `dlclose`. Calling the callback outside the lock is what opens this window.\n3. Don't call `dlclose` while the plugin still has live timers or threads. A shared \"unloading\" generation counter is one way to enforce that.\n\nRoot cause: `plugin.so` was `dlclose`d while its timer entry (callback `0x7f4d5b4fb160`) was still in `fabd`'s `g_timers`. `RunTimers` (`app.cpp:296`) then called that dangling function pointer into unmapped memory, and the process took a SIGSEGV.\nFix here: in `fabd`'s plugin unload path in `ServePlugins` (`app.cpp`, around lines 328\u2013334), unregister the plugin's `g_timers` entries before `dlclose`. In `RunTimers`, stop calling the copied callback after releasing `g_timerLock` unless the plugin is pinned or in-flight callbacks are drained first.",
+ "error": null
+}

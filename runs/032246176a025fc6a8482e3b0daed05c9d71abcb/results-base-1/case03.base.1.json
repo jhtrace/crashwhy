@@ -1,0 +1,76 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 32.8,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case03/",
+  "core-file /tmp/cases/case03/core",
+  "set solib-search-path /tmp/cases/case03",
+  "x/6i $pc",
+  "info symbol 0x000055b3ab37e650",
+  "x/12i 0x000055b3ab77e679-40",
+  "info proc mappings",
+  "info sharedlibrary",
+  "x/8xb 0x55b3ab77e674",
+  "info symbol 0x55b3ab77e650",
+  "info line *0x55b3ab77e674"
+ ],
+ "turns": 17,
+ "cost_usd": 0.10395950000000001,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 14333,
+  "cache_read_input_tokens": 142275,
+  "output_tokens": 3236,
+  "output_tokens_details": {
+   "thinking_tokens": 776
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 14333,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1373,
+    "cache_read_input_tokens": 22567,
+    "cache_creation_input_tokens": 932,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 932
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a jump to an unmapped address, caused by a corrupted `call` instruction in `ComputeFee`. The code bytes in the core differ from what the compiler would have emitted. I did not compare them against the binary on disk, because only gdb was available.\n\n- **Fault:** thread 1 took a SIGSEGV with `pc=0x55b3ab37e650`, which is unmapped memory. The backtrace is `?? \u2192 ComputeFee(plan=0, units=10)` at `app.cpp:347`, called from the `ServeBilling` lambda at `app.cpp:371`.\n- **Bad call:** `ComputeFee` at `0x55b3ab77e670` begins `call 0x55b3ab37e650`. The call opcode `e8` is followed by the displacement `d7 ff bf ff`, which is `-0x400029`.\n- **Expected call:** the target should be `RateFor(int)` at `0x55b3ab77e650`, which needs a displacement of `-0x29`, or `d7 ff ff ff`. The third displacement byte is `0xbf` instead of `0xff`. That is a single cleared bit that shifts the target by exactly `0x400000`.\n- **Not the app logic:** `RateFor` is a simple table lookup (`rates[i & 3]`) and is not at fault. `plan=0` is a valid index. Nothing in `plugin.so` or `libvendor.so` is on the faulting path. The vendor library is mapped normally and is not involved.\n\nThe text page of `fabd` was modified in memory after it was loaded. The likely causes are:\n- a stray write into the code page, for example by something that changed it with `mprotect` or `ptrace`;\n- a hardware bit flip (bad RAM);\n- a damaged or tampered `/opt/fabd/fabd` on disk.\n\nThe bytes are consistent with a bit flip rather than a logic error.\n\nRoot cause: The `call RateFor` instruction at the start of `ComputeFee` (`app.cpp:347`, `0x55b3ab77e674`) has one bit flipped in its displacement, so it calls the unmapped address `0x55b3ab37e650` instead of `RateFor` at `0x55b3ab77e650`. This means the executable's code was corrupted in memory or on disk, not that `fabd`'s source logic is wrong.\n\nFix here: Check the integrity of `/opt/fabd/fabd` first. Compare its checksum with the build output and redeploy it if it differs. If the file is intact, look for what writes to or re-protects code pages at runtime, and run a memory test on the host (the page is normally read-only and file-backed). No change to `app.cpp` is needed.",
+ "error": null
+}

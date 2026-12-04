@@ -1,0 +1,57 @@
+{
+ "case": "case01",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 12.7,
+ "tool_calls": 5,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "thread 2",
+  "list app.cpp:225,252",
+  "bt 12"
+ ],
+ "turns": 6,
+ "cost_usd": 0.058935499999999995,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 10191,
+  "cache_read_input_tokens": 67775,
+  "output_tokens": 1137,
+  "output_tokens_details": {
+   "thinking_tokens": 0
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 10191,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 656,
+    "cache_read_input_tokens": 16759,
+    "cache_creation_input_tokens": 849,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 849
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The watchdog aborted fabd because the main thread was deadlocked on `g_logLock`.\n\nThe main thread was in `LogWrite` (`app.cpp:233`) with `g_logLock` held. It was in `usleep` while rotating logs, called from `ServeLogs` (`app.cpp:254`). A reload signal arrived during that sleep. The `OnReload` handler ran on the same thread and called `LogWrite(\"reload requested\")` (`app.cpp:229`). That call tried to take `g_logLock` again. The mutex is non-recursive and the thread already held it, so it blocked forever. The handler never returned, so the lock was never released.\n\nMeanwhile `Watchdog` (`app.cpp:76`) saw no progress and called `abort()` through `WatchdogExpired` (`app.cpp:70`). That abort is the SIGABRT in the core. The other threads are idle: 16 pool workers waiting on a condition variable, 3 stats pollers sleeping, and a control reader blocked in a read. None of them holds the lock.\n\nI couldn't list the source because `/src/fabd/app.cpp` isn't on this machine. The line numbers come from the backtrace and the triage.\n\nRoot cause: `OnReload`, the signal handler in fabd, calls `LogWrite`, which takes the non-recursive mutex `g_logLock`. The signal interrupted `LogWrite` (`app.cpp:233`) while the same thread held that lock, so the thread deadlocked on itself and the watchdog aborted the process.\nFix here: `OnReload` (installed in `main`, `app.cpp:249`; it calls `LogWrite` at `app.cpp:229`). Make it only set a `volatile sig_atomic_t` flag, or write to a pipe. Do the \"reload requested\" logging and the reload from the main loop. Also stop `LogWrite` sleeping (`usleep`, `app.cpp:233`) while it holds `g_logLock`.",
+ "error": null
+}

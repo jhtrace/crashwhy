@@ -1,0 +1,90 @@
+{
+ "case": "case09",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 36.9,
+ "tool_calls": 22,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "thread apply all bt full",
+  "core-file /tmp/cases/case09/core",
+  "set solib-search-path /tmp/cases/case09",
+  "bt 15",
+  "info proc mappings",
+  "frame 1",
+  "list app.cpp:270,335",
+  "disassemble RunTimers",
+  "info variables",
+  "x/24gx 0x55589c0871c0",
+  "info symbol 0x7f4d5b4fb160",
+  "info functions Timer|Plugin|plugin",
+  "info functions Timer|Plugin|plugin|dlclose",
+  "x/s *(char**)0x55589c0840d8",
+  "x/s 0x55589c0840d8",
+  "disassemble ServePlugins",
+  "info functions ^_Z|^[A-Z]",
+  "info functions Serve|Register|Load|Unload|Timer",
+  "thread apply all bt 6"
+ ],
+ "turns": 23,
+ "cost_usd": 0.17576229999999998,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 29775,
+  "cache_read_input_tokens": 219303,
+  "output_tokens": 3468,
+  "output_tokens_details": {
+   "thinking_tokens": 517
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 29775,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 910,
+    "cache_read_input_tokens": 25560,
+    "cache_creation_input_tokens": 13381,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 13381
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call into code that no longer exists. `fabd` keeps running a timer callback that lives in `plugin.so`, but `plugin.so` has already been unloaded.\n\n**Evidence**\n- Thread 1 died with SIGSEGV at PC `0x7f4d5b4fb160`. That address is in no mapping and has no symbol.\n- The stack is `RunTimers` (`app.cpp:296`), called from the `ServePlugins` timer thread (`app.cpp:328`).\n- The disassembly shows `RunTimers` copying a function pointer and argument from `g_timers` under `g_timerLock`. It unlocks the mutex, then calls `*%rbp`, which is the crashing call.\n- `g_timers` has a built-in entry (`heartbeat`, fn `0x55589c082840` in `fabd`). Its second entry has fn `0x7f4d5b4fb160` and a name pointer `0x7f4d5b4fc000`. Both addresses sit in the gap between `libgcc_s` and `libvendor.so`, where `plugin.so` used to be mapped. `plugin.so` is missing from the core's mapping list and the loaded-library list.\n- The slot is still populated, so the plugin was unloaded without its timer being removed.\n- The main thread is in `ServePlugins` \u2192 `sleep` (`app.cpp:334`), which is the plugin lifecycle code.\n- `libvendor.so` is mapped but isn't on any crashing stack. Other threads are idle in `PoolWorker` and similar.\n\nI couldn't read the source (`/src/fabd/app.cpp` isn't available), and the binary had no `ServePlugins` symbol. So I haven't seen the unload call itself. It is inferred from the unmapped address range.\n\nThere is also a second hazard. `RunTimers` calls the callback after releasing `g_timerLock`. Even once unload clears the timer, a callback copied just before the unload can still run into freed code.\n\nRoot cause: `plugin.so` was unloaded while its timer was still registered in `g_timers`, and `RunTimers` later called that dangling function pointer into unmapped memory.\n\nFix here: In the `fabd` plugin unload path in `ServePlugins` (`app.cpp`), remove all of the plugin's `g_timers` entries before unloading it. Also make `RunTimers` (`app.cpp:296`) safe against a callback that is already in flight. For example, keep the lock held (or use a reference count) until the callback returns, and wait for it before unloading.",
+ "error": null
+}
