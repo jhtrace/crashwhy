@@ -1,0 +1,134 @@
+session_id: kd-7efc028c
+
+Opened kd session for kernel dump D:\kcases\case10\case10.dmp. Use session_id `kd-7efc028c` with run_kd_command and close_kd_session.
+
+### Kernel Target Information
+```
+3: kd> Windows 10 Kernel Version 20348 MP (4 procs) Free x64
+Product: Server, suite: TerminalServer SingleUserTS
+Edition build lab: 20348.1.amd64fre.fe_release.210507-1500
+Kernel base = 0xfffff800`08800000 PsLoadedModuleList = 0xfffff800`09433e10
+Debug session time: Wed Dec  2 15:59:10.747 2026 (UTC + 0:00)
+System Uptime: 0 days 0:00:39.521
+```
+
+### Crash Analysis
+```
+3: kd> *******************************************************************************
+*                                                                             *
+*                        Bugcheck Analysis                                    *
+*                                                                             *
+*******************************************************************************
+
+PAGE_FAULT_IN_NONPAGED_AREA (50)
+Invalid system memory was referenced.  This cannot be protected by try-except.
+Typically the address is just plain bad or it is pointing at freed memory.
+Arguments:
+Arg1: ffff9781d55b4000, memory referenced.
+Arg2: 0000000000000000, X64: bit 0 set if the fault was due to a not-present PTE.
+	bit 1 is set if the fault was due to a write, clear if a read.
+	bit 3 is set if the processor decided the fault was due to a corrupted PTE.
+	bit 4 is set if the fault was due to attempted execute of a no-execute PTE.
+	- ARM64: bit 1 is set if the fault was due to a write, clear if a read.
+	bit 3 is set if the fault was due to attempted execute of a no-execute PTE.
+Arg3: fffff80010a11020, If non-zero, the instruction address which referenced the bad memory
+	address.
+Arg4: 0000000000000000, (reserved)
+
+Debugging Details:
+------------------
+
+
+KEY_VALUES_STRING: 1
+
+    Key  : AV.Type
+    Value: Read
+
+    Key  : Analysis.CPU.mSec
+    Value: 1890
+
+    Key  : Analysis.Elapsed.mSec
+    Value: 2732
+
+    Key  : Analysis.IO.Other.Mb
+    Value: 0
+
+    Key  : Analysis.IO.Read.Mb
+    Value: 0
+
+    Key  : Analysis.IO.Write.Mb
+    Value: 0
+
+    Key  : Analysis.Init.CPU.mSec
+    Value: 296
+
+    Key  : Analysis.Init.Elapsed.mSec
+    Value: 374
+
+    Key  : Analysis.Memory.CommitPeak.Mb
+    Value: 85
+
+    Key  : Bugcheck.Code.KiBugCheckData
+    Value: 0x50
+
+    Key  : Bugcheck.Code.LegacyAPI
+    Value: 0x50
+
+    Key  : Failure.Bucket
+    Value: AV_R_(null)_contosoflt!Flt_Inspect
+
+    Key  : Failure.Hash
+    Value: {1af7b50a-a042-0149-6de9-70e98485e739}
+
+    Key  : WER.OS.Branch
+    Value: fe_release
+
+    Key  : WER.OS.Version
+    Value: 10.0.20348.1
+
+
+BUGCHECK_CODE:  50
+
+BUGCHECK_P1: ffff9781d55b4000
+
+BUGCHECK_P2: 0
+
+BUGCHECK_P3: fffff80010a11020
+
+BUGCHECK_P4: 0
+
+FILE_IN_CAB:  case10.dmp
+
+READ_ADDRESS: fffff8000950f3d0: Unable to get MiVisibleState
+c0000005 Exception in ext.analyze debugger extension.
+      PC: 00007ffa`020f06e5  VA: 00007ffa`0235e000  R/W: 1  Parameter: 00000000`00000000
+```
+
+### Triage
+Arguments: ffff9781`d55b4000 00000000`00000000 fffff800`10a11020 00000000`00000000 (minidump)
+Drivers: fabnet (yours: its PDB is here), contosoflt (another vendor's: no PDB)
+
+### contosoflt faulted on an address your driver handed it
+**Fix `fabnet!ResetRing`: after it unmaps `fabnet!g_ring`, `fabnet!InspectRing` still hands the old address to contosoflt.**
+
+- `contosoflt!Flt_Inspect+0x10` in contosoflt (another vendor's driver: no PDB) faulted reading ffff9781`d55b4000. Your `fabnet!InspectRing` (fabnet.c:225) passed it as argument 1, loaded from `fabnet!g_ring`. contosoflt only used what it was given.
+- `fabnet!ResetRing` (fabnet.c:218) passes `fabnet!g_ring` to `MmUnmapLockedPages` (unmaps it) and does not clear `fabnet!g_ring` afterwards.
+- `fabnet!g_ring` is set in `fabnet!MapRing` (fabnet.c:214).
+- Fix: clear `fabnet!g_ring` when it is released, and make `fabnet!InspectRing` check it (or stop that thread first, then release). Synchronize the two if they run on different threads. contosoflt is not the place to fix.
+
+### Stack (yours marked `>`)
+      00 nt!KeBugCheckEx
+      01 nt!MiSystemFault+0xa77
+      02 nt!MmAccessFault+0x2ee
+      03 nt!KiPageFault+0x335
+      04 contosoflt!Flt_Inspect+0x10
+    > 05 fabnet!InspectRing+0x22  [fabnet.c:228]
+    > 06 fabnet!Inspector+0x9  [fabnet.c:236]
+      07 nt!PspSystemThreadStartup+0x55
+      08 nt!KiStartSystemThread+0x28
+
+### Next
+Commands that show the evidence: `!pte ffff9781`d55b4000`, `uf fabnet!InspectRing`, `!analyze -v`.
+
+### Next
+Start from the triage above: it reads past the module `!analyze` blames (the pool block whose overrun a free tripped on, a lock held across a pageable call, a pointer your driver handed another driver and where it was released, a changed bit in loaded code, the lock cycle in a hang dump) and names the source lines to check. `triage_threads` runs it again.
