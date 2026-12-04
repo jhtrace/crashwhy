@@ -18,6 +18,12 @@ def main():
     """MCP WinDbg Server - Windows crash dump analysis functionality for MCP"""
     import argparse
     import asyncio
+    import sys
+
+    if len(sys.argv) > 1 and sys.argv[1] == "view":
+        # `mcp-windbg view <dump>`: the dump viewer in the browser, not the MCP server.
+        from .viewer import main as view
+        return view(sys.argv[2:])
 
     parser = argparse.ArgumentParser(
         description="Give a model the ability to analyze Windows crash dumps with WinDbg/CDB"

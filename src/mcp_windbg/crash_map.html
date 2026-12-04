@@ -697,6 +697,25 @@ document.addEventListener("keydown", e => {
   if (e.key === "ArrowLeft" || e.key === "ArrowUp") { stopPlay(); go(current - 1); e.preventDefault(); }
 });
 
+// ---- Inside the dump viewer: hand threads and addresses to it ----
+const EMBEDDED = window.parent !== window;
+function threadId(t) {
+  if (t.threads && t.threads.length) return String(t.threads[0]);
+  const m = /thread ([0-9a-f`]{8,})/i.exec(t.title || "");
+  if (m) return m[1].replace("`", "");
+  return t.event || /faulting|bug check/i.test(t.title || "") ? "fault" : null;
+}
+function openInViewer(t, f) {
+  const id = threadId(t);
+  if (id != null) window.parent.postMessage({ type: "thread", thread: id, function: f ? f.short : null }, location.origin);
+}
+if (EMBEDDED) document.addEventListener("click", e => {
+  const c = e.target.closest && e.target.closest("code");
+  if (!c) return;
+  const m = /^(?:0x)?([0-9a-f]{8}`?[0-9a-f]{8}|[0-9a-f]{6,16})$/i.exec(c.textContent.trim());
+  if (m) window.parent.postMessage({ type: "memory", address: "0x" + m[1].replace("`", "") }, location.origin);
+});
+
 // ---- Details ----
 function showDetail(h) {
   selected = h; dirty = true;
@@ -714,7 +733,10 @@ function showDetail(h) {
     if (ls.length) html += `<h2 style="margin-top:10px">Touches</h2><ul>${ls.map(l => `<li>${esc(l.text)} <span class="muted">(${l.evidence === "dump" ? "dump" : "code"})</span></li>`).join("")}</ul>`;
     if (t.notes && t.notes.length) html += `<ul>${t.notes.map(n => `<li>${rich(n)}</li>`).join("")}</ul>`;
     if (f.source) html += snippet(f.source);
+    if (EMBEDDED) html += `<button class="open-thread" style="margin-top:10px;font:inherit;font-size:13px;padding:4px 12px;border-radius:6px;border:1px solid var(--line);background:var(--panel);color:var(--text);cursor:pointer">Open this thread: every frame and its variables</button>`;
     el.innerHTML = html;
+    const ob = el.querySelector(".open-thread");
+    if (ob) ob.onclick = () => openInViewer(t, f);
   } else {
     const o = h.item;
     let html = `<h2><code>${esc(o.label)}</code></h2><dl><dt>Kind</dt><dd>${esc(o.kind)}${o.capacity ? `, ${o.capacity} bytes` : ""}</dd>
@@ -892,7 +914,9 @@ function renderMemory() {
   let svg = "", cap = "", title = "";
   const T = (x, y, s, o = {}) => `<text x="${x}" y="${y}" font-size="${o.size || 13}" fill="${o.fill || C.text}" text-anchor="${o.anchor || "start"}" font-family="${o.mono ? "ui-monospace, Menlo, Consolas, monospace" : "system-ui, sans-serif"}"${o.bold ? ' font-weight="600"' : ""}>${esc(s)}</text>`;
   if (M.kind === "overrun") {
-    title = "Memory around the damaged heap block";
+    const pool = /kernel/.test((D.system || {}).platform || "") && /windows/.test((D.system || {}).platform || "");
+    const heap = pool ? "pool" : /linux-kernel/.test((D.system || {}).platform || "") ? "slab" : "heap";
+    title = `Memory around the damaged ${heap} block`;
     const end = Math.max(M.next.offset + M.next.size, M.write.offset + M.write.size + 8);
     const L = 30, R = 970, x = o => L + (o / end) * (R - L);
     const y = 70, h = 54;
@@ -915,7 +939,7 @@ function renderMemory() {
     if (M.write.text) svg += T(wx0, wy + 44, `"${M.write.text.length > 90 ? M.write.text.slice(0, 90) + "…" : M.write.text}"`, { mono: true, size: 12, fill: C.muted });
     const over = M.write.offset + M.write.size - M.header.offset;
     svg = `<svg viewBox="0 0 1000 ${wy + 60}" role="img" aria-label="${esc(title)}">${svg}</svg>`;
-    cap = `The block holds ${M.block.size} bytes. ${M.write.evidence === "dump" ? "The bytes found in memory" : "The write"} run${M.write.evidence === "dump" ? "" : "s"} ${over > 0 ? `${M.write.at_least ? "at least " : ""}${over} bytes` : ""} past its end, over the next block's header (red). The heap reads that header only later, when a block is freed or allocated, which is why the crash is somewhere else.`;
+    cap = `The block holds ${M.block.size} bytes. ${M.write.evidence === "dump" ? "The bytes found in memory" : "The write"} run${M.write.evidence === "dump" ? "" : "s"} ${over > 0 ? `${M.write.at_least ? "at least " : ""}${over} bytes` : ""} past its end, over the next block's header (red). The ${heap} reads that header only later, when a block is freed or allocated, which is why the crash is somewhere else.`;
   } else if (M.kind === "null") {
     title = "Memory the faulting read went to";
     const addr = parseInt(M.address, 16);

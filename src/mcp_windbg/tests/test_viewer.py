@@ -1,0 +1,151 @@
+"""The dump viewer's server, with a fake debugger behind it."""
+
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from mcp_windbg import crash_map, viewer
+
+PICTURES = Path(__file__).parent / "crash_map"
+
+
+class FakeBackend(viewer.Backend):
+    kind = "gdb"
+    platform = "linux-core"
+
+    def __init__(self, source_dirs=()):
+        super().__init__("/tmp/core", source_dirs)
+        self.picture = json.loads((PICTURES / "linux-core-heap-overrun.json").read_text(encoding="utf-8"))
+        self.commands = []
+        self.closed = False
+
+    def crash_map(self):
+        return crash_map.build_picture_model(self.picture)
+
+    def threads(self):
+        return [{"id": "1", "title": "thread 1", "label": "got SIGABRT", "event": True}]
+
+    def stack(self, thread):
+        return [{"n": 0, "name": "TrimCache", "function": "TrimCache", "source": "app.cpp:120", "user": True}]
+
+    def variables(self, thread, frame):
+        return [f"i = {thread}/{frame}"]
+
+    def memory(self, address, length):
+        return viewer._rows(bytes(range(min(length, 64))), address)
+
+    def describe(self, address):
+        return [f"about 0x{address:x}"]
+
+    def modules(self):
+        return [{"name": "fabd", "kind": "yours", "start": "", "end": "", "symbols": ""}]
+
+    def command(self, text):
+        self.commands.append(text)
+        return "ran " + text
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.fixture
+def running(tmp_path):
+    (tmp_path / "app.cpp").write_text("\n".join(f"line {n}" for n in range(1, 200)), encoding="utf-8")
+    (tmp_path / "secret.txt").write_text("no", encoding="utf-8")
+    backend = FakeBackend([str(tmp_path)])
+    server, url = viewer.start(backend)
+    base, token = url.split("/?t=")
+    yield backend, base, token, tmp_path
+    server.shutdown()
+    server.server_close()
+
+
+def _get(base, path, token=None, data=None, host=None):
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["X-Token"] = token
+    if host:
+        headers["Host"] = host
+    req = urllib.request.Request(base + path, data=json.dumps(data).encode() if data is not None else None,
+                                 headers=headers)
+    with urllib.request.urlopen(req, timeout=10) as r:
+        body = r.read()
+        return json.loads(body) if r.headers.get("Content-Type", "").startswith("application/json") else body.decode()
+
+
+def test_every_request_needs_the_token_and_this_machine(running):
+    backend, base, token, _ = running
+    for path in ("/", "/map", "/api/threads"):
+        with pytest.raises(urllib.error.HTTPError) as e:
+            _get(base, path)
+        assert e.value.code == 403
+    with pytest.raises(urllib.error.HTTPError) as e:
+        _get(base, "/api/threads", token, host="evil.example:80")
+    assert e.value.code == 403
+    with pytest.raises(urllib.error.HTTPError):
+        _get(base, "/api/command", "wrong" + token[5:], data={"command": "shell rm -rf /"})
+    assert backend.commands == []
+
+
+def test_page_map_and_api(running):
+    backend, base, token, _ = running
+    page = _get(base, f"/?t={token}")
+    assert token in page and "__TOKEN__" not in page
+    assert "Content-Security-Policy" in _get(base, "/map", token)
+    assert _get(base, "/api/threads", token)[0]["event"]
+    assert _get(base, "/api/stack?thread=1", token)[0]["user"]
+    assert _get(base, "/api/vars?thread=7&frame=3", token) == ["i = 7/3"]
+    assert _get(base, "/api/command", token, data={"command": "bt"}) == {"output": "ran bt"}
+    assert _get(base, "/api/modules", token)[0]["name"] == "fabd"
+
+
+def test_memory_marks_the_overrun_the_triage_found(running):
+    backend, base, token, _ = running
+    memory = backend.crash_map()["memory"]
+    start = int(memory["base"], 16) - 16
+    got = _get(base, f"/api/memory?address=0x{start:x}&length=128", token)
+    assert got["address"] == f"0x{start:x}" and got["about"] == [f"about 0x{start:x}"]
+    roles = {m["role"]: m for m in got["marks"]}
+    assert set(roles) == {"block", "header", "next", "write"}
+    assert roles["block"]["start"] == 16
+    assert roles["header"]["start"] == 16 + memory["header"]["offset"] and "damaged" in roles["header"]["label"]
+    # Far away from it: no marks.
+    assert _get(base, "/api/memory?address=0x1000&length=64", token)["marks"] == []
+
+
+def test_bad_input_is_an_error_not_a_crash(running):
+    _, base, token, _ = running
+    with pytest.raises(urllib.error.HTTPError) as e:
+        _get(base, "/api/memory?address=not-hex", token)
+    assert e.value.code == 500
+    assert _get(base, "/api/threads", token)  # still serving
+
+
+def test_source_shows_source_files_only(running):
+    _, base, token, folder = running
+    got = _get(base, "/api/source?path=D:/build/app.cpp&line=50", token)
+    assert got["found"] and got["lines"]["50"] == "line 50" and "80" not in got["lines"]
+    assert not _get(base, f"/api/source?path={folder / 'secret.txt'}&line=1", token)["found"]
+    assert not _get(base, "/api/source?path=/etc/passwd&line=1", token)["found"]
+
+
+def test_marks_only_for_an_overrun():
+    assert viewer.marks(None, 0, 10) == []
+    assert viewer.marks({"kind": "null", "address": "0x4"}, 0, 10) == []
+
+
+def test_detect_reads_the_first_bytes(tmp_path):
+    cases = {"a.dmp": b"MDMP....", "k.dmp": b"PAGEDU64", "core": b"\x7fELF\x02\x01", "vmcore": b"\x7fELF\x02\x01",
+             "dump.kdump": b"KDUMP   x"}
+    want = {"a.dmp": "cdb", "k.dmp": "kd", "core": "gdb", "vmcore": "drgn", "dump.kdump": "drgn"}
+    for name, head in cases.items():
+        (tmp_path / name).write_bytes(head + b"\0" * 64)
+        assert viewer.detect(str(tmp_path / name)) == want[name], name
+    (tmp_path / "x.txt").write_bytes(b"hello")
+    with pytest.raises(ValueError):
+        viewer.detect(str(tmp_path / "x.txt"))

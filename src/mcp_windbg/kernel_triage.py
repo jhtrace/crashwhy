@@ -1124,7 +1124,7 @@ def picture(k: Kernel, report: Optional[Report]) -> dict:
         "title": (report.title if report else f"{name or 'Bug check'} ({code})"),
         "platform": "windows-kernel",
         "thread_count": len(threads),
-        "user_modules": sorted({m.name for m in k.modules if m.yours}),
+        "user_modules": sorted({m.name for m in k.modules if m.yours and not _from_symbol_cache(m)}),
         "facts": facts,
         "findings": findings,
         "notes": [] if report else ([f"The first frame in your code: {top.where()}."] if top else

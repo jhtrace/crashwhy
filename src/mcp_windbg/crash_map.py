@@ -987,6 +987,9 @@ class _PictureBuilder(_Builder):
             token = m.group(1).strip()
             if " " in token or not re.match(r"^[A-Za-z_][\w:!.>\-+\[\]]*$", token):
                 continue
+            # Text quoted from memory (a banner, a log line), or a task's name: not an object.
+            if len(token) > 48 or re.search(r"[A-Z]{3,}-[A-Z0-9]", token) or f"`{token.lower()}`" in self.aliases:
+                continue
             if _plain(token).lower() in frame_names or re.match(r"^0x[0-9a-f]+$", token, re.I):
                 continue
             plain = _plain(token)

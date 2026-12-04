@@ -99,6 +99,8 @@ VSVersionInfo(
 $promptsData = "{0};mcp_windbg/prompts" -f (Join-Path $repo "src\mcp_windbg\prompts\*.prompt.md")
 # draw_crash_map reads its page template through Path(__file__).parent too.
 $crashMapData = "{0};mcp_windbg" -f (Join-Path $repo "src\mcp_windbg\crash_map.html")
+# So does the dump viewer (`mcp-windbg view`), and it imports viewer.py lazily.
+$viewerData = "{0};mcp_windbg" -f (Join-Path $repo "src\mcp_windbg\viewer.html")
 
 $pyinstallerArgs = @(
     "--noconfirm"
@@ -109,6 +111,8 @@ $pyinstallerArgs = @(
     "--paths", (Join-Path $repo "src")
     "--add-data", $promptsData
     "--add-data", $crashMapData
+    "--add-data", $viewerData
+    "--hidden-import", "mcp_windbg.viewer"
     "--version-file", $versionFile
     "--icon", (Join-Path $repo "assets\mcp-windbg.ico")
     "--distpath", $OutputPath
