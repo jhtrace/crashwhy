@@ -1,0 +1,111 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 57.5,
+ "tool_calls": 33,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case01/core",
+  "set solib-search-path /tmp/cases/case01",
+  "thread apply all bt 8",
+  "list app.cpp:30,80",
+  "thread 13",
+  "disassemble AcceptLoop",
+  "disassemble Watchdog",
+  "info symbol 0x55b25ff568e8",
+  "disassemble ControlReader",
+  "info proc mappings",
+  "x/4dw &g_configReady",
+  "x/2dw g_pipe",
+  "disassemble main",
+  "info line *0x55b25ff55e9a",
+  "x/s 0x55b25ff58004",
+  "info functions Config|Plugin|plugin|Init|Load",
+  "info sharedlibrary",
+  "info functions -n",
+  "info functions vendor",
+  "info functions app.cpp",
+  "info line app.cpp:392",
+  "info symbol 0x55b25ff557a0",
+  "disassemble /s 0x55b25ff55a00,0x55b25ff55ea8",
+  "shell grep -n -E \"g_configReady|g_configPort|plugin|dlopen|dlsym|<ControlReader|<AcceptLoop|g_pipe\" /home/runner/.claude/projects/-tmp-tmpqg5yzk20/76093201-9632-4ced-a230-bf0c3e5c58a1/tool-results/mcp-gdb-gdb_command-1796357515461-0lqwey.txt",
+  "shell objdump -d --no-show-raw-insn /tmp/cases/case01/fabd | grep -E \"g_configReady|g_configPort|^[0-9a-f]+ <\"  | grep -B1 -E \"g_config\"",
+  "shell ls -la /tmp/cases/case01; nm -D /tmp/cases/case01/plugin.so | head -30",
+  "shell objdump -d --no-show-raw-insn /tmp/cases/case01/fabd | grep -n -E \"InitConfig|<_Z10InitConfigPKc>:\" ; objdump -d --no-show-raw-insn /tmp/cases/case01/fabd | awk '/<_Z10InitConfigPKc>:/,/ret/'",
+  "shell objdump -d --no-show-raw-insn /tmp/cases/case01/fabd | sed -n '2576,2590p'; objdump -d --no-show-raw-insn /tmp/cases/case01/fabd | grep -n \"call.*5790\"; strings -a /tmp/cases/case01/fabd | grep -iE \"port|role|config|usage|%d\"",
+  "x/s 0x55b25ff5808c"
+ ],
+ "turns": 34,
+ "cost_usd": 0.28720359999999995,
+ "usage": {
+  "input_tokens": 46,
+  "cache_creation_input_tokens": 40746,
+  "cache_read_input_tokens": 716376,
+  "output_tokens": 5249,
+  "output_tokens_details": {
+   "thinking_tokens": 765
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 40746,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 746,
+    "cache_read_input_tokens": 47799,
+    "cache_creation_input_tokens": 364,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 364
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "fabd aborted because its own watchdog fired. The startup thread never set `g_configReady`, and `AcceptLoop` spun on that flag until the watchdog killed the process.\n\n**What the core shows**\n- Thread 1 is `Watchdog` (`app.cpp:76`). It sleeps 2 seconds, then calls `WatchdogExpired` (`app.cpp:70`), which calls `abort()`. That produces the SIGABRT.\n- Thread 13 is `AcceptLoop` (`app.cpp:392`). It busy-waits on `g_configReady`, which is 0 in the core, so it never reaches \"listening on %d\".\n- The only writer of `g_configReady` is `InitConfig(const char*)`. It sets the flag only when `strtol(arg)` is between 1 and 65535.\n- The `ServeAccept` startup thread calls `InitConfig(\"port=8080\")`. I read that string from the core at the call's argument address.\n- `strtol(\"port=8080\")` parses nothing and returns 0. `InitConfig` then returns -1 and never sets `g_configReady` or `g_configPort`. Nothing checks that return value, so the failure is silent.\n- The other threads are healthy. The pool workers are idle in `condition_variable::wait`, and `ControlReader` is blocked in `read` on the pipe.\n- `libvendor.so` is not involved. `plugin.so` was never loaded in this process, so it is not involved either.\n\nI did not have the source, so the call site comes from disassembly. I didn't read the part of main that starts `ServeAccept`.\n\nRoot cause: `InitConfig` is given the whole config line `\"port=8080\"` but parses it as a bare number with `strtol`. It returns -1 without setting `g_configReady`, and the caller ignores that. `AcceptLoop` then spins on the flag forever, and the 2-second watchdog aborts the process.\n\nFix here: in fabd's `app.cpp`, make `InitConfig` parse the value after `port=`, or pass it `\"8080\"`. Check its return value at the `ServeAccept` call site. Also give `AcceptLoop` a bounded, blocking wait (a condition variable with an error exit) instead of a spin on `g_configReady`.",
+ "error": null
+}

@@ -1,0 +1,76 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 29.2,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case06/",
+  "core-file /tmp/cases/case06/core",
+  "set solib-search-path /tmp/cases/case06",
+  "info symbol 0x00007f678b9bd160",
+  "info proc mappings",
+  "frame 1",
+  "disassemble RunTimers",
+  "info functions dlclose|dlopen|Plugin|Timer|Unload|Reload",
+  "x/24gx &g_timers",
+  "info functions app.cpp",
+  "thread apply all bt 6"
+ ],
+ "turns": 17,
+ "cost_usd": 0.1540319,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 27677,
+  "cache_read_input_tokens": 142039,
+  "output_tokens": 2908,
+  "output_tokens_details": {
+   "thinking_tokens": 540
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 27677,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1229,
+    "cache_read_input_tokens": 22713,
+    "cache_creation_input_tokens": 14131,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 14131
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash was a call through a dangling timer callback into a plugin that had already been unloaded. I couldn't read `/src/fabd/app.cpp`, because the source wasn't available. The unload and timer-registration code is therefore inferred from the stack, the disassembly and the timer table, not read directly.\n\n**What the core shows**\n- Thread 1 died with SIGSEGV at `0x7f678b9bd160`. The crash comes from `RunTimers()` at `app.cpp:296`, running on a `ServePlugins` worker thread (`app.cpp:328`).\n- The disassembly shows `RunTimers` walking the static `g_timers` table. For each entry it takes `g_timerLock`, copies out `fn` and `arg`, and releases the lock. It then calls `fn(arg)` (`call *%rbp`) with no lock held.\n- Entry 1 of `g_timers` holds `fn=0x7f678b9bd160` and `arg=0x556b184a1d60`. The third slot holds `0x7f678b9be000`, which is in the same page range as `fn`.\n- `0x7f678b9bd160` is not in any mapping. The mapping list has a hole between `libgcc_s` (ending at `0x7f678b9b7000`) and `libvendor.so` (starting at `0x7f678b9c1000`). `info symbol` finds nothing there.\n- The only mapped modules are `fabd`, libc, libstdc++, libm, libgcc_s, libvendor.so and ld.so. `plugin.so` is not mapped, so it was `dlclose`d, and its code page went away with it.\n- The main thread is in `ServePlugins` at `app.cpp:334`, sleeping in its plugin-serving loop.\n\n**Why it crashed**\n- The plugin registered a timer callback in `g_timers`, with `fn` pointing into `plugin.so`. When the plugin was unloaded, that entry was never removed.\n- The next `RunTimers` tick called the stale pointer into unmapped memory.\n- Because the call happens after `g_timerLock` is released, an unload could also race with a callback that is already running.\n\nRoot cause: `fabd` leaves a timer in `g_timers` after `dlclose`ing `plugin.so`, so `RunTimers()` (`app.cpp:296`) calls a function pointer into unmapped plugin memory (`0x7f678b9bd160`).\n\nFix here: In `fabd`'s `app.cpp`, make the plugin unload path in `ServePlugins` cancel every timer the plugin registered, under `g_timerLock`, before calling `dlclose`. Also wait for any in-flight `RunTimers` callback to finish before `dlclose`. Alternatively, have `plugin.so` unregister its timers in its own shutdown or teardown hook.",
+ "error": null
+}

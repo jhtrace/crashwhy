@@ -1,0 +1,67 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 22.1,
+ "tool_calls": 11,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case03/",
+  "core-file /tmp/cases/case03/core",
+  "set solib-search-path /tmp/cases/case03",
+  "thread apply all bt 8",
+  "print g_logLock",
+  "thread 2",
+  "bt -full 30"
+ ],
+ "turns": 12,
+ "cost_usd": 0.1360971,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 26186,
+  "cache_read_input_tokens": 131371,
+  "output_tokens": 1818,
+  "output_tokens_details": {
+   "thinking_tokens": 103
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 26186,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 703,
+    "cache_read_input_tokens": 32837,
+    "cache_creation_input_tokens": 2516,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2516
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "**Why it crashed:** `fabd` aborted itself. The Watchdog thread (`app.cpp:70-76`, `WatchdogExpired`) called `abort()` because the main thread had stopped making progress. The main thread was deadlocked on its own lock.\n\n- **Main thread, frame 10:** `ServeLogs` (`app.cpp:254`) called `LogWrite(\"rotating logs\")`. That function takes `g_logLock` and then calls `usleep(500ms)` at `app.cpp:233`, still holding the lock.\n- **Signal handler, frames 4\u20135:** A reload signal arrived during that sleep. The handler is `OnReload`, installed with `sigaction` in `ServeLogs`. It called `LogWrite(\"reload requested\")` at `app.cpp:229`, which tried to lock `g_logLock` again.\n- **The lock state:** In the core, `g_logLock` has `__owner = 2808`, and 2808 is the main thread's own LWP. The handler runs on that same thread, so it blocks forever on a non-recursive mutex its own thread already holds.\n- **Other threads:** The pool workers are idle in a condition-variable wait. The stats pollers are sleeping. `ControlReader` is in `read`. Nothing else is involved, and `libvendor.so` isn't on the failing path.\n\nRoot cause: The `OnReload` signal handler calls `LogWrite`, which takes the non-recursive mutex `g_logLock`. The signal interrupted the main thread inside `LogWrite` (`app.cpp:233`, sleeping while holding `g_logLock`), so the handler deadlocked against its own thread and the watchdog aborted the process.\n\nFix here: Make `OnReload` (`app.cpp:~229`) only set a `volatile sig_atomic_t` flag, or write to a self-pipe, instead of calling `LogWrite`. Have the main loop in `ServeLogs` check the flag and log \"reload requested\" outside the handler. It would also help to move the `usleep` in `LogWrite` (`app.cpp:233`) out of the locked region.",
+ "error": null
+}

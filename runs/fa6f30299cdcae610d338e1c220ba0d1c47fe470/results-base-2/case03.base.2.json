@@ -1,0 +1,70 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 25.5,
+ "tool_calls": 13,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case03/",
+  "core-file /tmp/cases/case03/core",
+  "set solib-search-path /tmp/cases/case03",
+  "thread apply all bt 8",
+  "print g_logLock",
+  "info source",
+  "thread 2",
+  "bt -full 14"
+ ],
+ "turns": 14,
+ "cost_usd": 0.14800950000000002,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 26812,
+  "cache_read_input_tokens": 179135,
+  "output_tokens": 2280,
+  "output_tokens_details": {
+   "thinking_tokens": 259
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 26812,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 906,
+    "cache_read_input_tokens": 33733,
+    "cache_creation_input_tokens": 2246,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2246
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The process hit a self-deadlock on `g_logLock`, and the watchdog thread then called `abort()`.\n\n- **Crash site:** Thread 1 is the `Watchdog` thread (`/src/fabd/app.cpp:76`). It calls `WatchdogExpired()` (`app.cpp:70`), which calls `abort()` and raises SIGABRT. The watchdog is only reporting a hang.\n- **Hung thread:** The main thread (LWP 2808) is stuck in `pthread_mutex_lock(&g_logLock)`. The call comes from `LogWrite(\"reload requested\")` at `app.cpp:229`.\n- **How it got there:** `main` \u2192 `ServeLogs` (`app.cpp:254`) \u2192 `LogWrite(\"rotating logs\")` took `g_logLock`. It then slept in `usleep(500000)` (`app.cpp:233`) while still holding the lock. A reload signal arrived during that sleep, and the handler `OnReload` ran on the same thread. The handler called `LogWrite`, which tried to take the same non-recursive mutex.\n- **Lock state:** `g_logLock` shows `__owner = 2808` with `__lock = 2`. That is the main thread's own LWP, so the thread is waiting on itself.\n- **Other threads:** The pool workers are idle in `cond_wait`. `ControlReader` is in `read`. The `StatsPoller` threads are asleep. None of them hold the lock.\n\nTwo things are wrong in our code:\n- `OnReload` calls `LogWrite`, which takes a mutex inside a signal handler. That is not async-signal-safe.\n- `LogWrite` sleeps while holding the lock.\n\nRoot cause: In `fabd`'s `app.cpp`, the main thread holds `g_logLock` during the `usleep` in `LogWrite` (the \"rotating logs\" slow path). The `OnReload` signal handler then runs on that thread and calls `LogWrite`, so it tries to re-lock the same non-recursive mutex. The main thread deadlocks, and the watchdog aborts the process.\n\nFix here: `OnReload` in `/src/fabd/app.cpp` should only set a `volatile sig_atomic_t` flag, or write to a pipe. It must not call `LogWrite`. The main loop should check the flag and log \"reload requested\" outside the signal handler. Also move the `usleep` in `LogWrite` (`app.cpp:233`) out of the `g_logLock` critical section.",
+ "error": null
+}

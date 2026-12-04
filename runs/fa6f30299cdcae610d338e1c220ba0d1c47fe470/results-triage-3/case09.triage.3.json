@@ -1,0 +1,53 @@
+{
+ "case": "case09",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 9.6,
+ "tool_calls": 3,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "list app.cpp:145,180"
+ ],
+ "turns": 4,
+ "cost_usd": 0.0421222,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 7019,
+  "cache_read_input_tokens": 52662,
+  "output_tokens": 876,
+  "output_tokens_details": {
+   "thinking_tokens": 26
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 7019,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 584,
+    "cache_read_input_tokens": 16009,
+    "cache_creation_input_tokens": 178,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 178
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a use-after-free of `g_ring`. I didn't read the source, because `app.cpp` isn't on this machine. The line numbers come from the debugger's triage and the thread stacks.\n\n- **Crash:** Thread 1 got SIGSEGV in `vendor_checksum` (`libvendor.so`, no debug info). It was called from our `PumpRing` (app.cpp:167) and read address 0x559a6c962000.\n- **Source of the bad address:** The address comes from `g_ring->data` (0x559a6c960960). That block has been freed and reused. Its first word is now the vtable of a `std::thread::_State_impl` for the `ServeRing()` lambda #3, which is a different object.\n- **Why it's stale:** `ResetRing` (app.cpp:160) frees the ring but never clears `g_ring`. `MapRing` (app.cpp:151) sets it. Nothing stops `PumpRing` from using the ring while or after it is freed.\n- **The vendor library:** It was handed a dangling pointer by our code. It is not at fault.\n\nRoot cause: `ResetRing` (app.cpp:160) frees the ring buffer but leaves `g_ring` pointing at it. `PumpRing` (app.cpp:167) then passes the stale `g_ring->data` to `vendor_checksum`, which reads memory that now belongs to a std::thread state object.\n\nFix here: In `ResetRing` (app.cpp:160), set `g_ring = nullptr` when you free it. Stop or synchronize `PumpRing` first, for example with a mutex or by joining the thread, so it can't read the ring during the free. `PumpRing` (app.cpp:167) should also check `g_ring` for null before calling the vendor library.",
+ "error": null
+}

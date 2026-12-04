@@ -1,0 +1,65 @@
+{
+ "case": "case04",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 17.3,
+ "tool_calls": 9,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "info sharedlibrary",
+  "list SendHello",
+  "list BuildFrame",
+  "disassemble BuildFrame",
+  "disassemble SendHello",
+  "disassemble TrimCache",
+  "x/12gx 0x7f87ec000b60"
+ ],
+ "turns": 10,
+ "cost_usd": 0.0689883,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 10549,
+  "cache_read_input_tokens": 88743,
+  "output_tokens": 1789,
+  "output_tokens_details": {
+   "thinking_tokens": 212
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 10549,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 797,
+    "cache_read_input_tokens": 18243,
+    "cache_creation_input_tokens": 1473,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1473
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've traced the overflow to the code that copies the banner. The last thing I checked was the heap layout around the corrupted block.\n\nThe abort happens in `TrimCache`, but that function is only where the damage showed up. glibc found the bad chunk header when `TrimCache` called `free()`.\n\n- **The copy:** `SendHello` (app.cpp:106) passes `g_frames[i]` and `g_banner` to `BuildFrame` (app.cpp:94). `BuildFrame` is a plain byte-by-byte copy that stops only at the NUL. It has no length limit.\n- **The overflow:** The frame buffer is a 0x50-byte chunk with 0x48 usable bytes, and its header reads 0x55 in the dump. The banner \"FABNET/2.1 route=EU-WEST-3 \u2026 ok\" is 79 bytes with its NUL. That runs about 7 bytes into the next chunk's header at 0x7f87ec000bb8, so the size field there reads as ASCII text (0x6b6f206e6f3d, which is \"=on ok\").\n- **The abort:** `TrimCache` (app.cpp:120) later frees that next chunk, which glibc rejects with \"free(): invalid size\".\n\nI didn't find where the frame buffer is allocated, so I haven't confirmed that 0x48 is the size the code asked for. The chunk header and the text in the dump match the overflow. libvendor.so isn't involved. The overwriting bytes are our own `g_banner`.\n\nRoot cause: `BuildFrame` copies `g_banner` (79 bytes) into a `g_frames[i]` buffer with only 0x48 usable bytes and no bounds check. The copy runs past the end of the buffer and overwrites the next heap chunk's size field, so the later `free()` in `TrimCache` aborts.\n\nFix here: `BuildFrame` (app.cpp:94) and its caller `SendHello` (app.cpp:106). Pass the destination size and truncate with `snprintf` or `strlcpy`. Alternatively, allocate the `g_frames` buffers to at least `strlen(g_banner)+1` bytes.",
+ "error": null
+}

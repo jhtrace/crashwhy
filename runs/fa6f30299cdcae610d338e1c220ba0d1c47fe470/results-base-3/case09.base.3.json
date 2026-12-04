@@ -1,0 +1,84 @@
+{
+ "case": "case09",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 30.8,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "thread apply all bt full",
+  "core-file /tmp/cases/case09/core",
+  "thread apply all bt full",
+  "set solib-search-path /tmp/cases/case09",
+  "core-file /tmp/cases/case09/core",
+  "bt 12",
+  "x/14i $pc-30",
+  "info registers",
+  "frame 1",
+  "info locals",
+  "list app.cpp:140,170",
+  "x/30i 0x0000559a6c95d0fb-90",
+  "info symbol 0x559a6c962000",
+  "info proc mappings",
+  "x/4gx *(long*)0x559a6c9610e8",
+  "info threads"
+ ],
+ "turns": 20,
+ "cost_usd": 0.1362737,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 22082,
+  "cache_read_input_tokens": 176717,
+  "output_tokens": 3023,
+  "output_tokens_details": {
+   "thinking_tokens": 409
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 22082,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 978,
+    "cache_read_input_tokens": 27819,
+    "cache_creation_input_tokens": 3430,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3430
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've traced the crash to a use-after-free of `g_ring`. The pointer and length that `PumpRing` read from it are freed-chunk metadata.\n\n**What the core shows**\n- Thread 1 (LWP 3062) died with SIGSEGV in `vendor_checksum`, in the vendor's `libvendor.so`. It was called from `PumpRing()` at `app.cpp:167`, which is our code in `fabd`.\n- `vendor_checksum` is a plain FNV-1a hash loop. It crashed because it was handed a bad pointer and length. It is not itself buggy.\n- `PumpRing` loads `g_ring` and passes `g_ring->data` (the first word) and `g_ring->len` (the second word) to `vendor_checksum`.\n- The chunk `g_ring` points to (0x559a74538e30) holds `0x559a6c960960`, then `0x1e5a417325406df5`, then `1`. Those look like heap free-list link and key words, not a buffer pointer and length. The length used was about 0x1e5a97\u2026, so the loop ran off the end of mapped memory.\n- `ResetRing()` is in the same binary. It calls `free(g_ring->data)` and then `free(g_ring)`. It never sets `g_ring = nullptr`, and it takes no lock shared with `PumpRing`.\n- `PumpRing` runs on its own thread, and the other threads are idle or waiting. Nothing synchronizes it with `ResetRing`, so a reset can free the ring while the pump is about to read it.\n\n**Caveat:** I had no source, only disassembly. I did not capture the `ResetRing` call itself, so the race is inferred from the freed-chunk contents and the missing null and lock.\n\nRoot cause: `ResetRing()` in fabd frees `g_ring->data` and `g_ring` while `PumpRing()` on another thread still reads `g_ring`. That is a use-after-free with no synchronization. `PumpRing` then passes garbage pointer and length values to the vendor's `vendor_checksum`, which faults. The vendor library is not at fault.\n\nFix here: in `fabd` (`app.cpp`, `ResetRing` and `PumpRing` at line 167), guard `g_ring` with a mutex or `shared_ptr`. `ResetRing` should swap `g_ring` to null under the lock before freeing. `PumpRing` should hold the lock, or a reference, and check for null while it calls `vendor_checksum`.",
+ "error": null
+}

@@ -1,0 +1,110 @@
+{
+ "case": "case04",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 53.2,
+ "tool_calls": 33,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case04/core",
+  "set solib-search-path /tmp/cases/case04",
+  "frame 9",
+  "info source",
+  "x/12gx 0x7f87ec000bc0-16",
+  "x/s 0x7f87ec000b60",
+  "x/10gx 0x7f87ec000b40",
+  "disassemble /s TrimCache",
+  "info threads",
+  "x/s 0x7f87ec000b70",
+  "info symbol g_cache",
+  "x/8gx &g_cache",
+  "thread apply 22 8 20 21 bt 8",
+  "info functions .",
+  "thread apply all -q bt 6",
+  "info functions vendor",
+  "info functions Fill|Hello|Handshake|Cache|Alloc",
+  "disassemble vendor_render",
+  "disassemble /s ServeHello",
+  "thread 2",
+  "info line app.cpp:100",
+  "disassemble /s BuildFrame",
+  "info functions Frame|Hello|Reader|Poller",
+  "disassemble /s _Z10ServeHellov",
+  "x/60i 0x00005559080b5000",
+  "info functions ^_Z|^[A-Z][a-zA-Z]+\\(",
+  "info functions app.cpp",
+  "info scope BuildFrame"
+ ],
+ "turns": 34,
+ "cost_usd": 0.2772392,
+ "usage": {
+  "input_tokens": 38,
+  "cache_creation_input_tokens": 43224,
+  "cache_read_input_tokens": 537972,
+  "output_tokens": 5047,
+  "output_tokens_details": {
+   "thinking_tokens": 958
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 43224,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1003,
+    "cache_read_input_tokens": 50972,
+    "cache_creation_input_tokens": 1419,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1419
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm wrapping up. I've traced the heap corruption to an unbounded copy in our code, and I'm now writing the conclusion.\n\n**What happened**\n- The process aborted with `free(): invalid size`. The call was `free()` at `TrimCache()` (`app.cpp:120`), which runs on a worker thread.\n- `TrimCache` frees entries in `g_cache[0..7]`. The entry being freed, `0x7f87ec000bc0`, has an overwritten malloc chunk header. The 16 bytes in front of it are ASCII text, not a size field.\n- The chunk just before it holds this 82-byte string, including the NUL: `\"FABNET/2.1 route=EU-WEST-3 stats=on build=2026.11.30-rc4 node=fab-07 tls=on ok\"`. That chunk's size field is `0x55`, so it is a 0x50 chunk with 72 usable bytes. The string overflowed it by about 10 bytes and wrote over the next chunk's header, so `free()` found a garbage size and aborted.\n- The writer is `BuildFrame(char *dst, const char *text)` in `app.cpp` at line 100. It is a plain unbounded byte-copy loop, like `strcpy`, and takes no size argument.\n- The vendor library is not at fault. `vendor_render` in `libvendor.so` takes a capacity argument, checks it before every write, and always NUL-terminates.\n- The crash is detected in `TrimCache`, but that is not where the bug is. The overflow happened earlier.\n\n**Limits of this analysis**\n- I did not find the `BuildFrame` caller that allocates the destination buffer. The destination size is inferred from the chunk size (a request of up to 72 bytes), not read from the source.\n- `plugin.so` was not loaded in the core, so I did not examine it.\n\nRoot cause: `BuildFrame()` in `fabd` (`app.cpp:100`) copies the handshake text into a heap buffer of about 64\u201372 bytes with no length limit. The 82-byte `FABNET/2.1 ... node=fab-07 tls=on ok` string overran it and overwrote the next chunk's malloc header. That chunk is `g_cache` entry 0, so `free()` in `TrimCache()` (`app.cpp:120`) aborted.\n\nFix here: `BuildFrame()` at `app.cpp:100`. Pass the destination size and use a bounded copy such as `snprintf` or `vendor_render(dst, cap, ...)`, which already respects its capacity. Also make the allocation at the call site large enough for the longest frame (at least 128 bytes), or use `std::string`. No change is needed in `libvendor.so` or `TrimCache`.",
+ "error": null
+}

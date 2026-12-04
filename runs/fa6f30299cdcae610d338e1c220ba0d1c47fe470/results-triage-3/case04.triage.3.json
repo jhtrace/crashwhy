@@ -1,0 +1,61 @@
+{
+ "case": "case04",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 14.5,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "info symbol 0x7f87ec000b70",
+  "list app.cpp:95,125",
+  "info symbol BuildFrame",
+  "disassemble SendHello",
+  "disassemble BuildFrame"
+ ],
+ "turns": 8,
+ "cost_usd": 0.0573958,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 8619,
+  "cache_read_input_tokens": 86818,
+  "output_tokens": 1421,
+  "output_tokens_details": {
+   "thinking_tokens": 69
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8619,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 697,
+    "cache_read_input_tokens": 17292,
+    "cache_creation_input_tokens": 495,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 495
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The core dump shows heap corruption in our own code, and I've confirmed it from the disassembly.\n\n- **Crash:** `TrimCache` (app.cpp:120) called `free()` on the block at 0x7f87ec000bc0. glibc aborted with \"free(): invalid size\" because that block's header had been overwritten.\n- **What overwrote it:** the overwriting bytes are the text of `g_banner`: \"FABNET/2.1 route=EU-WEST-3 \u2026 ok\". That string is 79 bytes with its NUL. It starts inside a block that holds only 0x48 (72) bytes, so it runs over the next block's size field.\n- **Where the copy happens:** `SendHello` (app.cpp:106) passes `g_frames[i]` and `g_banner` to `BuildFrame(char*, char const*)`. The disassembly of `BuildFrame` shows an unbounded byte-by-byte copy that stops only at the NUL. It takes no destination size. It is in `fabd`, not in `libvendor.so`.\n- **Why the crash is late:** the overflow happens in `SendHello`. glibc only notices when the damaged neighbour is freed, which is why the abort shows up in `TrimCache`.\n\nI couldn't read the source, because `/src/fabd/app.cpp` isn't on this machine. I also didn't check where the `g_frames` buffers are allocated. The 0x48 size comes from the triage output.\n\nRoot cause: `BuildFrame` copies `g_banner` (79 bytes) into a `g_frames[i]` buffer of only 72 bytes with no length limit. The extra bytes overwrite the next heap block's header, and `TrimCache` hits that header when it frees the block.\n\nFix here: `BuildFrame` and `SendHello` in app.cpp (around lines 106 and 120). Give `BuildFrame` the destination size and copy with a bound, for example `snprintf` or `strlcpy` style. Alternatively, size the `g_frames` buffers to at least `strlen(g_banner)+1`.",
+ "error": null
+}

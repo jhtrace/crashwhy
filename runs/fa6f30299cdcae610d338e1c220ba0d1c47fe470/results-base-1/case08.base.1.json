@@ -1,0 +1,101 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 53.9,
+ "tool_calls": 28,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file core",
+  "set solib-search-path /tmp/cases/case08",
+  "info sharedlibrary",
+  "bt 15",
+  "frame 1",
+  "list app.cpp:335,350",
+  "info symbol 0x000055d487857650",
+  "info proc mappings",
+  "x/14i ComputeFee",
+  "info registers rip rax rdx rdi rsi rsp",
+  "x/8xb 0x55d487c57674",
+  "info symbol 0x55d487c57650",
+  "x/6i 0x55d487c57650",
+  "info symbol 0x55d487c57677",
+  "info files",
+  "x/8xb 0x55d487c57674",
+  "disassemble 0x00007f06e46e1060,0x00007f06e46e1296",
+  "info symbol 0x7f06e46e1060",
+  "shell objdump -d --start-address=0x7670 --stop-address=0x7680 /tmp/cases/case08/fabd | tail -4; ls /tmp/cases/case08",
+  "shell objdump -d /tmp/cases/case08/fabd | grep -A4 '<_Z10ComputeFeeii>:'",
+  "thread apply all bt 6",
+  "shell objdump -d /tmp/cases/case08/plugin.so | grep -B2 -A30 -E 'mprotect|<[a-z_]*>:' | head -120",
+  "shell cd /tmp/cases/case08 && gdb -q -batch -ex 'core-file core' -ex 'dump binary memory /tmp/text_core.bin 0x55d487c55000 0x55d487c58000' fabd >/dev/null 2>&1; dd if=fabd bs=4096 skip=5 count=3 of=/tmp/text_file.bin 2>/dev/null; cmp -l /tmp/text_core.bin /tmp/text_file.bin | head",
+  "shell cd /tmp/cases/case08 && dd if=fabd bs=4096 skip=3 count=3 of=/tmp/text_file.bin 2>/dev/null; cmp -l /tmp/text_core.bin /tmp/text_file.bin | head"
+ ],
+ "turns": 29,
+ "cost_usd": 0.33550560000000007,
+ "usage": {
+  "input_tokens": 34,
+  "cache_creation_input_tokens": 57915,
+  "cache_read_input_tokens": 482976,
+  "output_tokens": 5548,
+  "output_tokens_details": {
+   "thinking_tokens": 1425
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 57915,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 999,
+    "cache_read_input_tokens": 66627,
+    "cache_creation_input_tokens": 454,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 454
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've compared the whole code segment in the core with the on-disk `fabd`. The comparison shows exactly one differing byte, so I'm wrapping up.\n\nThe program crashed with SIGSEGV in thread 1 (`ServeBilling` worker). It jumped to the unmapped address `0x55d487857650`, so the crash itself is a jump to garbage, not a bad data read.\n\n**What I found**\n- The backtrace shows `ComputeFee (plan=0, units=10)` at `app.cpp:347`, called from the `ServeBilling` lambda at `app.cpp:371`. The failing instruction is the first one, `call RateFor` at `ComputeFee+4`.\n- On disk the instruction is `e8 d7 ff ff ff`, which calls `RateFor` at `0x\u2026c57650`. In the core it is `e8 d7 ff bf ff`, which calls `0x\u2026857650`, an address that isn't mapped.\n- A byte-for-byte comparison of the whole code segment shows exactly one differing byte. File offset `0x267a`, which is `ComputeFee+7`, changed from `0xff` to `0xbf`. That is one bit (`0x40`) cleared in a read-only code page.\n- The `fabd` binary and its source logic are fine. `RateFor` is intact and `ComputeFee` is correct. The arguments `plan=0, units=10` are plausible.\n- `plugin.so` isn't mapped in the process at all, so it can't have caused this.\n- `libvendor.so` is loaded. Its only buffer-writing routine, `vendor_render`, is bounds-checked, and none of its code can write into `fabd`'s read-only text. No other thread is inside it. The other threads are idle in the pool, sleeping, or in `read`.\n- Nothing in the core shows software changing the page's permissions or writing to it. I can't prove the cause from the core alone, but a single flipped bit in the file-backed text page is most consistent with a hardware memory fault (a bad DIMM or cosmic-ray flip). It could also be corruption of the page cache or the on-disk image.\n\nRoot cause: a single bit in `fabd`'s in-memory code at `ComputeFee+7` (the `call RateFor` displacement, `0xff` became `0xbf`) was corrupted at runtime. The call then jumped to unmapped address `0x55d487857650` and caused the SIGSEGV. The cause looks like a hardware or memory bit flip. The core shows no bug in `fabd`, `plugin.so` or `libvendor.so`.\n\nFix here: There is no source change to make in `fabd`, `plugin.so` or `libvendor.so`. Run a memory test (memtest/EDAC/ECC logs) on the host that crashed and replace the faulty DIMM or move off that host. Confirm the deployed `/opt/fabd/fabd` matches the build, for example with `sha256sum` or `rpm -V`. Then restart the service so it reloads a clean copy of the code page.",
+ "error": null
+}

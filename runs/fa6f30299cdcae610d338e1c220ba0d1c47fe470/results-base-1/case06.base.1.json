@@ -1,0 +1,96 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 42.6,
+ "tool_calls": 26,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case06/core",
+  "set solib-search-path /tmp/cases/case06",
+  "sharedlibrary",
+  "bt",
+  "info proc mappings",
+  "frame 1",
+  "disassemble RunTimers",
+  "info functions Plugin|Unload|Timer|Load",
+  "x/24gx &g_timers",
+  "info symbol 0x00007f678b9bd160",
+  "info functions app.cpp",
+  "disassemble ServePlugins",
+  "info functions ^_Z",
+  "info functions .",
+  "info line app.cpp:296",
+  "info symbol 0x556afc85a840",
+  "info functions Timer|Plugin|plugin|Reload|Unreg|Regist",
+  "x/s 0x556afc85c0d8",
+  "x/s 0x00007f678b9be000",
+  "info sharedlibrary",
+  "thread apply all bt 8"
+ ],
+ "turns": 27,
+ "cost_usd": 0.2009632,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 33002,
+  "cache_read_input_tokens": 271352,
+  "output_tokens": 4176,
+  "output_tokens_details": {
+   "thinking_tokens": 722
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 33002,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 972,
+    "cache_read_input_tokens": 26520,
+    "cache_creation_input_tokens": 15648,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 15648
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call through a stale timer callback. A timer registered by `plugin.so` was left in `g_timers` after the plugin was unloaded, and `RunTimers` later jumped to the freed address.\n\n**Evidence**\n- Thread 1 died with SIGSEGV at PC `0x7f678b9bd160`, which has no symbol. It is called from `RunTimers()` at `app.cpp:296`, the `call *%rbp` that invokes a timer's function pointer.\n- The `g_timers` table has 24-byte entries of `{fn, arg, name}`.\n  - Entry 0 is `HeartbeatTimer`, with name `\"heartbeat\"`. It is fabd's own code and is fine.\n  - Entry 1 has `fn=0x7f678b9bd160`, `arg=0x556b184a1d60` and `name=0x7f678b9be000`.\n- Entry 1's `fn` and `name` both point into one region, `0x7f678b9bd000\u20130x7f678b9be000`. That region isn't in the core's mappings, and the memory at the name pointer can't be read. The libraries that are mapped there are `libgcc_s`, `libvendor.so` and `ld.so`, and `plugin.so` isn't among them. So the plugin was loaded, registered a timer, and was then unloaded (almost certainly `dlclose`) without removing that timer.\n- `RunTimers` takes `g_timerLock` only to copy `fn` and `arg`. It then releases the lock and calls `fn` unlocked. Nothing there stops an entry from going stale between the copy and the call.\n- The main thread is in `ServePlugins` (`app.cpp:334`) in a `sleep()` loop, which fits a plugin load/reload cycle. The timer thread is a `ServePlugins` lambda calling `RunTimers`.\n- `libvendor.so` is not involved in the crash.\n\nI couldn't read the source (`/src/fabd/app.cpp` isn't available). I identified the unload step from the missing mapping, not from the code, so I haven't seen the `dlclose` call itself.\n\nRoot cause: fabd's plugin unload/reload path in `ServePlugins` unloads `plugin.so` without removing the timer the plugin registered in `g_timers`. `RunTimers` then calls that dangling function pointer in the unmapped plugin and segfaults.\n\nFix here: In fabd's `app.cpp`, make `ServePlugins` remove every `g_timers` entry owned by a plugin before it unloads that plugin. Do that under `g_timerLock`, and make `RunTimers` safe against a concurrent unload: either hold a lock or reference count across the callback, or quiesce the timer thread before unloading.",
+ "error": null
+}

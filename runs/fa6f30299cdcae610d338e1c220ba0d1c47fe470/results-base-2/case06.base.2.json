@@ -1,0 +1,76 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 26.8,
+ "tool_calls": 15,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "thread apply all bt full",
+  "core-file /tmp/cases/case06/core",
+  "set solib-search-path /tmp/cases/case06",
+  "sharedlibrary",
+  "bt 15",
+  "info sharedlibrary",
+  "frame 1",
+  "info proc mappings",
+  "disassemble /s RunTimers",
+  "info functions Timer|Plugin|dlclose|Unload",
+  "x/16gx &g_timers",
+  "thread apply all bt 8"
+ ],
+ "turns": 16,
+ "cost_usd": 0.15878789999999998,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 29815,
+  "cache_read_input_tokens": 143279,
+  "output_tokens": 2516,
+  "output_tokens_details": {
+   "thinking_tokens": 225
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 29815,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 949,
+    "cache_read_input_tokens": 23638,
+    "cache_creation_input_tokens": 15344,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 15344
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call through a stale function pointer. A timer callback registered by `plugin.so` was still in `g_timers` after `plugin.so` was unloaded.\n\n- **Crash site:** Thread 1 took SIGSEGV at PC `0x7f678b9bd160`, which has no symbol (`?? ()`). It is called from `RunTimers()` at `app.cpp:296`, the `call *%rbp` that runs each registered callback. The caller is the timer thread started in `ServePlugins` (`app.cpp:328`).\n- **Stale entry:** `g_timers` is an array of `{callback, arg}` pairs. The third entry holds callback `0x7f678b9bd160` and arg `0x556b184a1d60`.\n- **Unmapped address:** `0x7f678b9bd160` is not in any mapping in the core. The mappings show only `libvendor.so` (not the culprit) and the system libraries, with no `plugin.so`. A gap sits where `plugin.so` used to be, so it was `dlclose`d or reloaded. The call jumped into unmapped memory.\n- **Timing:** The main thread is in `ServePlugins` at `app.cpp:334` (`sleep`), the plugin load/unload loop. The timer thread kept running while the plugin was swapped out.\n- **Locking:** `RunTimers` copies the callback and arg under `g_timerLock`, releases the lock, and only then calls the callback. Even a correct unregister under that lock can't guarantee the callback isn't already running or about to run.\n\nLimits of this analysis: the core only has the mappings, so I haven't seen the unload code. The dump has no `plugin.so` symbols. I'm inferring the plugin owned the callback from the address gap and the `ServePlugins` loop.\n\nRoot cause: `plugin.so` registered a timer callback in `fabd`'s global `g_timers` table. When `ServePlugins` unloaded the plugin, it never removed that entry. `RunTimers` on the timer thread later called the dangling pointer into the unmapped library and crashed with SIGSEGV.\n\nFix here: In `ServePlugins` (`app.cpp`, around line 334), unregister all of the plugin's timers from `g_timers` before `dlclose`. Do that under `g_timerLock`, and make `RunTimers` (`app.cpp:290-296`) hold the lock, or a reference count, while a callback runs. Then `dlclose` can't happen while a callback is in flight. Also have `plugin.so` unregister its timers in its own shutdown or unload hook.",
+ "error": null
+}

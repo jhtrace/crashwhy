@@ -1,0 +1,61 @@
+{
+ "case": "case05",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 13.0,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "list app.cpp:435,470",
+  "info locals",
+  "print g_session",
+  "thread apply 3 22 bt"
+ ],
+ "turns": 8,
+ "cost_usd": 0.0551911,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 8791,
+  "cache_read_input_tokens": 69231,
+  "output_tokens": 1308,
+  "output_tokens_details": {
+   "thinking_tokens": 20
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8791,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 653,
+    "cache_read_input_tokens": 16651,
+    "cache_creation_input_tokens": 1308,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1308
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The core dump shows a null-pointer crash. `HandleRequest` read a global session pointer after another path had cleared it.\n\n- **Crash:** Thread 1 got SIGSEGV in `strlen`, called from `HandleRequest` at `app.cpp:455` with `what=\"stats\"`. The fault address was 0x4. I confirmed that `g_session` is `0x0` in the core.\n- **Who cleared it:** The triage traced the clear to `CloseSession` (`app.cpp:442`). `OnDisconnect` (`app.cpp:449`) calls `CloseSession`. `main` sets `g_session` (`app.cpp:461`).\n- **Race:** Nothing stops `HandleRequest` while `g_session` is being torn down. `HandleRequest` runs in a worker thread that main joins at `app.cpp:466`. It reads the global without a check, and it keeps no reference to the session. That makes it a race between a disconnect and an in-flight request.\n- **What I didn't see:** The source files weren't available, so I couldn't read lines 435\u2013470 myself. The cause of the clear comes from the triage and the stacks, not from reading the code.\n\nRoot cause: `OnDisconnect` calls `CloseSession`, which sets the global `g_session` to NULL while `HandleRequest` (`app.cpp:455`) is still running. `HandleRequest` then dereferences the NULL pointer: it passes a field at offset 4 of the session to `strlen`. This is a use-after-teardown race in fabd's own code, not in `libvendor.so`.\n\nFix here: In `app.cpp`, make `HandleRequest` (line 455) take a local copy of the session, for example a `shared_ptr` or a pointer read under a mutex, and return early if it is NULL. In `CloseSession` (line 442) and `OnDisconnect` (line 449), stop or drain in-flight requests before clearing `g_session`, or guard the clear with the same lock.",
+ "error": null
+}

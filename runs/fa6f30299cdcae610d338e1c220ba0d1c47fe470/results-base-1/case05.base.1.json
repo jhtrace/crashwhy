@@ -1,0 +1,77 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 27.8,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "Bash",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "ls -la /tmp/cases/case05/",
+  "core-file /tmp/cases/case05/core",
+  "set solib-search-path /tmp/cases/case05",
+  "frame 1",
+  "x/14i $pc-40",
+  "info registers rdi rsi rax rbx",
+  "info locals",
+  "info symbol 0x5623d3b10128",
+  "x/gx 0x5623d3b10128",
+  "info functions session",
+  "thread apply all bt 6"
+ ],
+ "turns": 18,
+ "cost_usd": 0.1400693,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 25215,
+  "cache_read_input_tokens": 160353,
+  "output_tokens": 2313,
+  "output_tokens_details": {
+   "thinking_tokens": 89
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25215,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 600,
+    "cache_read_input_tokens": 20929,
+    "cache_creation_input_tokens": 13452,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 13452
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in our code, `HandleRequest` in `fabd`, not in `libvendor.so`. A thread calls `strlen()` on a null session pointer plus 4, so the program dies with SIGSEGV.\n\n**What the core shows**\n- The crashing thread (LWP 2906) was running `HandleRequest(what=\"stats\")` at `app.cpp:455`. It was started with `std::thread`.\n- The faulting instruction is `strlen(g_session + 4)`. At the crash, `rdi` and `rax` are both `0x4`, so `g_session` was null.\n- The `g_session` global in `.bss` reads `0x0` in the core.\n- `HandleRequest` goes on to call `vendor_render(buf, 0x60, what, len)`. `libvendor.so` was never reached, so it isn't at fault.\n- The main thread is in `ServeSessions` (`app.cpp:466`), waiting in `join()` for the crashed thread. The rest are idle pool workers and `StatsPoller` threads.\n\nI couldn't read the source and didn't find the code that writes `g_session`. I don't know whether it was never set or was cleared or freed earlier. Either way, the `stats` handler uses it without a check.\n\nRoot cause: `HandleRequest` (`fabd`, `app.cpp:455`) calls `strlen(g_session + 4)` while the global `g_session` is NULL. The request thread runs without a live session, so nothing guards that access.\n\nFix here: `fabd/app.cpp`, in `HandleRequest` at line 455. Check that `g_session` is non-null before using it, and return an error if it is null. Also check where `g_session` is created and cleared in `ServeSessions`, so request threads can't run before it is set or after it is torn down. Protect it with a lock or shared ownership.",
+ "error": null
+}

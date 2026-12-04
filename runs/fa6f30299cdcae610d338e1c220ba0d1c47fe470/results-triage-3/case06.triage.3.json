@@ -1,0 +1,55 @@
+{
+ "case": "case06",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 11.1,
+ "tool_calls": 4,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "print g_timers",
+  "info sharedlibrary"
+ ],
+ "turns": 5,
+ "cost_usd": 0.0474064,
+ "usage": {
+  "input_tokens": 10,
+  "cache_creation_input_tokens": 7861,
+  "cache_read_input_tokens": 52724,
+  "output_tokens": 1067,
+  "output_tokens_details": {
+   "thinking_tokens": 36
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 7861,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 676,
+    "cache_read_input_tokens": 16071,
+    "cache_creation_input_tokens": 958,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 958
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash was a call into a plugin that had already been unloaded. `plugin.so` is gone from the loaded-library list, and the dangling entry in `g_timers` points into where it used to be.\n\n- **Crash:** thread 1 took SIGSEGV in `RunTimers` (app.cpp:296). It called `g_timers[1].fn` = 0x7f678b9bd160, which is in no loaded module.\n- **Stale entry:** `g_timers[1]` has `fn=0x7f678b9bd160`, `ctx=0x556b184a1d60` and `name=0x7f678b9be000`. Reading that name pointer fails with \"Cannot access memory\", so the plugin's code and its string data are both unmapped.\n- **Unload:** `UnloadPlugins` (app.cpp:318) calls `dlclose()` on the plugin while that timer is still registered. The timer thread keeps running (the app.cpp:328 lambda) and calls the freed address.\n- **Not the vendor library:** `libvendor.so` is still mapped and is not involved. `g_timers[0]` is `HeartbeatTimer`, which lives in `fabd` and is fine.\n- **Not confirmed in the dump:** I didn't check which plugin function registered the entry, so \"the entry came from `plugin.so`\" is inferred from the unmapped address.\n\nRoot cause: `plugin.so` was `dlclose()`d in `UnloadPlugins` (app.cpp:318) while its timer was still registered in `g_timers[1]`. The timer thread's `RunTimers` (app.cpp:296) then called the unmapped function pointer.\n\nFix here: call `UnregisterTimer` (app.cpp:283) for each of the plugin's timers before `dlclose()` in `UnloadPlugins`, ideally from the plugin's own shutdown hook. Also make `UnregisterTimer` wait for any in-progress `RunTimers` pass, or guard `g_timers` with a lock, so a callback can't run while the library is being unloaded.",
+ "error": null
+}

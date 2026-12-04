@@ -1,0 +1,97 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 55.7,
+ "tool_calls": 26,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "core-file /tmp/cases/case08/core",
+  "set solib-search-path /tmp/cases/case08",
+  "bt 15",
+  "info sharedlibrary",
+  "frame 1",
+  "x/6i 0x000055d487c57679-12",
+  "info symbol 0x000055d487857650",
+  "x/3i $pc",
+  "info symbol 0x00007f06e46e1060",
+  "disassemble /tmp/cases/case08/fabd 0",
+  "info proc mappings",
+  "frame 0",
+  "x/12xb 0x55d487c57670",
+  "info symbol 0x55d487c57670",
+  "x/8i ComputeFee",
+  "shell objdump -d --no-show-raw-insn -C /tmp/cases/case08/fabd | grep -B2 -A6 \"<ComputeFee(int, int)>:\"; ls /tmp/cases/case08; nm -D /tmp/cases/case08/libvendor.so",
+  "shell cd /tmp/cases/case08 && objcopy -O binary --only-section=.text fabd /tmp/text.bin 2>&1; readelf -S -W fabd | grep ' .text'; strings -a plugin.so | grep -i -E 'patch|hook|mprotect|ComputeFee|RateFor' ; nm -D plugin.so | head -30",
+  "shell cd /tmp && gdb -batch -ex \"core-file /tmp/cases/case08/core\" -ex \"dump binary memory /tmp/mem.bin 0x55d487c557a0 0x55d487c57c0c\" /tmp/cases/case08/fabd >/dev/null 2>&1; dd if=/tmp/cases/case08/fabd bs=1 skip=$((0x37a0)) count=$((0x246c)) 2>/dev/null > /tmp/disk.bin; cmp -l /tmp/mem.bin /tmp/disk.bin | head",
+  "shell objdump -d --no-show-raw-insn -R /tmp/cases/case08/plugin.so | sed -n '/<plugin_init>/,$p' | head -60; objdump -d --no-show-raw-insn /tmp/cases/case08/fabd | grep -E \"mprotect|dlopen|dlclose|RegisterTimer\" | head",
+  "shell objdump -d --no-show-raw-insn /tmp/cases/case08/libvendor.so | sed -n '/<vendor_checksum>:/,/<_fini>/p'",
+  "shell objdump -d --no-show-raw-insn /tmp/cases/case08/libvendor.so | sed -n '/vendor_checksum/,$p' | head -90",
+  "thread apply all bt 6"
+ ],
+ "turns": 27,
+ "cost_usd": 0.234542,
+ "usage": {
+  "input_tokens": 36,
+  "cache_creation_input_tokens": 35688,
+  "cache_read_input_tokens": 352680,
+  "output_tokens": 5645,
+  "output_tokens_details": {
+   "thinking_tokens": 1707
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 35688,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 935,
+    "cache_read_input_tokens": 31335,
+    "cache_creation_input_tokens": 13520,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 13520
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call into unmapped memory, caused by one corrupted byte in `fabd`'s own code. I couldn't identify what changed the byte.\n\n**What I found**\n- Thread 1 died with SIGSEGV at `0x55d487857650`, which is not mapped. That address was reached from `ComputeFee` (`app.cpp:347`), called from the `ServeBilling` worker thread (`app.cpp:371`).\n- The first instruction of `ComputeFee` is `call RateFor(int)`. On disk, `fabd` encodes it as `e8 d7 ff ff ff`, a call to `.text+0x5650`. In the core it is `e8 d7 ff bf ff`, which points exactly 4 MB lower, to `0x55d487857650`.\n- I compared all of `.text` in the core against the file on disk (0x246c bytes). That one byte, at file offset `0x5677`, is the only difference: `0xff` became `0xbf`, a single bit flip. The binary on disk is fine.\n- The `plan=0` argument in the backtrace is only the leftover value of `rdi` at the time of the crash. It is not what caused the fault.\n- `libvendor.so` only has `vendor_checksum` and `vendor_render`, and neither writes into code. `plugin.so` is no longer mapped in the core. Its `plugin_init` and `plugin_shutdown` only allocate and free a small state block. The other 21 threads are idle (condition-variable waits, sleeps, a read). Nothing in them points to a writer.\n\nI couldn't tell from the core whether this was a hardware bit flip or a stray write that went through a text page made writable. `.text` is normally read-only, so a software cause would need an `mprotect` or similar call somewhere.\n\nRoot cause: one byte in `ComputeFee`'s call to `RateFor` was corrupted in memory (`0xff` became `0xbf`), so the thread jumped to unmapped address `0x55d487857650` and crashed with SIGSEGV. The cause of the corruption is not identified.\n\nFix here: first rule out hardware by running memtest on the host and checking ECC and machine-check logs. If the crash recurs on healthy hardware, look for code that calls `mprotect` or `dlopen` on `fabd`'s text pages, starting with `plugin.so` and its load and unload path. Meanwhile, add an integrity check of `.text` against the on-disk file.",
+ "error": null
+}
