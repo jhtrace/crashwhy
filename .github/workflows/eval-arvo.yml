@@ -293,3 +293,83 @@ jobs:
         git add -f arvo-fixes
         git commit -m "arvo fixes" || true
         for i in 1 2 3 4; do git push origin ab-results && break; git pull --rebase origin ab-results; done
+
+  # "[arvowinab]": base (no triage_threads) against triage on the Windows crashes collected by
+  # the run in eval/arvo/winruns.txt, three times each.
+  wcases:
+    if: "contains(github.event.head_commit.message, '[arvowinab]')"
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - env: { GH_TOKEN: "${{ github.token }}" }
+      run: |
+        run=$(cat eval/arvo/winruns.txt)
+        gh run download $run -R ${{ github.repository }} -n wbin -D wbin
+        gh run download $run -R ${{ github.repository }} -n wkeep -D wkeep
+        git fetch -q origin +refs/heads/ab-results:refs/remotes/origin/ab-results
+        git show origin/ab-results:arvo/5f13979c4f4ab8d8325a1e0d56834973602a73c3/meta.json > meta.json
+        python3 eval/arvo/make_wincases.py wbin meta.json wkeep/status.txt wcases key
+    - uses: actions/upload-artifact@v4
+      with: { name: wcases, path: wcases }
+    - uses: actions/upload-artifact@v4
+      with: { name: wkey, path: key }
+
+  wagent:
+    needs: wcases
+    runs-on: windows-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [base, triage]
+        rep: [1, 2, 3]
+    steps:
+    - uses: actions/checkout@v4
+    - uses: astral-sh/setup-uv@v6
+    - uses: actions/setup-node@v4
+      with: { node-version: 22 }
+    - uses: actions/download-artifact@v4
+      with: { name: wcases, path: 'D:\wcases' }
+    - name: Install WinDbg
+      shell: pwsh
+      run: |
+        if (-not (Test-Path 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe')) { winget install --id Microsoft.WinDbg --accept-source-agreements --accept-package-agreements --silent }
+    - name: Ask Claude
+      continue-on-error: true
+      shell: pwsh
+      env:
+        CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        PYTHONIOENCODING: utf-8
+      run: |
+        New-Item -ItemType Directory -Force results | Out-Null
+        & {
+          npm install -g @anthropic-ai/claude-code
+          uv python install 3.12
+          uv sync
+          uv run python eval\arvo\win_run_ab.py D:\wcases ${{ matrix.arm }} ${{ matrix.rep }} results claude-sonnet-5-5
+        } *>&1 | Tee-Object -FilePath "results\log-${{ matrix.arm }}-${{ matrix.rep }}.txt"
+    - uses: actions/upload-artifact@v4
+      with: { name: 'wresults-${{ matrix.arm }}-${{ matrix.rep }}', path: results }
+
+  wpublish:
+    needs: wagent
+    if: "always() && contains(github.event.head_commit.message, '[arvowinab]')"
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/download-artifact@v4
+      with: { pattern: wresults-*, path: collected }
+    - uses: actions/download-artifact@v4
+      with: { name: wkey, path: collected/key }
+    - run: |
+        git config user.name explore-bot
+        git config user.email explore-bot@users.noreply.github.com
+        mkdir -p /tmp/run && cp -r collected /tmp/run/ && rm -rf collected
+        git fetch origin +refs/heads/ab-results:refs/remotes/origin/ab-results
+        git checkout -B ab-results origin/ab-results
+        rm -rf runs/w-$GITHUB_SHA && mkdir -p runs/w-$GITHUB_SHA
+        cp -r /tmp/run/collected/. runs/w-$GITHUB_SHA/
+        git add -f runs
+        git commit -m "arvo windows ab results $GITHUB_SHA" || true
+        for i in 1 2 3 4; do git push origin ab-results && break; git pull --rebase origin ab-results; done
