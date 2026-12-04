@@ -1,0 +1,75 @@
+{
+ "case": "case30",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 39.4,
+ "tool_calls": 14,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 8",
+  "frame 7",
+  "p *ctxt",
+  "x/12i 0x55e539-40",
+  "bt 12",
+  "p *(xmlHashTablePtr)0x66b1ef0",
+  "p *(xmlHashTablePtr)0x66b1f70",
+  "x/30gx 0x66e0f20",
+  "x/60gx 0x66e0f20",
+  "x/12gx 0x66e1460",
+  "x/6gx 0x66af610",
+  "x/s 0x66b043d"
+ ],
+ "turns": 15,
+ "cost_usd": 0.114789,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 13493,
+  "cache_read_input_tokens": 148570,
+  "output_tokens": 4592,
+  "output_tokens_details": {
+   "thinking_tokens": 2151
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 13493,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2352,
+    "cache_read_input_tokens": 22118,
+    "cache_creation_input_tokens": 541,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 541
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap double free inside the libxml2 code linked into `xslt`. It happens in the cleanup after a failed `xsl:import` parse. I couldn't find the code that caused it, because the binary has no source or debug info for the earlier code.\n\n**What the core shows**\n- The abort is glibc's \"free(): double free detected in tcache 2\".\n- The call chain is `xsltParseStylesheetImport` (imports.c:123), then `xsltDocDefaultLoaderFunc` (documents.c:102), then `xmlFreeParserCtxt` (parserInternals.c:1837). That calls `xmlHashFree` on `ctxt->attsDefault` (hash 0x66b1ef0), and `xmlHashDefaultDeallocator` (hash.c:378) aborts.\n- The imported file is `article.xsl`. The parser context had `wellFormed=0` and `errNo=1`, with the message \"xmlParseInternalSubset: error detected in Markup declaration\". So the import's DTD internal subset failed to parse. The context had already seen 6 errors.\n- The hash entry at 0x66e10a0 has payload 0x66e1470. That block's header size is 0x151, and its bytes already hold tcache free-list data (a tcache pointer at +8). So it was freed before `xmlHashFree` reached it.\n- The hash table has two entries, and the other one points to a different payload. So the entry isn't simply listed twice. A pointer to an already-freed block was left in the hash.\n- The libxslt loader only creates the context, parses, and calls `xmlFreeParserCtxt`. In this dump `ctxt->dict` matches the hash's dict, and nothing shows that libxslt corrupted it.\n\n**Likely mechanism, not confirmed:** the failed DTD parse left a stale or already-freed default-attribute record in `attsDefault`. That is the `xmlDefAttrs` block that `xmlAddDefAttrs` creates and reallocates while parsing `<!ATTLIST>` declarations. The error path then freed the record, or reallocated it without updating the hash. `xmlFreeParserCtxt` then freed it a second time.\n\nRoot cause: Parsing the imported `article.xsl` hit a malformed DTD internal subset (`<!ATTLIST>` handling). The error path left a stale pointer to an already-freed `xmlDefAttrs` block in `ctxt->attsDefault`. `xmlFreeParserCtxt` then freed that block a second time through `xmlHashFree`.\n\nFix here: Start in the libxml2 code built into this binary. Look at `xmlAddDefAttrs` and the `xmlParseInternalSubset` / `xmlParseAttributeListDecl` error paths in parser.c, so a failed parse can't leave a freed record in `attsDefault`. That means updating the hash entry when the record is reallocated or freed, or not freeing it separately. As a stopgap, the loader in `xsltDocDefaultLoaderFunc` (documents.c:102) could skip `xmlFreeParserCtxt` for a context with `wellFormed==0`. That would leak memory, not fix the bug.",
+ "error": null
+}

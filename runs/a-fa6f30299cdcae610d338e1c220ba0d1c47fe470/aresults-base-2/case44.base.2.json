@@ -1,0 +1,79 @@
+{
+ "case": "case44",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 47.9,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case44/sysroot",
+  "core-file /tmp/acases/case44/core",
+  "list ConvertPathToPolygon",
+  "frame 10",
+  "info locals",
+  "x/12i $pc-40",
+  "frame 13",
+  "info locals",
+  "frame 11",
+  "x/12gx 0x706f260-16",
+  "p *(PrimitiveInfo*)0x7f2f31984010@6",
+  "x/60gx 0x706f260+0x60",
+  "disassemble /s ConvertPrimitiveToPath"
+ ],
+ "turns": 18,
+ "cost_usd": 0.1867621,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 29235,
+  "cache_read_input_tokens": 210101,
+  "output_tokens": 4876,
+  "output_tokens_details": {
+   "thinking_tokens": 2294
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 29235,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1360,
+    "cache_read_input_tokens": 25209,
+    "cache_creation_input_tokens": 13193,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 13193
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Status: the abort is inside glibc malloc, so I traced the heap corruption back to the buffer allocated in `ConvertPrimitiveToPath`. I have enough to conclude.\n\n**What happened**\n\n- The crash is `SIGABRT`. `malloc` called `abort` from `ConvertPathToPolygon` (`render.c:601`) after it detected a corrupted heap. The backtrace goes through `DrawPolygonPrimitive`, `DrawPrimitive`, `DrawImage` and `ReadMVGImage`. The input was the 38-byte MVG `path w(H1 1m0 1m3 1m3'3\\rviewbox...`.\n- The `path_info` array is a 312-byte chunk (`size=0x141`), and each `PathInfo` entry is 24 bytes, so it holds 13 entries.\n- The chunk after it has its size field overwritten with 0 (at `0x706f398`). That is the 14th entry being written past the end of the array.\n- `ConvertPrimitiveToPath` sizes the array from the number of primitive entries. It counts entries until one has `coordinates == 0`, then allocates `2*N + 3` entries (`MagickMallocArray(r14, 0x18)`). Here N is 5, giving 13.\n- The fill loop can write up to 3 entries for each primitive entry. For a subpath with fewer than 2 points that isn't already closed, it writes a start entry, a point entry and a closing entry (codes 1, 2 and 3). It then writes the trailing end-of-path entry (code 4).\n- This input produces many one-point subpaths, so the writes exceed `2N + 3`. The overflow clobbers the next chunk's header, and the next `malloc` aborts.\n\n**Caveat:** I read this from the disassembly and the heap contents, because the `render.c` source isn't available here. I didn't verify the exact write count against the source.\n\nRoot cause: `ConvertPrimitiveToPath` (`magick/render.c`, around lines 881\u2013950) allocates the `PathInfo` array as `2*N + 3` entries, where N is the number of primitive entries. Its loop can emit up to 3 entries per primitive entry, plus a final end entry. A path with many one-point subpaths therefore writes past the end of the heap buffer and corrupts the next chunk's header. `malloc` then aborts in `ConvertPathToPolygon`.\n\nFix here: `magick/render.c`, `ConvertPrimitiveToPath`, at the `MagickMallocArray` allocation. Size it for the worst case, at least `3*N + 1` entries, and check for overflow when computing the count. Alternatively, bounds-check the write index against the allocated count in the loop and stop or fail the read when it would be exceeded.",
+ "error": null
+}

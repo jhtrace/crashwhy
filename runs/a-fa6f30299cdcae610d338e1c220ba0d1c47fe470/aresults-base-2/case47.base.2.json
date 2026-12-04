@@ -1,0 +1,78 @@
+{
+ "case": "case47",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 45.3,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case47/sysroot",
+  "core-file core",
+  "bt 25",
+  "frame 5",
+  "info source",
+  "x/s *(char**)($rsp+0)",
+  "x/12i 0x42c8c0",
+  "info registers rbx rbp r12 r13 r14 r15",
+  "x/14i 0x42c8f3-30",
+  "x/24gx 0x3296a040-0x40",
+  "x/60i 0x42c580+0x180",
+  "p *(png_struct*)$rbx",
+  "p/x *(png_info*)(*(long*)($rbp-0x40))"
+ ],
+ "turns": 17,
+ "cost_usd": 0.16323690000000002,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 24195,
+  "cache_read_input_tokens": 192289,
+  "output_tokens": 4718,
+  "output_tokens_details": {
+   "thinking_tokens": 1962
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 24195,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1254,
+    "cache_read_input_tokens": 31198,
+    "cache_creation_input_tokens": 2164,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2164
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption: libpng wrote past the end of the caller's row buffer. glibc caught it when the buffer was freed.\n\n**What the core shows**\n- The signal is SIGABRT. The stack is `abort` \u2190 glibc malloc-error handler \u2190 `free` \u2190 `OSS_FUZZ_png_free` (called from `LLVMFuzzerTestOneInput`, `libpng_read_fuzzer.cc:145`). That is glibc's heap consistency check, and it fired in the cleanup `free`.\n- The buffer being freed is `0x3296a060`. Its chunk header is `0x51`, so it holds 0x48 bytes, enough for a 64-byte row.\n- That chunk is full of `ff 05 05 05 \u2026` pixel data. The next chunk's header at `0x3296a0a8` has been overwritten with pixel bytes (`0xff050505ff050505`). That bad \"next size\" is what made `free` abort.\n- `png_struct` says the image is 32 pixels wide, 16-bit grayscale (`color_type=0`, `bit_depth=16`, `channels=1`).\n- `rowbytes=64` is the untransformed row size (32 \u00d7 2 bytes).\n- `transformed_pixel_depth=32` and `transformations=0x7000000`-range flags show libpng was expanding each pixel to 4 bytes (a filler/alpha channel). Transformed rows are therefore 32 \u00d7 4 = 128 bytes.\n- libpng wrote 128-byte transformed rows into the 64-byte buffer. That overflows it by about 64 bytes into the neighbouring heap chunks. libpng's own `big_row_buf` and `zstream.next_out` sit right after the corrupted chunk.\n\n**What I couldn't confirm**\n- Source isn't available, so I inferred which buffer is which from the heap contents and the registers.\n- My attempt to read `info_ptr->rowbytes` from the stack hit the wrong slot and returned zeros, so I didn't check it directly.\n\nThe likely cause is a row buffer sized from rowbytes taken before the transforms were applied. `png_read_update_info()` was either not called after the transforms were set, or the size was read before it. The transforms here are the 16-bit-gray expansion with a filler/alpha channel. Another possibility is that `png_read_update_info` didn't recompute `info_ptr->rowbytes` or `pixel_depth` after the filler was added. If the code is correct, the second possibility is a libpng bug.\n\nRoot cause: libpng wrote 128-byte transformed rows (16-bit gray expanded to 4 bytes per pixel with a filler) into a 64-byte row buffer sized from the pre-transform rowbytes. The overflow corrupted the next heap chunk's header, and `free` aborted on it.\n\nFix here: in the code that sets the transforms and allocates the row buffer (`libpng_read_fuzzer.cc`, before the line-145 cleanup), call `png_read_update_info()` after the last `png_set_*` transform. Then size the buffer from `png_get_rowbytes()`. If the buffer is already sized that way, fix libpng's `png_read_update_info` / `png_read_transform_info` so the filler/expand path updates `info_ptr->rowbytes` and `pixel_depth`.",
+ "error": null
+}

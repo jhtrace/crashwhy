@@ -1,0 +1,79 @@
+{
+ "case": "case26",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 52.0,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case26/sysroot",
+  "core-file /tmp/acases/case26/core",
+  "x/24gx 0x3fdbf9a0",
+  "info source",
+  "frame 10",
+  "x/8gx 0x3fdd9810",
+  "x/12gx 0x3fdda290",
+  "find /b 0x7ffce4000000, 0x7ffce4600000, 'f','r','e','e','('",
+  "x/12gx 0x3fdbf9a0-0x60",
+  "info symbol 0x76c540",
+  "info functions VC5Decompressor::",
+  "x/40hx 0x3fdd9820",
+  "x/16gx 0x3fdda270"
+ ],
+ "turns": 18,
+ "cost_usd": 0.15590349999999997,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 20509,
+  "cache_read_input_tokens": 192995,
+  "output_tokens": 5452,
+  "output_tokens_details": {
+   "thinking_tokens": 2777
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 20509,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1297,
+    "cache_read_input_tokens": 28570,
+    "cache_creation_input_tokens": 1105,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1105
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is an abort inside glibc's `free()`. It happened while `~VC5Decompressor` was destroying a `Wavelet` band. The most likely cause is a heap buffer overflow in an earlier decode or reconstruct step. I couldn't confirm which step wrote past the buffer.\n\n**What I found in the core**\n- The stack is `LLVMFuzzerTestOneInput` \u2192 `~VC5Decompressor` \u2192 `array<Wavelet,3>::~array` \u2192 `HighPassBand::~HighPassBand` \u2192 `~vector<short>` \u2192 `free` \u2192 `abort`. The signal is SIGABRT.\n- The band is at `0x3fdbf9a0`. Its `vector<short>` has begin `0x3fdd9820` and capacity end `0x3fdda298`, so about 1340 shorts.\n- The pointer being freed is a valid, malloc-aligned chunk. Its header reads size `0xa81`, which is consistent. The `0xcf0` argument in the backtrace is just an optimized-out artifact.\n- The chunk after it starts at `0x3fdda290`, and its size field at `0x3fdda298` is **0**. glibc's `free()` checks the next chunk's size, and a zero there makes it abort (my guess is \"free(): invalid next size\"). A zeroed size field means something wrote past the end of the band's buffer.\n- The band's contents hold a repeating `0x085a, 0x042d, 0` pattern. That points to a wavelet-reconstruction pass (`ReconstructableBand::processLow`/`processHigh`/`combine`, `combineLowHighPass`) that produced the data.\n\n**What I couldn't confirm**\n- I didn't identify the exact write that overran the buffer. The source files aren't in the sysroot, and the core only shows the damage after the fact.\n- I didn't verify that the destination buffer is smaller than the dimensions the reconstruct pass uses. It is the most plausible explanation, but it is an inference.\n- I don't have the code behind that inference.\n\nRoot cause: Heap buffer overflow in `VC5Decompressor`, probably in the wavelet band reconstruction or decode. A band's `vector<short>` (about 1340 elements) is written past its end, which zeroes the next heap chunk's size field. The crash only shows up later, when `~vector<short>` calls `free()` and glibc aborts.\n\nFix here: `VC5Decompressor.cpp`, in `ReconstructableBand::processLow`/`processHigh`/`combine` and `Wavelet::combineLowHighPass` (around lines 162\u2013274), and in `HighPassBand::decode` (line 512). Check that the output band's allocated size matches the width and height those passes iterate over. For fuzzer inputs where the band dimensions disagree with each other, reject the file with a `RawspeedException` before decoding. To pin down the exact write, rebuild with ASan and run `/tmp/poc` through the fuzzer.",
+ "error": null
+}

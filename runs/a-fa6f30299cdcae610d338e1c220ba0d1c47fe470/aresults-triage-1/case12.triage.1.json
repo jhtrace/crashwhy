@@ -1,0 +1,75 @@
+{
+ "case": "case12",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 25.0,
+ "tool_calls": 14,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 6",
+  "list kex.c:340,400",
+  "p *exchange_state",
+  "x/12i 0x4f8f6e-40",
+  "frame 5",
+  "x/2gx $rbp-0x288",
+  "frame 6",
+  "x/3gx $rbp-0x288",
+  "info line *0x4f8f6e",
+  "p session->server_hostkey",
+  "p session->server_hostkey_len",
+  "x/12i 0x4f8f6e-0x80"
+ ],
+ "turns": 15,
+ "cost_usd": 0.0886922,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 11912,
+  "cache_read_input_tokens": 126882,
+  "output_tokens": 2832,
+  "output_tokens_details": {
+   "thinking_tokens": 823
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 11912,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 987,
+    "cache_read_input_tokens": 19561,
+    "cache_creation_input_tokens": 1516,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1516
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a double free of `session->server_hostkey`, and the free that aborted is at `kex.c:387`. I couldn't read the source, so I inferred the code from the debugger state. I also didn't find which earlier free released the block first.\n\n- glibc aborted with \"free(): double free detected in tcache 2\".\n- The aborting call is `libssh2_default_free(ptr=0xf554ed0)`, reached from `diffie_hellman_sha_algo` at `kex.c:387`. The call chain is `_libssh2_kex_exchange` \u2192 `kex_method_diffie_hellman_group14_sha1_key_exchange` \u2192 `diffie_hellman_sha_algo`.\n- The pointer being freed is `session->server_hostkey`, which is `0xf554ed0`. `session->server_hostkey_len` is still 39.\n- That block had already been freed. Its first bytes (`\\020$W\\017`) look like the tcache free-list pointer glibc writes into freed memory.\n- `server_hostkey` was not set to NULL after that earlier free, so the `if (session->server_hostkey)` guard passed and it was freed again.\n- `exchange_state` is in the `sent1` state, with `e_packet` and `s_packet` populated. This is the handling of the server's KEXDH reply, which frees and replaces any previous host key.\n\nRoot cause: `session->server_hostkey` is freed and left dangling, because the pointer and `server_hostkey_len` aren't cleared. The same block is then freed again when `diffie_hellman_sha_algo` handles the KEXDH reply at `kex.c:387`.\n\nFix here: `kex.c:387` in `diffie_hellman_sha_algo`. Set `session->server_hostkey = NULL` and `server_hostkey_len = 0` right after the free. Do the same at every other place that frees `server_hostkey`, such as the error and cleanup paths and the session teardown in `session.c`. That way a later free or reallocation can never see a stale pointer.",
+ "error": null
+}

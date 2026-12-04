@@ -1,0 +1,85 @@
+{
+ "case": "case08",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 53.4,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "bt 30",
+  "info symbol 0x00000000005aa7f7",
+  "frame 11",
+  "x/8i 0x00007f165f62fa27-20",
+  "info symbol $rdx",
+  "info line *0x5aa7f7",
+  "info variables backend",
+  "x/4gx 0x198f408",
+  "disassemble 'arrow::(anonymous namespace)::SupportedBackends'",
+  "x/8gx 0x3aad43c0",
+  "info registers rdi rsi rdx rax",
+  "info functions SupportedBackend",
+  "info functions UserSelectedBackend",
+  "x/6gx 0x3aad21d0",
+  "x/12gx 0x198f3d0",
+  "x/60gx $sp",
+  "find /g 0x3aad0000, 0x3aae0000, 0x3aad43d0"
+ ],
+ "turns": 20,
+ "cost_usd": 0.14512869999999997,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 16131,
+  "cache_read_input_tokens": 214727,
+  "output_tokens": 5908,
+  "output_tokens_details": {
+   "thinking_tokens": 3100
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 16131,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 944,
+    "cache_read_input_tokens": 24933,
+    "cache_creation_input_tokens": 363,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 363
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash happens in a static destructor during `exit()`. The earlier free that caused it is not identified, so the root cause below is partly inferred.\n\n**What the core shows**\n- The process died with SIGABRT and glibc said \"double free or corruption (fasttop)\".\n- The call chain is `main` \u2192 `FuzzerDriver` \u2192 `exit()` \u2192 atexit handler \u2192 `std::vector<arrow::(anonymous namespace)::SupportedBackend>::~vector()` \u2192 `operator delete` \u2192 glibc abort. No fuzz input is being processed at this point, so the input itself didn't cause the crash.\n- The vector is the function-local static `arrow::(anonymous namespace)::SupportedBackends()::backends`, at 0x198f408. It lives in arrow's memory-pool code, next to `global_state`, `UserSelectedBackend()::user_selected_backend` and `zero_size_area`.\n- Its begin and end pointers are both 0x3aad43d0, so it is empty, and its capacity end is 0x3aad43e0. That matches a vector whose destructor has already cleared it, with the buffer pointer left dangling.\n- The heap chunk at 0x3aad43d0 (size 0x21) already looks freed. Its first word is a free-list pointer to another free chunk, 0x3aad21e0.\n- glibc therefore aborted on the second free of that block. `find` over the 0x3aad0000\u20130x3aae0000 heap range found no other pointer to the buffer. That range doesn't cover static memory, so a copy in a static could have been missed.\n\n**Not established**\n- I couldn't tell who freed the buffer first. The binary has no symbols for `SupportedBackends()` itself because it is inlined. A bitwise copy of the vector, or the destructor running twice, would both fit the evidence.\n\nRoot cause: The static `std::vector<SupportedBackend>` in arrow's memory-pool backend selection (`SupportedBackends()` in `arrow/memory_pool.cc`) has its heap buffer freed twice at process exit. The buffer was already freed by something earlier, probably a second destruction or a bitwise copy of the vector, and the exit-time destructor freed it again. glibc aborted with \"double free or corruption (fasttop)\".\n\nFix here: In `SupportedBackends()` in `arrow/memory_pool.cc`, stop the static vector from being destroyed at exit. Use an intentionally leaked heap object instead: `static const auto* backends = new std::vector<SupportedBackend>(...); return *backends;`. Also check that nothing else, such as a copy, move or memcpy of that vector or a second registered destructor, frees the same buffer. Confirm with an ASan build, which reports the first free's stack.",
+ "error": null
+}

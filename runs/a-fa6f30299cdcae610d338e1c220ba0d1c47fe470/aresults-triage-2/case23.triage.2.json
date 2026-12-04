@@ -1,0 +1,93 @@
+{
+ "case": "case23",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 47.8,
+ "tool_calls": 23,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "x/48wx 0x09d71780-0x60",
+  "frame 7",
+  "x/40wx 0x09d71780+0xd88-0x40",
+  "list ih264d_free_dynamic_bufs",
+  "info line *0x0813c717",
+  "x/12i 0x0813c717-40",
+  "p/x *ps_dec->ps_dec_err_status",
+  "info symbol 0x09d71780",
+  "ptype/o struct _DecStruct",
+  "frame 6",
+  "frame 7",
+  "p ps_dec->pv_scratch_sps_pps",
+  "find /w (char*)ps_dec, (char*)ps_dec+7032, 0x09d71780, 0x09d71784, 0x09d71788, 0x09d71790",
+  "info registers edi ebx esi",
+  "disassemble 0x813c690,0x813c72a",
+  "p sizeof(dec_slice_struct_t)",
+  "p/x *ps_dec->ps_dec_slice_buf@4",
+  "p ps_dec->u2_frm_wd_in_mbs * ps_dec->u2_frm_ht_in_mbs",
+  "p ps_dec->u2_cur_slice_num",
+  "p ps_dec->u2_cur_slice_num_bs",
+  "p ps_dec->ps_cur_slice->u2_first_mb_in_slice"
+ ],
+ "turns": 24,
+ "cost_usd": 0.21114449999999998,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 31192,
+  "cache_read_input_tokens": 282845,
+  "output_tokens": 5804,
+  "output_tokens_details": {
+   "thinking_tokens": 2524
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 31192,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1073,
+    "cache_read_input_tokens": 38625,
+    "cache_creation_input_tokens": 1733,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1733
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm done investigating, and the crash is a heap overflow that glibc caught later, when the buffer was freed.\n\n**What happened**\n- The abort comes from `free()` inside `ih264d_free_dynamic_bufs` (`ih264d_utils.c:2278`), during `ih264d_delete`. glibc reported \"free(): invalid next size\" for block `0x09d71780`.\n- That block is `ps_dec->ps_dec_slice_buf`. It is an array of 20-byte `dec_slice_struct_t` entries, in a heap block of 0xd88 bytes, which holds about 172 entries.\n- At the crash `ps_dec->u2_cur_slice_num` and `u2_cur_slice_num_bs` are both 173, so slice entry 173 was written. That entry starts at offset 0xd84, and it overwrote the next heap chunk's size field with 3. The 3 is `u4_first_mb_in_slice` of that entry, and the neighbouring `slice_type`, `ppv_map_ref_idx_to_poc` (0x9d7cd8c) and `pv_tu_coeff_data_start` (0x9d73a00) values are in the same overrun entry. glibc only noticed when the buffer was freed.\n- The frame has only 6 macroblocks, so this input has far more slices than the array was sized for. A slice's `first_mb_in_slice` is only 3, which shows the slice count isn't limited by the picture size.\n\n**Caveat:** the libavc sources aren't on this machine, so I couldn't read the allocation site or the per-slice code. I identified the buffer from the disassembly: the freed field is the one at offset 0x1854 of `ps_dec`, which matches `ps_dec_slice_buf`. I haven't checked how the array size is computed.\n\nRoot cause: the decoder keeps incrementing the slice number (`u2_cur_slice_num` reached 173) and writes `ps_dec_slice_buf[u2_cur_slice_num]`. It never checks that against the roughly 172 entries allocated, so slice 173 overwrites the next heap chunk's header.\n\nFix here: in the libavc H.264 decoder (`decoder/ih264d_*.c`), add a bounds check where a new slice is started and `u2_cur_slice_num` is incremented and `ps_dec_slice_buf` is indexed. Return an error when the slice number reaches the allocated entry count. Alternatively, size `ps_dec_slice_buf` in `ih264d_allocate_dynamic_bufs` for the maximum slice count the decoder accepts.",
+ "error": null
+}

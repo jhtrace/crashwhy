@@ -1,0 +1,65 @@
+{
+ "case": "case07",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 41.7,
+ "tool_calls": 9,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 6",
+  "x/24gx 0x2e119020",
+  "list vp9_alloccommon.c:150,175",
+  "info frame",
+  "p/x *cm",
+  "x/12i $pc-40",
+  "disassemble vp9_alloc_context_buffers"
+ ],
+ "turns": 10,
+ "cost_usd": 0.23264390000000001,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 42690,
+  "cache_read_input_tokens": 126919,
+  "output_tokens": 4916,
+  "output_tokens_details": {
+   "thinking_tokens": 2917
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 42690,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1835,
+    "cache_read_input_tokens": 42696,
+    "cache_creation_input_tokens": 9160,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 9160
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The decoder wrote past the end of the `above_context` buffer when the frame size changed. That corrupted the heap block next to it, and glibc aborted when `vp9_remove_common` freed `cm->fc`. The crash was found at free time, so it is not where the bug is.\n\n**Evidence from the core**\n- glibc aborted with \"corrupted size vs. prev_size\" in `vp9_remove_common` (`vp9_alloccommon.c:171`). It was freeing `cm->fc` (0x2e119040). The chunk header just before it was overwritten: the size field is 0x2e119030, and the data after it looks like random bytes.\n- The decoder context shows the previous frame was 547\u00d7163 and the current one is 675\u00d735.\n  - `mi_cols` went from 69 to 85. `mi_rows` went from 21 to 5.\n  - `above_context_alloc_cols` is still 0x45 (69), so `above_context` was never grown for the 85-column frame.\n  - `error_code` is 7, with the detail \"Truncated packet or corrupt tile length\". Decoding failed partway through the resized frame, and the destroy path ran afterwards.\n- The disassembly of `vp9_alloc_context_buffers` shows why `above_context` was not regrown.\n  - It reallocates `above_context` and `above_seg_context` (at +549 to +691) and updates `above_context_alloc_cols` only inside the branch taken when `mi_alloc_size < (mi_rows+8)*(mi_cols+8)`.\n  - Here the new frame is 93\u00d713 = 1209 against an existing `mi_alloc_size` of 2233 (77\u00d729), so that branch is skipped.\n  - The seg-map block (`seg_map_alloc_size` 1449 against 425 needed) is skipped for the same reason.\n  - The new `mi_cols` is 85 but `above_context` is still sized for 69. The tile decode loop clears and writes it for 2 \u00d7 3 \u00d7 88 entries (`mi_cols` aligned to 8), which runs past the buffer and into the next heap chunk.\n\nRoot cause: `vp9_alloc_context_buffers` only reallocates `above_context` and `above_seg_context`, and only updates `above_context_alloc_cols`, when the mode-info size (`mi_rows`\u00d7`mi_cols` plus borders) grows. A frame size change that is wider but shorter keeps the old `above_context` (sized for 69 columns), and decoding then overflows it into the adjacent heap chunk.\n\nFix here: `vp9_alloc_context_buffers` in `vp9/common/vp9_alloccommon.c`. Move the `above_context` and `above_seg_context` allocation out of the mi-size and seg-map conditions. Make it its own check, `if (cm->above_context_alloc_cols < cm->mi_cols)`, then free and recalloc using `2 * mi_cols_aligned_to_sb(cm->mi_cols) * MAX_MB_PLANE` entries. Set `above_context_alloc_cols` to the aligned width there. The caller `resize_context_buffers` in `vp9_decodeframe.c` should also check `mi_cols` against `above_context_alloc_cols`, not only the `mi_rows`/`mi_cols` comparison it makes today.\n\nI could not read the source files (they are not on this machine), so the fix location comes from the disassembly. Confirm it against the source before editing.",
+ "error": null
+}

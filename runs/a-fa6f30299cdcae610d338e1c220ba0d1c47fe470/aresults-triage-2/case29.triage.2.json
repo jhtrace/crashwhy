@@ -1,0 +1,69 @@
+{
+ "case": "case29",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 23.9,
+ "tool_calls": 11,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 6",
+  "info locals",
+  "list conf.c:425,450",
+  "p *bridge",
+  "x/12i $pc-30",
+  "x/8gx 0x20030990",
+  "x/8gx 0x2002f1d8",
+  "x/s 0x2002f1ec",
+  "x/s 0x2002f200"
+ ],
+ "turns": 12,
+ "cost_usd": 0.0738352,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 9641,
+  "cache_read_input_tokens": 102592,
+  "output_tokens": 2498,
+  "output_tokens_details": {
+   "thinking_tokens": 607
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 9641,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1018,
+    "cache_read_input_tokens": 18062,
+    "cache_creation_input_tokens": 745,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 745
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`config__bridge_cleanup` crashed on a bad `free()`, and the cause is most likely in the bridge `address` option parsing. I couldn't read `conf.c` because the source isn't on this machine, so the parsing code itself is unconfirmed.\n\n- **What aborted:** glibc raised SIGABRT with \"free(): invalid pointer\". The call chain is `mosquitto_fuzz_main` \u2192 `config__cleanup` (conf.c:414) \u2192 `config__bridge_cleanup` (conf.c:442) \u2192 `mosquitto__free` (memory_mosq.c:80).\n- **What was being freed:** the loop at conf.c:442 frees `bridge->addresses[i].address`. Here `address_count` is 2 and `addresses` is at 0x20030990.\n- **Entry 0:** its `address` is 0x2002f1e8. That is 8 bytes into a larger, unrelated heap chunk whose header is at 0x2002f1d8. The pointer is not the start of its own allocation, and the \"size field 0\" in the triage was just the 8 bytes before this interior pointer.\n- **Entry 1:** its `address` is 0x2002f200, which points at the string `\"false\"`. This is also an interior pointer, with no malloc header of its own.\n- **Bridge state:** `name` is NULL and `topic_count` is 0, so the bridge config was only partly built when it was torn down.\n\nBoth address pointers point into other config data, not into their own allocations. So they were never separately allocated, or they were assigned from a parsed token without being copied. The fuzz input probably produced a malformed bridge `address` line. Cleanup then freed those pointers as if they were owned.\n\nRoot cause: In the bridge `address` option parsing in `config__read_file_core` (conf.c), `addresses[i].address` is set to a pointer inside the parsed line or config buffer, not to its own heap copy. `config__bridge_cleanup` (conf.c:442) then calls `mosquitto__free()` on that interior pointer, and glibc aborts with \"free(): invalid pointer\".\n\nFix here: `conf.c`, where the bridge `address` / `addresses` option is parsed. Give each `addresses[i].address` its own `mosquitto_strdup()` copy, and check it for NULL and for the `address_count` bookkeeping on every error path. Keep `config__bridge_cleanup` at conf.c:442 as it is, and make sure it only ever frees pointers that were allocated.",
+ "error": null
+}

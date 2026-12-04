@@ -1,0 +1,79 @@
+{
+ "case": "case12",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 30.7,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 6",
+  "info source",
+  "p *exchange_state",
+  "x/12i 0x4f8f6e-40",
+  "frame 5",
+  "info frame",
+  "frame 6",
+  "x/6gx $rbp-0x290",
+  "find /g 0xf55c980, 0xf55c980+0x2000, (long)0xf554ed0",
+  "x/16i 0x4f8f6e-0x90",
+  "p &((LIBSSH2_SESSION*)0)->server_hostkey",
+  "p *(LIBSSH2_SESSION*)0xf55c980",
+  "p ((LIBSSH2_SESSION*)0xf55c980)->server_hostkey",
+  "p ((LIBSSH2_SESSION*)0xf55c980)->server_hostkey_len"
+ ],
+ "turns": 17,
+ "cost_usd": 0.10003930000000001,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 12535,
+  "cache_read_input_tokens": 145093,
+  "output_tokens": 3535,
+  "output_tokens_details": {
+   "thinking_tokens": 1257
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 12535,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 902,
+    "cache_read_input_tokens": 21146,
+    "cache_creation_input_tokens": 557,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 557
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a double free of `session->server_hostkey`. I couldn't read the source, because `/src/libssh2` isn't on this machine. So I haven't identified the earlier free that left the stale pointer.\n\n- **Crash:** the program aborted with glibc's \"free(): double free detected in tcache 2\". The stack is `diffie_hellman_sha_algo` (kex.c:387), which calls `libssh2_default_free` (session.c:86) with `ptr=0xf554ed0`. The call chain is `_libssh2_kex_exchange`, then `_libssh2_packet_add`, then `fullpacket`.\n- **Where the pointer lives:** `0xf554ed0` is stored at `session+0xc8`, which is `session->server_hostkey`. `server_hostkey_len` is 39.\n- **Block already freed:** the first bytes of that block are a tcache free-list link, not hostkey data. So the block was freed earlier, while `session->server_hostkey` still pointed at it.\n- **How it happened:** kex.c:387 is where the Diffie-Hellman code frees any existing `server_hostkey` before storing the new one from the server's reply. It freed a pointer that was already dangling, so some earlier path freed the hostkey without setting the field to NULL.\n\nRoot cause: `session->server_hostkey` is freed in an earlier path without being reset to NULL (and `server_hostkey_len` isn't reset to 0). The next key exchange then frees it again at kex.c:387 (`diffie_hellman_sha_algo`), which is a double free.\n\nFix here: find every place that frees `session->server_hostkey` (the key-exchange cleanup and error paths in kex.c, and session teardown in session.c) and set it to NULL and the length to 0 right after each free. Also make the free at kex.c:387 reset the pointer to NULL.",
+ "error": null
+}

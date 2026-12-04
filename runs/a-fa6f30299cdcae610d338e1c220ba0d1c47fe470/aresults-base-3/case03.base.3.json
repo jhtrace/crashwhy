@@ -1,0 +1,65 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 29.5,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case03/sysroot",
+  "core-file /tmp/acases/case03/core",
+  "frame 7",
+  "info source",
+  "print *thread_context",
+  "x/12i 0x0812c045-40"
+ ],
+ "turns": 11,
+ "cost_usd": 0.08229739999999999,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 10417,
+  "cache_read_input_tokens": 117534,
+  "output_tokens": 2884,
+  "output_tokens_details": {
+   "thinking_tokens": 946
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 10417,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1828,
+    "cache_read_input_tokens": 18538,
+    "cache_creation_input_tokens": 1045,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1045
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Heap corruption from an integer overflow in the thread-context allocation made `free()` abort. The crash is SIGABRT in `free()` on a 32-bit build. It comes from `my_free` in `destroy_thread_context` (`blosc2.c:1598`), reached through `blosc2_getitem` (`blosc2.c:2576`). That call came from `get_coffset` (`frame.c:1716`), `frame_get_lazychunk` and `frame_decompress_chunk`.\n\nThe evidence is in the thread context being freed (`0x8fad300`):\n- `tmp_blocksize` is 1073741856 (`0x40000020`). That is a huge blocksize, and it presumably comes straight from the chunk header in the fuzz input.\n- `tmp` is `0x8fadea0`. `tmp2`, `tmp3` and `tmp4` are `0x48fadecc`, `0x88fadef8` and `0xc8fadf24`. Each is `0x4000002c` or `0x40000026` past the one before, so they point far outside the heap.\n- The context's size computation is probably `blocksize + ebsize + blocksize + ebsize`. This is from my memory of c-blosc2, because the source isn't in the sandbox. With `ebsize` = `0x4000002c` that is `2*0x40000020 + 2*0x4000002c`. In 32-bit arithmetic that wraps to `0x98`, which is 152 bytes.\n- So `tmp` was allocated at about 152 bytes. The block-split pointers were then computed from the unchecked blocksize, and decompression wrote through them far beyond the allocation. That corrupted the malloc metadata, and glibc detected it when `free()` ran.\n\nThe crash site is only where the damage was caught. The defect is earlier, where the blocksize is trusted and used in the allocation.\n\nRoot cause: `init_thread_context` in `blosc2.c`, reached from `blosc2_getitem` via `get_coffset`, trusts the blocksize in the chunk header. A blocksize of `0x40000020` makes the 32-bit `tmp` allocation size wrap to about 152 bytes. The thread context then holds out-of-range `tmp2`, `tmp3` and `tmp4` pointers and a corrupted heap. `free()` aborts in `destroy_thread_context`.\n\nFix here: In `blosc2.c`, in `init_thread_context` and the `blosc2_getitem` path that sets `tmp_blocksize`, reject a blocksize that is zero, larger than `nbytes`, or larger than `BLOSC_MAX_BLOCKSIZE`. Do the same check where the header is read in `blosc2_getitem_ctx` and the frame/chunk header parsing in `frame.c`. Also compute the allocation size with overflow-checked `size_t` arithmetic and fail cleanly if it overflows.",
+ "error": null
+}

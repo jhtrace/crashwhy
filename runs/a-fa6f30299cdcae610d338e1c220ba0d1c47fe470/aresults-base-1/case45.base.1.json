@@ -1,0 +1,85 @@
+{
+ "case": "case45",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 46.4,
+ "tool_calls": 20,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case45/sysroot",
+  "core-file /tmp/acases/case45/core",
+  "x/6i $pc-12",
+  "info registers rax rbx rcx rdx rsi rdi",
+  "info registers r14 r15",
+  "frame 1",
+  "x/s $r15",
+  "x/12i 0x7d0a30",
+  "x/12i 0x7d0a67",
+  "x/8gx 0x3449da0",
+  "info registers r12 r13 rbp",
+  "x/50i 0x7d0a95",
+  "x/40i 0x7d0b80",
+  "x/30i 0x7d09c0",
+  "x/s $rbp-0x150",
+  "x/4gx $rbp-0x58"
+ ],
+ "turns": 21,
+ "cost_usd": 0.1682982,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 24588,
+  "cache_read_input_tokens": 224242,
+  "output_tokens": 4747,
+  "output_tokens_details": {
+   "thinking_tokens": 1978
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 24588,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 902,
+    "cache_read_input_tokens": 32661,
+    "cache_creation_input_tokens": 1094,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1094
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've found the cause, and I'm writing it up now.\n\n`ImagineCitationTranslation` in `gt_citation.cpp` builds a name string in a fixed 256-byte stack buffer, `szName` at `rbp-0x150`. It does this with `strncat(szName, start, end - start + 1)`, and the length comes from the input. It never checks it against the space left in `szName`.\n\nThe fuzzer's TIFF has an \"IMAGINE GeoTIFF Support...\" citation with a long `Projection Name = NAD_1983_HRN_StatePlane_Virginia_North_FIPS_4_FeetUni` field. Appending that, plus the `|LUnits = ` pieces, overruns `szName`.\n\nIn the core, `szName` holds that text followed by junk bytes (`\\003LUnits \\300\\375\\356uK\\243\\233\\003|`). The overrun reached the function's spilled locals just above the buffer. Those include the saved `keyNames` pointer at `rbp-0x48` and the index at `rbp-0x50`.\n\nThe loop then reloads that corrupted pointer as `r14` (`0x039ba34b75eefdc0`) and dereferences it at `gt_citation.cpp:187` (`mov (%r14),%rbx`). That is the SIGSEGV. The call chain is `GTiffDataset::GetProjectionRef`, then `LookForProjection`, `GTIFGetOGISDefn`, `SetCitationToSRS` and `ImagineCitationTranslation`.\n\nOne caveat: I had no source, only disassembly. The crash site and the stack overwrite are directly visible. The exact source lines and the buffer size are inferred from the disassembly and the stack layout.\n\nRoot cause: `ImagineCitationTranslation` appends citation text to a 256-byte stack buffer with an unchecked `strncat`/`strlen` length. A long IMAGINE citation overflows the buffer and corrupts the adjacent locals, including the `keyNames` loop pointer. The next dereference of that pointer faults.\n\nFix here: `gt_citation.cpp` in `ImagineCitationTranslation`. Cap every append to the space left in `szName` (`sizeof(szName) - strlen(szName) - 1`, with room for the `|` separators and the terminator). Also check that `nCTStringLen` and the match offsets fit the buffer before copying.",
+ "error": null
+}

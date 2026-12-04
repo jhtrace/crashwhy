@@ -1,0 +1,87 @@
+{
+ "case": "case26",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 54.9,
+ "tool_calls": 20,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "bt -frame-info short-location 30",
+  "x/16gx 0x3fdbf980",
+  "info source",
+  "x/8gx 0x3fdd9810",
+  "x/12gx 0x3fdda280",
+  "info symbol 0x76c540",
+  "info line rawspeed::VC5Decompressor::Wavelet::HighPassBand::decode",
+  "info functions VC5Decompressor::Wavelet",
+  "ptype/o rawspeed::VC5Decompressor::Wavelet",
+  "ptype/o rawspeed::VC5Decompressor::Wavelet::AbstractBand",
+  "x/18hx 0x7ffce45c50d0",
+  "x/6gx 0x7ffce45c50d8",
+  "p/x ((unsigned long*)&main_arena)[12]",
+  "info proc mappings",
+  "find /g 0x3fdda200, 0x3fe00000, 0x0000000000020d51",
+  "info files",
+  "list rawspeed::VC5Decompressor::Wavelet::HighPassBand::decode",
+  "disassemble /s 0x474d60,0x474f20"
+ ],
+ "turns": 21,
+ "cost_usd": 0.3476046,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 64016,
+  "cache_read_input_tokens": 300646,
+  "output_tokens": 6142,
+  "output_tokens_details": {
+   "thinking_tokens": 3108
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 64016,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1096,
+    "cache_read_input_tokens": 48159,
+    "cache_creation_input_tokens": 25025,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 25025
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The decoder wrote one `short` past the end of a band's pixel buffer. That corrupted the heap, and glibc aborted when the buffer was freed.\n\n**What the dump shows**\n- The abort is `double free or corruption (out)` in `free()`. It came from `~VC5Decompressor` \u2192 `~Wavelet` \u2192 `~HighPassBand`, destroying a band's `std::vector<short>`.\n- That vector holds 1340 shorts (0xa78 bytes). The wavelet is 134\u00d710 = 1340, so the buffer is exactly `width*height`.\n- The chunk header at `0x3fdd9810` is intact, with size 0xa81. The 8 bytes right after the buffer, at `0x3fdda298`, are zero. That is where the next chunk's size field sits, and it looks like the heap's top chunk. A top size of 0 is what makes glibc report \"(out)\".\n- I could not read glibc's heap state to confirm that `0x3fdda290` is the top chunk. The buffer is the last allocation before an all-zero region, and `-1` offsets aside, the zeroed word is exactly at the buffer's end.\n- The write came from the loop in `HighPassBand::decode` (`VC5Decompressor.cpp`, around lines 524\u2013530). Per the disassembly, it reads run-length-coded `(value, count)` pairs with `getRLV`. It writes `data[pos++] = decompand(value) * prescale`, and it checks `pos > numPixels` before each write. That check is at `0x474eed`\u2013`0x474ef0` (`cmp r13,r15; jg`).\n- That guard lets `pos == numPixels` through, so the write at `data[1340]` lands one element past the end. A crafted stream whose run-lengths add up to at least `width*height + 1` triggers it. The input is `/tmp/poc`, 2792 bytes.\n\nI read this from the disassembly because the source file isn't on this machine. The off-by-one should be confirmed against the source.\n\nRoot cause: In `HighPassBand::decode`, the bounds check on the output index uses `>` instead of `>=` (`pos > numPixels`). A crafted run-length stream can write `data[width*height]`, one `short` past the vector, and zero the next heap chunk's size field. `free()` then aborts when the band is destroyed.\n\nFix here: `VC5Decompressor.cpp`, `HighPassBand::decode`, the bounds check before `data[pos++] = ...` (around line 528). Change it to reject `pos >= numPixels` (throw `RawDecoderException`), or check `pos + count <= numPixels` before the run. Also make the run-length counter stop once `numPixels` entries have been written.",
+ "error": null
+}

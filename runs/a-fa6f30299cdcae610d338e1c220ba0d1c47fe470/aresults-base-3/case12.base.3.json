@@ -1,0 +1,79 @@
+{
+ "case": "case12",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 36.2,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case12/sysroot",
+  "core-file /tmp/acases/case12/core",
+  "frame 6",
+  "list 320,395",
+  "print *exchange_state",
+  "info frame",
+  "frame 14",
+  "print *exchange_state",
+  "x/6gx 0xf554ed0-16",
+  "x/12i 0x4f8f40",
+  "x/14i 0x4f8ef0",
+  "frame 6",
+  "print/x *(long*)($rbp-0x288)"
+ ],
+ "turns": 18,
+ "cost_usd": 0.1206099,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 17027,
+  "cache_read_input_tokens": 169179,
+  "output_tokens": 3554,
+  "output_tokens_details": {
+   "thinking_tokens": 1011
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 17027,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1160,
+    "cache_read_input_tokens": 24174,
+    "cache_creation_input_tokens": 2019,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2019
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm checking which pointer got freed, and I think I have enough to explain the crash.\n\nThe abort is glibc catching a double free. `libssh2_default_free` (`session.c:86`) was called from `diffie_hellman_sha_algo` (`kex.c:387`) with `ptr=0xf554ed0`. That chunk is already in the tcache: its header size is 0x41 and the tcache key sits at +8. The abort is glibc's tcache double-free check.\n\nThe stack shows a nested key exchange:\n- The handshake starts group1 key exchange (`session_startup`, `session.c:772`). `diffie_hellman_sha_algo` (frame 14, `kex.c:336`) is waiting in `_libssh2_packet_burn` for the server's reply.\n- `_libssh2_packet_burn` reads a packet. The packet is a server KEXINIT (type 0x14, length 411).\n- `_libssh2_packet_add` (`packet.c:1387`) treats that as a re-key and calls `_libssh2_kex_exchange` with `reexchange=1`.\n- That starts group14 key exchange, which re-enters `diffie_hellman_sha_algo` (frame 6) while the first one is still in progress.\n- Both calls use the same `exchange_state` (0xf56df80) and the same `session` (0xf55c980). In both frames the state is `sent1`, with the same `e_packet`, `s_packet`, `x`, `e` and `f` pointers.\n- The inner call finishes or fails, and its cleanup frees the shared buffers. The `ptr` freed in frame 5 is one of them (0xf554ed0). The outer call's state still points at them, so the same buffers get freed a second time.\n\nI couldn't read `kex.c` because the source isn't in the sysroot. I couldn't map the freed pointer to a specific struct field, so the exact field is inferred from the disassembly and the shared state. The nested key exchange and the double free are directly confirmed.\n\nRoot cause: A server KEXINIT arrives while the first key exchange is still waiting for its reply. `_libssh2_packet_add` starts a nested re-key (`reexchange=1`). The nested call reuses the same `session` and `key_state`/`exchange_state` as the in-progress exchange. Its cleanup frees buffers that the outer exchange still holds, so the same memory is freed twice (`kex.c:387` \u2192 `session.c:86`).\n\nFix here: In `_libssh2_packet_add` (`packet.c`, around line 1387), don't start a re-key while a key exchange is already in progress. Check `session->state` or the kex state first, and ignore or reject the KEXINIT. As a second fix, in `diffie_hellman_sha_algo` (`kex.c`, around lines 336\u2013387), set freed `exchange_state` pointers to NULL after freeing them, so a repeat cleanup can't free them again.",
+ "error": null
+}

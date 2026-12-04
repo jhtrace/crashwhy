@@ -1,0 +1,69 @@
+{
+ "case": "case19",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 28.8,
+ "tool_calls": 11,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 5",
+  "info locals",
+  "x/12gx 0x31816390",
+  "x/12gx 0x31815a50-16",
+  "x/14i 0x4ccac9-40",
+  "x/4gx 0x318164c0",
+  "x/30i 0x4ccac9+20",
+  "x/20gx 0x31815a50",
+  "x/40gx 0x318163d0"
+ ],
+ "turns": 12,
+ "cost_usd": 0.0899536,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 12034,
+  "cache_read_input_tokens": 104356,
+  "output_tokens": 3135,
+  "output_tokens_details": {
+   "thinking_tokens": 1316
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 12034,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1201,
+    "cache_read_input_tokens": 20019,
+    "cache_creation_input_tokens": 1181,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1181
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption from an overrun of a per-class permission array in libsepol/CIL. glibc caught it at the first `free()` in the cleanup loop.\n\n**What the core shows**\n- The abort comes from `free()` in `cil_binary_create_allocated_pdb` (`cil_binary.c:5045`). glibc reported \"double free or corruption (!prev)\" on `0x318163d0`. That pointer is `perm_value_to_cil[1]`. The loop that frees every `perm_value_to_cil[i]` aborts on its first iteration, at `i=1`.\n- The `0x318163d0` block is a small heap allocation. Its chunk size field is `0x111`, so it has only 0x108 usable bytes, which is room for 33 pointers.\n- The memory from `0x318163d0` onward is a run of pointers to permission-name strings. The run goes well past the end of that block. It overwrites the next chunk's header at `0x318164d8`, which now holds a pointer (`0x318102d0`) where a size field should be. That bad header is why glibc rejects the free.\n- The array is indexed by permission value, so more than 32 entries were stored in a block sized for about 32. Some class has more than 32 permissions, counting the ones it inherits from a common. The fuzzer input likely defines such a class or common.\n- The corruption happened earlier, while the permission-to-name table was being filled. The free only exposed it. I did not see the filling code or the allocation size directly, because there is no source for it here. I inferred both from the block size and contents.\n\nRoot cause: `perm_value_to_cil[i]` is allocated with room for about 32 permissions, but it is indexed by permission value. A class or common with more than 32 permissions writes past the end of the block and corrupts the next heap chunk's header. The next `free()` then aborts.\n\nFix here: `cil_binary_create_allocated_pdb` in `cil/src/cil_binary.c`, where `perm_value_to_cil[i]` is allocated and filled. Size each array from the class's real permission count (`nprim + 1`), or reject the policy when a class has more than 32 permissions. Also add a bounds check on the permission value at the store site.",
+ "error": null
+}

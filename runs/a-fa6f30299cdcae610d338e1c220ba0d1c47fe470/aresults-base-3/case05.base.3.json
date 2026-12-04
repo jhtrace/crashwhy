@@ -1,0 +1,87 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 45.5,
+ "tool_calls": 21,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case05/sysroot",
+  "core-file /tmp/acases/case05/core",
+  "frame 10",
+  "info source",
+  "x/12gx 0x7ffd1304d0e0-32",
+  "x/8gx 0x1f5fe990",
+  "x/s 0x1f5fe9a0",
+  "info frame",
+  "x/s *(char**)(0x7ffd1304d170-0x0)",
+  "info symbol 0x4d4344",
+  "disassemble /s 0x4d4200,0x4d4350",
+  "info line Wt::WMessageResources::evalPluralCase",
+  "x/4gx 0x7ffd1304d0a0",
+  "x/gx $rsp",
+  "list Wt::WMessageResources::evalPluralCase",
+  "info functions evalPluralCase",
+  "disassemble 0x4d94c0,0x4d9600"
+ ],
+ "turns": 22,
+ "cost_usd": 0.2598397,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 46663,
+  "cache_read_input_tokens": 283557,
+  "output_tokens": 4478,
+  "output_tokens_details": {
+   "thinking_tokens": 1490
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 46663,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1166,
+    "cache_read_input_tokens": 48071,
+    "cache_creation_input_tokens": 7758,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 7758
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a double free (glibc abort) on the fuzzer's input string. I could not confirm which Wt code freed it first.\n\n**What the core shows**\n- The program died with SIGABRT in `free()`. The call chain is `abort` \u2192 glibc free-error path \u2192 `operator delete` \u2192 `~basic_string` at `fuzz-eval.C:37`.\n- The string is the local at `rbp-0x80`. The harness builds it from the fuzz data, calls `Wt::WMessageResources::evalPluralCase(const std::string&, unsigned long)` on it, and destroys it.\n- The return address `0x4d4344` follows the `delete` at `0x4d433f`. That `delete` is in the exception cleanup path starting at `0x4d431f`, so `evalPluralCase` threw (or something under it did) and the harness was unwinding.\n- The string's heap buffer is at `0x1f5fe9a0`, and it was already freed:\n  - Its chunk header is `0x31`.\n  - Its first 16 bytes are `0x1f5fee00` and `0x1f5e5010`. The first is a tcache next pointer. The second is the tcache key, which is what glibc uses to detect a double free.\n  - The string object still says length 26 (0x1a). Its stale bytes read `32767 || 0`, which looks like a plural-forms expression.\n- `evalPluralCase` takes the string by `const&`, so it should never free that buffer. Its prologue shows a Boost.Spirit Classic grammar object (`acquire_object_id`) and a `pthread_mutex_init` on the stack. The first free most likely happened inside that grammar's parse or teardown during the throw.\n\n**What I couldn't confirm**\n- The Wt source isn't on this machine, so I couldn't see the line that does the first free.\n- Because the first free happened earlier and left no trace in the core, I haven't pinned it down.\n\nRoot cause: In `Wt::WMessageResources::evalPluralCase` (`src/Wt/WMessageResources.C:629`), the Boost.Spirit plural-expression parse or grammar teardown throws on this input. The caller's string buffer is then freed a second time, and glibc aborts on the double free when `fuzz-eval.C:37` destroys the string.\n\nFix here: `src/Wt/WMessageResources.C`, `evalPluralCase` (line 629 onward). Make it exception-safe. Catch parse failures inside it and return a default case. Don't let the grammar or its `object_with_id` state, or any copy of the input string, release the caller's buffer. To find the first free, rebuild with ASan, run `fuzz-eval` on this input, and check the \"previously freed by\" stack.",
+ "error": null
+}

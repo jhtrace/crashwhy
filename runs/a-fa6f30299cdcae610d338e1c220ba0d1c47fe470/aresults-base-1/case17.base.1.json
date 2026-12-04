@@ -1,0 +1,71 @@
+{
+ "case": "case17",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 26.3,
+ "tool_calls": 13,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case17/sysroot",
+  "core-file /tmp/acases/case17/core",
+  "list crypto/dh/dh_lib.c:118,136",
+  "list ssl/statem/statem_clnt.c:2130,2190",
+  "frame 3",
+  "print *r",
+  "print *(EVP_PKEY*)0xd672d00",
+  "disassemble /s 0x4bb900,0x4bb9c0",
+  "info line *0x4bb9af"
+ ],
+ "turns": 14,
+ "cost_usd": 0.1013612,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 15890,
+  "cache_read_input_tokens": 135912,
+  "output_tokens": 2417,
+  "output_tokens_details": {
+   "thinking_tokens": 273
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15890,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1038,
+    "cache_read_input_tokens": 19524,
+    "cache_creation_input_tokens": 5533,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 5533
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a double free of a `DH` object in `tls_process_ske_dhe()`, in `ssl/statem/statem_clnt.c`. It is on the error path while the client parses a ServerKeyExchange message.\n\n- **Abort:** `OPENSSL_die` called `abort()` from `DH_free` (`crypto/dh/dh_lib.c:132`). `DH_free` was called by `EVP_PKEY_free` (`p_lib.c:901`), which was called from `tls_process_ske_dhe` at `statem_clnt.c:2180`.\n- **Corrupt refcount:** the `DH` at `0xd6708b0` has `references = -1`. `DH_free` aborts on a negative count, so the object had already been freed once.\n- **Shared object:** the `EVP_PKEY` at `0xd672d00` holds that same pointer in `pkey.dh`, with `type = 28` (`EVP_PKEY_DH`). So the `DH` was handed to the `EVP_PKEY`, which owns it.\n- **Two frees:** the cleanup in `tls_process_ske_dhe` calls `DH_free(dh)` at line 2179 and then `EVP_PKEY_free(peer_tmp)` at line 2180. The `DH_free` drops the count to 0 and frees the object. The `EVP_PKEY_free` then frees the `DH` a second time through the key, so `DH_free` sees the count at -1 and aborts.\n- **Trigger:** the input (465 bytes, `/tmp/poc`) makes the parse fail after `EVP_PKEY_assign_DH` has already succeeded. That sends execution to the shared error cleanup, which frees both.\n\nI had no source files, so I worked from the disassembly and line table. I did not see the source line that assigns the `DH` to the key.\n\nRoot cause: `tls_process_ske_dhe` frees the `DH` directly with `DH_free(dh)` after `EVP_PKEY_assign_DH` has given it to `peer_tmp`. The error path then frees it a second time through `EVP_PKEY_free(peer_tmp)`, so the refcount goes to -1 and `OPENSSL_die` aborts.\nFix here: `ssl/statem/statem_clnt.c`, `tls_process_ske_dhe()`, `err:` cleanup around lines 2179\u20132180. Set `dh = NULL` once `EVP_PKEY_assign_DH` succeeds, so only the `EVP_PKEY` frees it. Alternatively, call `DH_free(dh)` only when the `DH` was never assigned to a key.",
+ "error": null
+}

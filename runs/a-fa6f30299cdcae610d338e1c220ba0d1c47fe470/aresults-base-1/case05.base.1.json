@@ -1,0 +1,107 @@
+{
+ "case": "case05",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 93.3,
+ "tool_calls": 32,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "Bash",
+  "Grep",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "Read",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case05/sysroot",
+  "core-file /tmp/acases/case05/core",
+  "frame 10",
+  "x/8gx 0x7ffd1304d0e0",
+  "x/6gx 0x1f5fe990",
+  "x/s 0x1f5fe9a0",
+  "info symbol 0x00007fa849d722fc",
+  "x/30i 0x4d42c0",
+  "info line *0x4d4344",
+  "disassemble /s 0x4d3d80,0x4d42c0",
+  "grep -nE \"call|fuzz-eval.C\" /home/runner/.claude/projects/-tmp-tmp4ipdstbf/72ba59d3-522e-4903-a33d-92329978f994/tool-results/mcp-gdb-gdb_command-1796357710260-ul5dnj.txt | grep -v sanitizer_cov | cut -c1-220 | head -60",
+  "info functions Wt::.*(eval|Eval|parse)",
+  "info functions wt|WT|Wt",
+  "info functions LLVMFuzzerTestOneInput",
+  "info source",
+  "disassemble /s 'LLVMFuzzerTestOneInput',+700",
+  "x/45i 0x4d4196",
+  "x/22i 0x4d423c",
+  "disassemble /s 0x4d94c0,+400",
+  "info line *0x4d94c0",
+  "info frame",
+  "x/70i 0x4d94d4",
+  "x/s 0x1f5fe970",
+  "x/48bx 0x1f5fe9a0",
+  "x/24i 0x4d4298",
+  "x/20i 0x4d4328"
+ ],
+ "turns": 33,
+ "cost_usd": 0.3753493,
+ "usage": {
+  "input_tokens": 50,
+  "cache_creation_input_tokens": 53417,
+  "cache_read_input_tokens": 710613,
+  "output_tokens": 9052,
+  "output_tokens_details": {
+   "thinking_tokens": 4601
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 53417,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1994,
+    "cache_read_input_tokens": 58353,
+    "cache_creation_input_tokens": 4231,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 4231
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The program aborted on a double free of a heap `std::string` buffer while the fuzz driver was cleaning up after `Wt::WMessageResources::evalPluralCase` threw. I couldn't confirm which statement inside `evalPluralCase` freed the buffer, because the wt sources aren't on this machine and I only had disassembly of that function.\n\n**What the core shows**\n- The signal is SIGABRT. The stack runs `abort`, then glibc's `free` error path, then `operator delete` from `std::string::~string` at `fuzz-eval.C:37`.\n- The driver (`LLVMFuzzerTestOneInput`, `fuzz-eval.C:30-37`) copies the input into two `std::string`s. Both are 26 bytes, so each lives in its own heap buffer.\n- It then calls `Wt::WMessageResources::evalPluralCase(const std::string&, unsigned long)` (`/src/wt/src/Wt/WMessageResources.C:631`) on the second copy.\n- The abort happens in the exception-cleanup code at `0x4d4328`, not on the normal return path. So `evalPluralCase` threw, and the unwinder then destroyed the second string.\n- That string's buffer, at `0x1f5fe9a0`, was already in glibc's free list, with a free-list link in its first bytes. The first copy's buffer is also already freed. Freeing it again is what glibc aborts on.\n- The leftover text in the freed buffer is `\"32767 || 0\"`, which looks like a plural-case expression.\n- `evalPluralCase` builds a Boost.Spirit classic grammar and initialises a mutex on every call.\n\nBoth buffers were freed before the driver's own cleanup ran, so something inside `evalPluralCase` or its parser released memory it didn't own. The two likeliest causes are an error or exception path that frees or deletes memory owned by the caller's string, and a parser object that is copied or destroyed twice during unwinding.\n\nThe driver's own code is correct, since it only does a normal copy and destroy.\n\nRoot cause: `Wt::WMessageResources::evalPluralCase` (`WMessageResources.C:631`) frees the caller's `std::string` buffer, and possibly the first copy's too, while throwing on a plural expression like `32767 || 0`. The fuzz driver's cleanup then frees the same buffer again and glibc aborts on the double free.\nFix here: `src/Wt/WMessageResources.C`, in `evalPluralCase` (starts at line 631) and its Boost.Spirit parse and error paths. Make it stop freeing or double-destroying memory it doesn't own when it throws, and re-run this input under ASan to see the exact first free.",
+ "error": null
+}

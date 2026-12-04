@@ -1,0 +1,65 @@
+{
+ "case": "case03",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 24.0,
+ "tool_calls": 9,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "bt 20",
+  "frame 7",
+  "p *thread_context",
+  "list blosc2.c:1585,1600",
+  "frame 9",
+  "info locals",
+  "x/12wx 0x8fad300"
+ ],
+ "turns": 10,
+ "cost_usd": 0.076502,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 10259,
+  "cache_read_input_tokens": 84580,
+  "output_tokens": 2698,
+  "output_tokens_details": {
+   "thinking_tokens": 703
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 10259,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1402,
+    "cache_read_input_tokens": 17264,
+    "cache_creation_input_tokens": 2160,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2160
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm summarizing now. I've seen enough of the core to explain the crash.\n\n**What happened**\n- The abort is glibc's `free()` check, \"double free or corruption (!prev)\". It fires in `my_free` \u2190 `destroy_thread_context` (`blosc2.c:1598`) \u2190 `free_thread_context` \u2190 `blosc2_getitem` (`blosc2.c:2576`). The caller is `get_coffset` (`frame.c:1716`), reached from `frame_get_lazychunk`.\n- `free()` is only where the damage was noticed. The heap was corrupted earlier, inside `blosc2_getitem`. It returned `result = -3`.\n- The chunk header that `blosc2_getitem` parsed is garbage. The input is fuzzer-crafted, and the context shows:\n  - `blocksize = 0x40000020` (1073741856)\n  - `sourcesize = 1528832032`\n  - `leftover = 455090176`\n  - `srcsize = 75`, a tiny real buffer\n- The serial thread context (`0x8fad300`) was sized from that blocksize. In the dump:\n  - `tmp_blocksize = 0x40000020`\n  - `tmp_nbytes = 176`\n  - `tmp = 0x8fadea0`\n  - `tmp2 = 0x48fadecc`, `tmp3 = 0x88fadef8` and `tmp4 = 0xc8fadf24`\n- `tmp2`, `tmp3` and `tmp4` are `tmp` plus multiples of about `blocksize + 12`. They wrapped around in 32-bit arithmetic, so they point far outside the 176-byte allocation.\n- This is a 32-bit build. The multiplication that sizes the temp buffers is roughly `blocksize \u00d7 N` plus padding. It overflowed to 176 bytes, while the code still treats each temp buffer as `blocksize` bytes long.\n- Block processing then wrote up to about 1 GB through those pointers, or into the small `tmp` block. That corrupted neighbouring heap chunk headers, and `free(tmp)` detected it.\n\nI couldn't read the source files here (the `/src` paths aren't on this machine). The size computation is inferred from the field values in the dump, not read from the code.\n\nRoot cause: `blosc2_getitem` uses the blocksize, sourcesize and related fields from the chunk header without checking them against the real buffer size (`srcsize` = 75). With `blocksize = 0x40000020`, the 32-bit size arithmetic for the thread-context temp buffers overflows to 176 bytes. The code then uses `tmp`, `tmp2`, `tmp3` and `tmp4` as if each were `blocksize` bytes, and writes past the heap allocation. The corruption is only detected when `free()` runs in `destroy_thread_context`.\n\nFix here: In `blosc2_getitem` (`blosc/blosc2.c`, around line 2576), reject the header before creating the thread context. Check that blocksize, sourcesize, nblocks and the bstarts offsets are consistent with each other and with `srcsize`, and that blocksize is at most `BLOSC2_MAXBLOCKSIZE`. Also make the size computation in `create_thread_context` / `init_thread_context` overflow-safe, using `size_t` arithmetic with an explicit overflow check, and fail with an error instead of allocating a short buffer. Finally, in `get_coffset` (`frame.c:1716`), validate the chunk header read from the frame.",
+ "error": null
+}

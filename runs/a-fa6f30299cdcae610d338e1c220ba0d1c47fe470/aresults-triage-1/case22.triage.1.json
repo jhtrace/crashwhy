@@ -1,0 +1,81 @@
+{
+ "case": "case22",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 63.1,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "bt 25",
+  "x/48wx 0x09f5c9c8-0x80",
+  "frame 8",
+  "list decoder_core.cpp:1750,1800",
+  "disassemble /s 0x0811e200,0x0811e2d0",
+  "x/12i 0x811310a",
+  "x/8wx 0xf2b3b010+0x1530",
+  "info symbol 0x8113270",
+  "x/24wx 0x9f5cb50",
+  "x/20wx 0x9f5c800",
+  "x/60wx 0xf2b3c4f0",
+  "x/40wx 0x9f5c730",
+  "x/12wx 0xf2b3c4c0",
+  "find /w 0xf2b3b010, +0x4000, 0x09f5c820, 0x09f5c830, 0x09f5c818, 0x09f5c810",
+  "x/12wx 0x9f5c7f0"
+ ],
+ "turns": 18,
+ "cost_usd": 0.18656319999999998,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 21702,
+  "cache_read_input_tokens": 229072,
+  "output_tokens": 7680,
+  "output_tokens_details": {
+   "thinking_tokens": 4760
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 21702,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2938,
+    "cache_read_input_tokens": 30163,
+    "cache_creation_input_tokens": 704,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 704
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption: a per-macroblock array in `libopenh264` was overrun, and glibc caught it later, when the decoder was torn down. I couldn't see the source, because only line numbers and no source files were available. The identification of which array was overrun is inferred from the heap layout.\n\n**What the dump shows**\n- The abort is glibc's `corrupted size vs. prev_size: 0x09f5c9c8`. It fires inside `free()` called from `UninitialDqLayersContext` at `decoder_core.cpp:1779`, which frees the pointer at `pCtx+0x1540`.\n- The call chain is `DecodeFrame2` \u2192 `DecodeFrameWithCtx` \u2192 `ResetDecoder` \u2192 `InitDecoderCtx` \u2192 `UninitDecoderCtx` \u2192 `WelsEndDecoder` \u2192 `WelsCloseDecoder` \u2192 `WelsFreeDynamicMemory`. The decoder was being torn down and rebuilt in the middle of decoding.\n- Neighbouring heap chunks at `0x9f5c820`, `0x9f5c9c8` and `0x9f5cb70` are three buffers of 0x18c (396) bytes each. They are referenced from `pCtx+0x1550` through `+0x1558`.\n- 396 is the macroblock count of a 352x288 frame, so these look like one-byte-per-macroblock arrays. The buffer starting at `0x9f5c9e0` ends at `0x9f5cb6c`, but the heap header of the chunk right after it (`0x9f5cb70`) is zeroed. That is 0x10 or more bytes written past the end.\n- The chunk header at `0x9f5c820` also looks damaged: its prev-in-use bit is cleared and its `prev_size` is `0x14d58`. That fits another overflow or stale write from the preceding allocation.\n- Free-time checks only see headers, so the overrun happened earlier, when macroblock data was written.\n\n**Likely cause:** The decoder is rebuilt through `ResetDecoder` after a stream or SPS change. The per-macroblock arrays are sized for 396 macroblocks, but the decoder then indexes them with a larger macroblock count or a stale dimension. The fuzzer input most likely changes resolution mid-stream.\n\nRoot cause: Per-macroblock arrays in the DQ-layer context (allocated in the decoder's `InitialDqLayersContext` and freed in `UninitialDqLayersContext`) are sized for 396 macroblocks (352x288). After the decoder reset triggered by a resolution or SPS change, they are written with a larger macroblock count or index. That overruns the heap chunks, and glibc aborts on the next `free`.\n\nFix here: `codec/decoder/core/src/decoder_core.cpp`, in the DQ-layer context allocation (`InitialDqLayersContext`) and the code that reallocates it on a reset or SPS change. Size every per-MB array from the new SPS's current macroblock count, and bounds-check the macroblock index or count against the allocation before writing. I'd also check the `ResetDecoder` path in `welsDecoderExt.cpp:447`, so it can't keep a stale macroblock count after a re-init.",
+ "error": null
+}

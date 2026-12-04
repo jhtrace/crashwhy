@@ -1,0 +1,77 @@
+{
+ "case": "case15",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 46.0,
+ "tool_calls": 15,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 9",
+  "x/80gx 0x2a875ed0",
+  "x/12gx 0x2a876de0-0x20",
+  "list *0x4b4a67",
+  "x/12gx 0x2a87c110-0x10",
+  "disassemble /s 0x4b49d0,0x4b4a70",
+  "x/12gx 0x2a876df0-0x30",
+  "x/16gx 0x2a876d70",
+  "info symbol 0x00007fda1b6e5b78",
+  "x/40gx 0x2a876b70",
+  "x/s 0x2a87c110",
+  "info functions ^(alloc_|new_|free_|sudoerserror|parser_leak|init_parser|expand|str|sudo_)",
+  "x/12gx 0x2a876e70"
+ ],
+ "turns": 16,
+ "cost_usd": 0.1298329,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 15857,
+  "cache_read_input_tokens": 154449,
+  "output_tokens": 5092,
+  "output_tokens_details": {
+   "thinking_tokens": 2572
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15857,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2003,
+    "cache_read_input_tokens": 24094,
+    "cache_creation_input_tokens": 928,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 928
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The heap was corrupted before the crash, and I couldn't pin down the exact line that did it. The fix location below is a hypothesis, not something I confirmed in the core.\n\n**What the core shows**\n- The program aborted in glibc `free()` (glibc 2.23) with \"corrupted size vs. prev_size\". The call chain was `fclose(sudoersin)`, then `_IO_setb`, then `free`. That is `fuzz_sudoers.c:59`, right after the parser cleanup.\n- The `free()` in `fclose` only noticed the damage. The heap was already inconsistent from the parse step, before `fclose` ran.\n- The chunk bookkeeping around `0x2a876db0..0x2a876e70` is inconsistent. A free chunk of size 0xc0 contains smaller chunk headers (0x20/0x21) with stale `fd`/`bk` pointers. Overlapping chunks like that usually mean a block was freed twice, or a freed block was reused and written to.\n- The fuzz input is a sudoers file full of `CHROOT=/var/www CWD=/htdocs` and `runchroot=` / `cwd=~` command options, plus deliberate syntax errors. So the parser built several command specs carrying `runchroot` and `runcwd` strings and then hit the error path.\n- Right after `sudoersparse()`, the harness calls `init_parser(NULL, false, true)`. That frees the whole parsed structure.\n\n**Hypothesis**\nSeveral command specs probably share the same `runchroot` or `runcwd` string pointer. This would happen if a spec copies those fields from the previous spec in the same rule, as `Runas_Spec`/`Cmnd_Spec` does for inherited options. If so, the cleanup frees that string once per spec, which is a double free. A second candidate is the error path in the grammar actions freeing the string, with the cleanup freeing it again. I couldn't check this because there's no sudo source and the sudo parser symbols aren't visible in this binary.\n\n**What I'd do next to confirm it**\nRun the saved crashing input under ASan or valgrind. It will name the allocation and free sites directly.\n\nRoot cause: The sudoers parser (`sudoersparse` and the parse-tree cleanup) corrupted the heap. The input's `CHROOT=`/`CWD=` options most likely led to a double free of a shared `runchroot`/`runcwd` string, and glibc caught it later in `fclose` at `fuzz_sudoers.c:59`.\nFix here: In the sudoers grammar (`gram.y`) and the cleanup code (`free_cmndspec` / `parser_leak_free`), where `runchroot` and `runcwd` are copied between command specs. Duplicate the string with `strdup` or reference-count it, so each spec owns its own copy and frees only that. Also confirm the error path doesn't free the string before the cleanup does.",
+ "error": null
+}

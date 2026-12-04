@@ -1,0 +1,83 @@
+{
+ "case": "case08",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 46.9,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case08/sysroot",
+  "core-file /tmp/acases/case08/core",
+  "frame 12",
+  "info symbol $pc",
+  "x/s *(char**)(__libc_argv)",
+  "info functions SupportedBackend",
+  "info variables backends",
+  "x/4gx 0x198f408",
+  "x/6i 0x5aa7f7-12",
+  "frame 5",
+  "x/16gx 0x3aad43c0",
+  "x/s $_siginfo._sifields",
+  "info proc mappings",
+  "x/20gx 0x3aad0010",
+  "x/gx 0x3aad43d0+8"
+ ],
+ "turns": 20,
+ "cost_usd": 0.1366677,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 17723,
+  "cache_read_input_tokens": 183977,
+  "output_tokens": 4733,
+  "output_tokens_details": {
+   "thinking_tokens": 2015
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 17723,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1313,
+    "cache_read_input_tokens": 24908,
+    "cache_creation_input_tokens": 1982,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1982
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is an abort from `free()` inside the exit-time destructor of a function-local static vector, `arrow::(anonymous namespace)::SupportedBackends()::backends`. It is not caused by the fuzz input being parsed. I couldn't confirm the exact earlier event that corrupted the vector, and I didn't see glibc's abort message.\n\n**What the core shows**\n- The signal is SIGABRT. The stack is `exit()` \u2192 `__cxa_finalize` \u2192 `std::vector<arrow::{anon}::SupportedBackend>::~vector()` \u2192 `operator delete` \u2192 `free()` \u2192 `abort()`.\n- The vector is the function-local static in `SupportedBackends()`. In the core it sits at `0x198f408`.\n- The vector's state is `begin == end == 0x3aad43d0` and `cap == begin + 16`. That is size 0 with room for one 16-byte element.\n- That state is what libc++ leaves after a vector has already been destroyed. The destructor clears the vector and frees the buffer, but it doesn't null `begin`. A live registry of backends should not be empty.\n- The block at `0x3aad43d0` is a normal 0x20-byte heap chunk, but it no longer holds backend entries. It now holds `{0x3aad21e0, 0x100}`, which looks like data from a different object.\n- That block is not at the head of the tcache bin. Its tcache key field is `0x100`, not the tcache pointer.\n- So the buffer was already freed and reused, and the exit-time destructor freed it a second time. glibc 2.31 detected this and aborted.\n\n**Why it matters**\nThe static vector is being destroyed or invalidated before the normal exit-time destructor runs. Possible causes are the backend vector being freed or moved elsewhere, or the destructor running twice. The crash only appears at process exit.\n\nRoot cause: The static `std::vector<SupportedBackend>` in `arrow::(anonymous namespace)::SupportedBackends()` (Arrow's memory-pool backend registry) has its heap buffer freed twice. The buffer was already freed and reused before the exit-time destructor ran, so `free()` aborted during `exit()`.\n\nFix here: Arrow's `SupportedBackends()` in `cpp/src/arrow/memory_pool.cc`. Find whatever frees or moves out of that static vector's storage before exit. As a robust fix, make the static trivially destructible: use a heap-allocated vector that is never deleted (`static const auto* backends = new std::vector<SupportedBackend>(...)`), or a fixed-size array. Then there is no destructor at exit, which also removes the static-destruction-order hazard.",
+ "error": null
+}

@@ -1,0 +1,95 @@
+{
+ "case": "case32",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 87.1,
+ "tool_calls": 24,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 6",
+  "info locals",
+  "p *face",
+  "x/24gx 0x558079d583c0-0x20",
+  "frame 5",
+  "info frame",
+  "frame 7",
+  "x/20gx 0x558079d5af10-0x20",
+  "x/40gx 0x558079d5ae00",
+  "p *face->internal",
+  "find /g 0x558079d50000, 0x558079d60000, 0x558079d5ae30",
+  "ptype CFF_FontRecDictRec",
+  "p ((CFF_Face)face)->extra.data",
+  "p *((CFF_Face)face)->root.internal",
+  "p clazz->size_object_size",
+  "p sizeof(CFF_SizeRec)",
+  "ptype CFF_SizeRec",
+  "p ((FT_Driver)0x558079d58600)->clazz->root.size_object_size",
+  "info types Size",
+  "p sizeof(struct CFF_SizeRec_)",
+  "p cff_driver_class.root.size_object_size",
+  "ptype struct CFF_SizeRec_"
+ ],
+ "turns": 25,
+ "cost_usd": 0.1904807,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 17237,
+  "cache_read_input_tokens": 233467,
+  "output_tokens": 9813,
+  "output_tokens_details": {
+   "thinking_tokens": 6296
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 17237,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 4497,
+    "cache_read_input_tokens": 25769,
+    "cache_creation_input_tokens": 634,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 634
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a glibc abort, \"free(): invalid pointer\". It happens when `FT_Done_Face` frees `face->internal`, because the size field in that block's heap header was overwritten earlier. I could see the damage but not the line of code that caused it, so the fix location below is my best inference.\n\n**Where it crashes**\n- The stack is `FT_Done_Face` (ftobjs.c:2573) \u2192 `destroy_face` (ftobjs.c:982) \u2192 `ft_mem_free` (ftutil.c:172) \u2192 glibc `free()` \u2192 `abort()`.\n- This is a CFF-driver face. The block being freed is `face->internal` at 0x558079d5af10.\n- A valid header for that block would have size 0x81. The size field at 0x558079d5af08 holds `1`, and the word before it at 0x558079d5af00 holds `0x80`. That is why glibc rejects the pointer.\n\n**What I found in the heap**\n- The block before it is a 0x70-byte chunk with its payload at 0x558079d5aea0. It sits on glibc's free list, so it had already been freed.\n- A second copy of an `FT_Size_Metrics` record is stored at 0x558079d5ae88. It holds x/y ppem of 20/20, scales of 0x147ae, ascender 0x500, descender -0x180, height 0x640 and max advance 0xb00.\n- It sits 0x40 bytes after the first, legitimate copy at 0x558079d5ae48. That first copy belongs to a freed `CFF_SizeRec`, which is exactly 96 bytes (0x60).\n- This second copy overwrites the next chunk's header and payload, and the damage runs on to the header of `face->internal`.\n- So an `FT_Size_Metrics` record was written 0x40 bytes past where the 0x60-byte `CFF_SizeRec` allocation puts it. That is either a write through a stale or misplaced size pointer, or a size object that was freed and then written to again.\n\n**What I could not confirm**\n- The core has no source for the code that did the write, and no stack from that time.\n- I could not name the exact writing line.\n- The metrics-record pattern points at the CFF size handling. That means `cff_size_init`, `cff_size_request` and `cff_size_select` in cffobjs.c, plus the size create and destroy path in `FT_New_Size` and `FT_Done_Size`.\n\nRoot cause: Heap corruption in freetype2's CFF size handling. A copy of the `FT_Size_Metrics` record, from a freed 0x60-byte `CFF_SizeRec`, was written 0x40 bytes off. It overwrote the neighbouring chunk's header and the header of `face->internal`, so `free()` in `FT_Done_Face` aborted.\nFix here: Audit the size-object code in src/cff/cffobjs.c (`cff_size_request`, `cff_size_select`, `cff_size_init` and `cff_size_done`) and the matching `FT_Done_Size` lifetime handling in src/base/ftobjs.c. Make sure nothing writes `metrics` through a freed or mis-offset size pointer. The crash is only reported at ftutil.c:172, not caused there.",
+ "error": null
+}

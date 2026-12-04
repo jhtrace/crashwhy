@@ -1,0 +1,63 @@
+{
+ "case": "case17",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 18.5,
+ "tool_calls": 8,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 3",
+  "frame 6",
+  "list 2120,2185",
+  "frame 3",
+  "p *r",
+  "info locals"
+ ],
+ "turns": 9,
+ "cost_usd": 0.0560355,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 7386,
+  "cache_read_input_tokens": 66575,
+  "output_tokens": 1981,
+  "output_tokens_details": {
+   "thinking_tokens": 400
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 7386,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1206,
+    "cache_read_input_tokens": 15743,
+    "cache_creation_input_tokens": 811,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 811
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is an abort in `DH_free` because the DH object's reference count had already gone negative, which points to a double free in `tls_process_ske_dhe`. I couldn't read the source, because the debugger has no source files. The cause below comes from the register and heap state plus the shape of the call chain, so I haven't confirmed the exact line.\n\n**What the core shows**\n- The program died with SIGABRT. `OPENSSL_die` (cryptlib.c:421) called `abort()` from `DH_free` (dh_lib.c:132).\n- That call came from `EVP_PKEY_free`, via `evp_pkey_free_it` (p_lib.c:878/901).\n- `EVP_PKEY_free` was called from `tls_process_ske_dhe` (statem_clnt.c:2180). This is the client handling a ServerKeyExchange message with DHE parameters.\n- In `DH_free`, `i = -1` and `r->references = -1`, so the object had been released once too often.\n- The DH object at `0xd6708b0` is half torn down. `p` points into libc's arena (`0x7f454a52fb78`), which looks like a freed BIGNUM. `q`, `g` and `priv_key` are NULL, and `pub_key` is set.\n\n**Likely mechanism**\n- `tls_process_ske_dhe` builds a DH and wraps it in an EVP_PKEY. `EVP_PKEY_assign_DH`, called through `ssl_dh_to_pkey`, hands ownership of the DH to the pkey.\n- On an error path, the function frees the pkey, which frees the DH. It then frees the same `dh` pointer directly, or the other way round.\n- The malformed fuzz input sends it down that error path. The first free takes the count to 0 and the second takes it to -1, which aborts.\n\nRoot cause: `tls_process_ske_dhe` (ssl/statem/statem_clnt.c, around line 2180) frees the same DH twice on an error path. The DH is owned by the EVP_PKEY after assignment, but the code also frees it directly, so `DH_free` sees `references == -1` and calls `OPENSSL_die`.\nFix here: In `tls_process_ske_dhe`, once the DH is assigned to the EVP_PKEY (`ssl_dh_to_pkey` or `EVP_PKEY_assign_DH`), set the local `dh` to NULL so the error path doesn't call `DH_free` on it. Free only the pkey, or only the DH, never both. Also check that `ssl_dh_to_pkey` frees the DH itself on failure, and that the caller doesn't free it again.",
+ "error": null
+}

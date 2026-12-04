@@ -1,0 +1,64 @@
+{
+ "case": "case31",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 22.8,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case31/sysroot",
+  "core-file /tmp/acases/case31/core",
+  "frame 5",
+  "x/14i 0x4eb780",
+  "info symbol 0x00007f6123da4f6d"
+ ],
+ "turns": 11,
+ "cost_usd": 0.07940839999999999,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 11894,
+  "cache_read_input_tokens": 121064,
+  "output_tokens": 1969,
+  "output_tokens_details": {
+   "thinking_tokens": 169
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 11894,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 814,
+    "cache_read_input_tokens": 19831,
+    "cache_creation_input_tokens": 1230,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1230
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a double free in `_dwarf_read_line_table_header`. glibc aborted the program.\n\n**What the core shows**\n- The stack runs `raise`, then `abort`, then glibc's malloc error handler. That handler is called from `free`.\n- The `free` call comes from `_dwarf_read_line_table_header`, at `dwarf_line_table_reader_common.h:996`. The caller chain is `_dwarf_internal_srclines`, then `dwarf_srclines_b`, then `exampled` in `fuzz_srcfiles.c:123`.\n- The crash address is the instruction right after the second `free` in this sequence:\n  ```\n  4eb78b  mov  -0x48(%rbp),%r12\n  4eb792  call free@plt                 ; first free(r12)\n  4eb7a3  mov  $0xeb,%edx\n  4eb7ac  call _dwarf_report_bad_lnct   ; reports the bad line-number content type\n  4eb7b1  mov  %r12,%rdi\n  4eb7b4  call free@plt                 ; second free(r12), the same pointer\n  4eb7b9  jmp  ...\n  ```\n- The pointer in `r12` is freed once, and then freed again after `_dwarf_report_bad_lnct` returns.\n- The core has no source files and the frame's locals were optimized out. I read this from the disassembly, not from the C source.\n- I didn't print the glibc abort message. The abort path matches glibc's double-free check, but I haven't confirmed which message it printed.\n\nThis sits in the error path for an unknown line-number content type (`DW_LNCT_*`) or form. A malformed `.debug_line` header from the fuzzer triggers it.\n\nRoot cause: In `_dwarf_read_line_table_header`, the bad-`DW_LNCT` error path frees the same heap buffer (`r12`) twice. It does so once before `_dwarf_report_bad_lnct` and again after it, so glibc aborts on the double free.\n\nFix here: `src/lib/libdwarf/dwarf_line_table_reader_common.h`, in the bad-`DW_LNCT` error branch near line 996. Free the buffer only once, and set the pointer to NULL after freeing. Also check the neighbouring error branches for the same duplicated cleanup.",
+ "error": null
+}

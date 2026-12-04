@@ -1,0 +1,82 @@
+{
+ "case": "case43",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 36.4,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case43/sysroot",
+  "core-file /tmp/acases/case43/core",
+  "frame 5",
+  "x/12i 0x4b3890",
+  "info symbol 0x00007f79e3128b2c",
+  "x/s *(char**)((char*)&__libc_argv)",
+  "x/8i 0x4b38b9",
+  "info registers rbx r12 r13 r14 r15 rbp",
+  "x/6gx 0x4ab5f70",
+  "x/16i 0x4b36a0",
+  "x/12gx 0x4aa4dd0",
+  "disassemble /s LLVMFuzzerTestOneInput",
+  "x/gx (long)$rbp-0x48",
+  "x/4gx 0x4aa5f80"
+ ],
+ "turns": 20,
+ "cost_usd": 0.22269940000000002,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 41303,
+  "cache_read_input_tokens": 226454,
+  "output_tokens": 3479,
+  "output_tokens_details": {
+   "thinking_tokens": 953
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 41303,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 809,
+    "cache_read_input_tokens": 49417,
+    "cache_creation_input_tokens": 1053,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1053
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've found the cause. The abort comes from the second `free` in `round_trip_fuzzer.c`, at line 111, not from a bug inside the lz4 library. I confirmed the following in the core:\n\n- At function entry the harness does `malloc(compressBound + 0xffff)`. It saves that base pointer, `0x4aa5f90`, in a stack slot. Its chunk header at `0x4aa5f80` is intact, with size `0x10021`.\n- It then sets `r12 = base + 0xffff` (`0x4ab5f8f`). That is the working pointer passed to `LZ4_compress_default`, `LZ4_decompress_safe`, and the `LZ4_decompress_safe_partial*` calls. They use the 64 KB of room in front of it as a prefix/dictionary.\n- All round-trip checks passed, so the program reached the cleanup code. It called `free(r15)`, then `free(r12)`, then `free(rbx)`. The `free(r12)` call frees the interior, odd-aligned pointer `0x4ab5f8f` instead of the malloc'd base `0x4aa5f90`.\n- glibc detects the invalid pointer and calls `abort()`, which raises SIGABRT. The backtrace is `free` \u2192 `malloc_printerr` \u2192 `abort`, called from `round_trip_fuzzer.c:111`.\n\nRoot cause: The harness frees the offset pointer `compressed` (`base + 0xffff`) instead of the pointer `malloc` returned. glibc rejects it as an invalid pointer and aborts. It happens on every input that completes the round trip, so the lz4 compress and decompress code isn't at fault.\n\nFix here: `ossfuzz/round_trip_fuzzer.c`, line 111, in the cleanup of `LLVMFuzzerTestOneInput`. Free the original allocation, the saved base pointer, rather than the `+0xffff` pointer. For example, keep `char* const compressedBase = malloc(bound + 65535)`, set `compressed = compressedBase + 65535`, and call `free(compressedBase)`.",
+ "error": null
+}

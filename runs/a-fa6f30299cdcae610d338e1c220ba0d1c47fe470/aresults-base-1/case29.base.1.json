@@ -1,0 +1,68 @@
+{
+ "case": "case29",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 29.2,
+ "tool_calls": 12,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case29/sysroot",
+  "core-file /tmp/acases/case29/core",
+  "frame 6",
+  "print *bridge",
+  "x/12i $pc-40",
+  "x/6gx 0x20030990",
+  "x/8gx 0x2002f1e8-16"
+ ],
+ "turns": 13,
+ "cost_usd": 0.086473,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 11625,
+  "cache_read_input_tokens": 138130,
+  "output_tokens": 2612,
+  "output_tokens_details": {
+   "thinking_tokens": 622
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 11625,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1441,
+    "cache_read_input_tokens": 20145,
+    "cache_creation_input_tokens": 647,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 647
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The program aborted in glibc's `free()` because it was handed a pointer that `malloc` never returned. It was a heap-corruption abort, not a crash in the fuzzer harness.\n\n**Call chain:** `config__cleanup` (conf.c:414) calls `config__bridge_cleanup` (conf.c:442), which calls `mosquitto__free` (memory_mosq.c:80). That calls `free()`, which calls `abort()`. This runs during teardown at `mosquitto.c:359`, after the fuzz input's config file was parsed.\n\n**What the core shows:**\n- The bridge has `name = 0`, `address_count = 2`, `addresses = 0x20030990` and no topics. The input was a malformed bridge config.\n- `bridge->addresses[0].address` is `0x2002f1e8`, and `addresses[1].address` is `0x2002f200`.\n- Both pointers sit 8 and 32 bytes into a `0x3f0`-byte heap chunk that starts at `0x2002f1d8`. That chunk holds config text such as `notifications` and `false`, so it looks like the config-line buffer.\n- `0x2002f1e8` is therefore not the start of a `malloc` block. `free()` detected this and aborted.\n\n**Limit of this analysis:** The core has no `conf.c` source, so I couldn't read the parsing code. I inferred the cause from the heap contents and the cleanup loop. It looks like the bridge `address`/`addresses` parsing stores token pointers taken from the line buffer, instead of private copies from `mosquitto_strdup`. This happens on a malformed-bridge path. The cleanup loop then frees them. The other possibility is that the pointers were left stale after the buffer was reused or freed. Either way, ownership of `addresses[i].address` is inconsistent between the parser and the cleanup code.\n\nRoot cause: `config__bridge_cleanup` frees `bridge->addresses[i].address` pointers (`0x2002f1e8`, `0x2002f200`) that point into the config-line buffer, not into their own `malloc` allocations. This happens when a malformed bridge config is parsed and then cleaned up, and `free()` aborts on the invalid pointer.\n\nFix here: in `src/conf.c`, in the bridge `address`/`addresses` parsing, store each address as `mosquitto_strdup(token)` and check the result for NULL. Also make the error and early-exit paths leave `addresses[i].address` as NULL or owned. `config__bridge_cleanup` (conf.c:~442) must only free pointers that parsing allocated.",
+ "error": null
+}

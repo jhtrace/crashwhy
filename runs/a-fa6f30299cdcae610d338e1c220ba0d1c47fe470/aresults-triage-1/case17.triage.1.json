@@ -1,0 +1,65 @@
+{
+ "case": "case17",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 20.6,
+ "tool_calls": 9,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 6",
+  "list statem_clnt.c:2120,2190",
+  "list dh_lib.c:120,135",
+  "frame 3",
+  "info locals",
+  "disassemble /s",
+  "disassemble /s tls_process_ske_dhe"
+ ],
+ "turns": 10,
+ "cost_usd": 0.1266362,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 23819,
+  "cache_read_input_tokens": 85922,
+  "output_tokens": 2274,
+  "output_tokens_details": {
+   "thinking_tokens": 460
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 23819,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1348,
+    "cache_read_input_tokens": 19380,
+    "cache_creation_input_tokens": 13604,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 13604
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a double free of the DH object in `tls_process_ske_dhe` (`ssl/statem/statem_clnt.c`). It frees the same DH twice on an error path.\n\n**What the core shows**\n- The abort comes from `OPENSSL_die`, called by `DH_free` at `dh_lib.c:132`. That is the check for a reference count below zero.\n- In frame 3, `i = -1`. So `DH_free` was called on a DH whose last reference was already gone.\n- The caller is the cleanup code at `statem_clnt.c:2179-2180`. It calls `DH_free(dh)` and then `EVP_PKEY_free(pkey)`.\n- `EVP_PKEY_free` frees the DH a second time through `evp_pkey_free_it`, which is the call that aborts.\n\n**How it happens**\n- I had no source files, so this comes from the disassembly of `tls_process_ske_dhe`. The `pkey` and `dh` variables and the `DH_free` and `EVP_PKEY_free` lines come from there too.\n- The function allocates `pkey = EVP_PKEY_new()` and `dh = DH_new()`.\n- It then calls `EVP_PKEY_assign(pkey, EVP_PKEY_DH, dh)`. That call succeeds, so `pkey` now owns `dh`.\n- The next step is `ssl_security(...)`. The input made it fail, at about line 2158, so the code jumps to the shared `err:` cleanup.\n- The cleanup calls `DH_free(dh)`, which drops the only reference and frees the DH.\n- It then calls `EVP_PKEY_free(pkey)`, which frees the already-freed DH and trips the abort.\n- The `BN_free` calls at 2176-2178 are safe. `DH_set0_pqg` and `DH_set0_key` take ownership of the BIGNUMs, and the code sets those locals to NULL after each call.\n\nThe same double free happens if the later security check fails after the assign. Any error after a successful `EVP_PKEY_assign` hits it.\n\nRoot cause: `tls_process_ske_dhe` frees `dh` itself and also frees it through `pkey`, because `EVP_PKEY_assign` already gave `pkey` ownership of `dh`. A failure after the assign, such as the `ssl_security` check on a server-supplied DH key, sends the code through `err:` and frees the DH twice. The second free sees a reference count of -1 and `OPENSSL_die` aborts.\n\nFix here: `ssl/statem/statem_clnt.c`, in `tls_process_ske_dhe`. Set `dh = NULL` right after `EVP_PKEY_assign(pkey, EVP_PKEY_DH, dh)` succeeds, so `DH_free(dh)` at line 2179 does nothing and `EVP_PKEY_free(pkey)` at line 2180 is the only free.",
+ "error": null
+}

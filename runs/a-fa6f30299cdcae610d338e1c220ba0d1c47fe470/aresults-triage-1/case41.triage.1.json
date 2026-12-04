@@ -1,0 +1,81 @@
+{
+ "case": "case41",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 37.4,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 5",
+  "info locals",
+  "frame 7",
+  "info locals",
+  "frame 5",
+  "x/30i $pc-90",
+  "ptype IterCellsPolygonCompact",
+  "x/12gx *(long*)($rbp-0x30)",
+  "x/12gx $r14",
+  "x/8gx 0x55ea340ae8a0-0x20",
+  "x/8gx 0x55ea340ae880-0x10",
+  "ptype IterCellsPolygon",
+  "frame 8",
+  "info frame",
+  "x/20gx 0x7fff9d399870"
+ ],
+ "turns": 18,
+ "cost_usd": 0.10832090000000001,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 13103,
+  "cache_read_input_tokens": 124829,
+  "output_tokens": 4339,
+  "output_tokens_details": {
+   "thinking_tokens": 1712
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 13103,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1679,
+    "cache_read_input_tokens": 20408,
+    "cache_creation_input_tokens": 1860,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1860
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption: the output cell array is too small, and the iterator writes past its end into the next heap block.\n\n**What happened**\n- glibc aborted with `munmap_chunk(): invalid pointer`. The `free()` call is at `iterDestroyPolygonCompact` (polyfill.c:598), reached from `polygonToCellsExperimental` (polyfill.c:713). It frees `iter->_cellIter._bboxes`.\n- `_bboxes` is `0x55ea340ae8a0`. The memory there isn't a malloc block with a header. It holds H3 cell indexes (`0x080c1fffffffffff`, `0x080d1fffffffffff`, \u2026), and the word just before it, where the chunk size should be, is also a cell (`0x08099fffffffffff`).\n- Just below it is a 0x20-byte heap chunk (`0x55ea340ae880`, usable size 24 bytes, so room for 3 H3 cells). Its contents run on through `e8a0` and beyond as a sequence of cells. This is the `out` array the fuzzer passes in (`0x55ea340ae880` is also saved in `r14` in the frame). More cells were written into it than it holds.\n- The overrun went into the next heap block, which is the `_bboxes` allocation (it should be 7 `BBox` entries, for the outer loop plus 6 holes). That wiped out the block's malloc header and the start of its data. `free(_bboxes)` then saw garbage and aborted.\n\n**Inputs at the crash:** `res=0`, `flags=2`, and the polygon has 6 holes. I couldn't see which flag value 2 is, because the source isn't in the dump. It is probably an overlapping-containment mode.\n\n**Confidence:** I didn't read the source, which isn't available. So I'm inferring the sizing bug from the heap layout, not from the allocating code. The part I'm sure of is that `out` holds 3 cells' worth of space and more cells were written into it. That the sizing function under-reports for this flag is my best explanation.\n\nRoot cause: the output array was sized too small for this polygon and flag combination (`res=0`, `flags=2`, 6 holes), so `polygonToCellsExperimental` wrote cells past its end and overwrote the next heap block, which is the iterator's `_bboxes` allocation. `free(_bboxes)` in `iterDestroyPolygonCompact` (polyfill.c:598) then aborted on the clobbered chunk header.\n\nFix here: `maxPolygonToCellsSizeExperimental` in polyfill.c. It must return an upper bound that holds for every `flags` mode, including the overlapping modes and polygons with holes. Separately, make the fill loop in `polygonToCellsExperimental` (around polyfill.c:713) fail safely instead of writing past the end of `out`, for example by bounding writes against the computed size.",
+ "error": null
+}

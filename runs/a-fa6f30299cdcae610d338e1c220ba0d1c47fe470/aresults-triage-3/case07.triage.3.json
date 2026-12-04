@@ -1,0 +1,101 @@
+{
+ "case": "case07",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 128.7,
+ "tool_calls": 27,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 6",
+  "x/24gx 0x2e119040-0x30",
+  "info frame",
+  "x/12i 0x4d6b25-40",
+  "p *cm",
+  "x/8gx 0x2e119830",
+  "p sizeof(FRAME_CONTEXT)",
+  "list vp9_alloccommon.c:160,180",
+  "p/x (long)&((VP9_COMMON*)0)->fc",
+  "p/x (long)&((VP9_COMMON*)0)->frame_contexts",
+  "x/6gx 0x2e11f080-0x20",
+  "bt 8",
+  "disassemble vpx_free",
+  "x/40gx 0x2e118f90",
+  "info symbol 0x7f3a7e66cf60",
+  "p *cm->buffer_pool",
+  "disassemble /s vp9_decoder_remove",
+  "disassemble /s vp9_remove_common",
+  "python\nimport gdb\ninf=gdb.selected_inferior()\na=0x2e117000\nend=0x2e119900\nwhile a<end:\n    try:\n        sz=int.from_bytes(inf.read_memory(a+8,8),'little')\n    except Exception as e:\n        print('err',hex(a));break\n    print(hex(a),hex(sz), hex(int.from_bytes(inf.read_memory(a+16,8),'little')))\n    s=sz&~7\n    if s==0 or s>0x100000: break\n    a+=s\nend",
+  "x/s *(char**)(0x7f3a7e66fd70)",
+  "frame 5",
+  "info registers rdi rsi rbx r12 r13 r14 r15",
+  "x/12gx 0x2e119a00",
+  "x/8gx 0x2e119840",
+  "python\nimport gdb\ninf=gdb.selected_inferior()\nm=bytes(inf.read_memory(0x2e119a10,0x6000))\nnz=[i for i,b in enumerate(m) if b]\nprint(hex(0x2e119a10+nz[0]) if nz else 'all zero', len(nz))\nfor i in nz[:6]: print(hex(0x2e119a10+i), m[i])\nend"
+ ],
+ "turns": 28,
+ "cost_usd": 0.43460350000000003,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 55220,
+  "cache_read_input_tokens": 520935,
+  "output_tokens": 16157,
+  "output_tokens_details": {
+   "thinking_tokens": 12114
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 55220,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 4684,
+    "cache_read_input_tokens": 63406,
+    "cache_creation_input_tokens": 982,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 982
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap overflow: libvpx zeroes the `above_context` array past its end. It is a VP9 decoder bug. glibc caught it much later, when `vp9_remove_common` freed `cm->fc`.\n\n**What the core shows**\n- The abort is glibc's \"corrupted size vs. prev_size\". It fires in `vpx_free(cm->fc)` at `vp9_alloccommon.c:171`, called from `vp9_remove_common`, `vp9_decoder_remove` and `decoder_destroy`.\n- The `fc` block itself is fine. Its chunk is at 0x2e119020 with size 0x821, and its stored pointer is correct.\n- The free tries to merge forward with the next chunk, at 0x2e119840 (size 0x1d0, an already-freed tcache chunk). That chunk's own successor, at 0x2e119a10, has an all-zero header, so its prev_size and size fields were wiped.\n- The zeroed run is 0x70 bytes (0x2e119a10 to 0x2e119a80), and real data resumes after it. That fits a `memset(0)` that ran past the end of the 0x1d0-byte block just before it.\n- That block is the right size for `cm->above_context`. The frame state shows the mismatch:\n  - `cm->above_context_alloc_cols = 69`, from the earlier 547x163 frame (`mi_cols` 69).\n  - The current frame is 675x35, so `mi_cols = 85`. That is 88 columns once rounded up to a multiple of 8.\n  - `vp9_alloc_context_buffers` ran on the resize, but `above_context` was not re-sized to match.\n  - The zeroing of `above_context` therefore covers about 2\u00d73\u00d788 = 528 bytes. The buffer holds about 432 bytes (69 columns rounded up to 72, then \u00d76). That is an overrun of about 96 bytes, which matches the wiped header.\n- The decoder then hit \"Truncated packet or corrupt tile length\" and shut down. Cleanup was the first place glibc looked at the damaged neighbour chunk.\n\nI did not have the source (`/src/libvpx` is missing from this machine). The `above_context` link rests on the field values and chunk sizes above, not on reading the allocation code.\n\nRoot cause: after a frame-size change to a larger width (69 \u2192 85 `mi_cols`), `cm->above_context` was not reallocated. Its allocated width (`above_context_alloc_cols` = 69) stayed smaller than the new aligned `mi_cols`. The tile decode code then zeroed the array for the larger width and overwrote the next heap chunk's header.\n\nFix here: in the VP9 decoder's resize and tile-setup path in `vp9_decodeframe.c`, with the `above_context` allocation in `vp9_alloccommon.c`, compare `cm->above_context_alloc_cols` with the new aligned `mi_cols` before the `above_context` memset and reallocate when it is too small. Update `above_context_alloc_cols` whenever the buffer is reallocated. The same check applies to `above_seg_context`.",
+ "error": null
+}

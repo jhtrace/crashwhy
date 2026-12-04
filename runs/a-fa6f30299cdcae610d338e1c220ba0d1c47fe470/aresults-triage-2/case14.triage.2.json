@@ -1,0 +1,73 @@
+{
+ "case": "case14",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 45.5,
+ "tool_calls": 13,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 6",
+  "info locals",
+  "list fuzz_rfc1035.c:200,270",
+  "x/48gx 0x328dea70-0x60",
+  "info symbol 0x4b47bd",
+  "disassemble /s 0x4b4600,0x4b47c0",
+  "info functions ^gb_|FuzzCheckForBogus|FuzzIgnored|FuzzExtract",
+  "disassemble /s FuzzCheckForBogusWildcard",
+  "disassemble /s check_for_bogus_wildcard",
+  "p/x *(char**)(*(long*)&dnsmasq_daemon + 0)",
+  "disassemble check_bad_address"
+ ],
+ "turns": 14,
+ "cost_usd": 0.2320972,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 41623,
+  "cache_read_input_tokens": 148692,
+  "output_tokens": 5070,
+  "output_tokens_details": {
+   "thinking_tokens": 2750
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 41623,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1610,
+    "cache_read_input_tokens": 30006,
+    "cache_creation_input_tokens": 20783,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 20783
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap overflow in the fuzz harness, not in dnsmasq's parsing code. I didn't see the harness source, so I worked this out from the disassembly and heap contents. I didn't confirm the `name` pointer directly in a register or frame.\n\n**What happened**\n- glibc aborted in `free()` with \"invalid next size (fast)\" on chunk `0x328dea70`. That call came from `gb_cleanup` at `fuzz_rfc1035.c:268`. glibc only notices the damage at free time, so the overflow happened earlier.\n- The chunk is a small block of 0x60 bytes. Its contents run far past its end, to at least `0x328deb88`. That overwrote the next chunk's size field at `0x328deac8`.\n- The overflow bytes are not raw input. They are the expanded name text that `extract_name` produces: label bytes (spaces, `0xff`) separated by `.` every 0x20 bytes. So something wrote an expanded domain name into this small block.\n- The input took the `FuzzCheckForBogusWildcard` branch (`i = 7`). That function copies the input into a heap buffer with `malloc` and `memset`/`memcpy`. It then calls `check_for_bogus_wildcard(header, qlen, name)`. It passes `name` from `gb_get_null_terminated(...)`, which is a small buffer sized to the input string. It does not pass a `MAXDNAME` buffer.\n- `check_for_bogus_wildcard` calls `check_bad_address`, which has `extract_name` inlined. It writes the expanded name into `name` for each answer record.\n- It stops only at 1024 bytes, from the `cmp ebx,0x401` check. The destination here is a block of about 0x58 bytes. A packet with many 0x20-byte labels (the input is 2972 bytes) overran it.\n\nIn real dnsmasq the callers pass `daemon->namebuff`, which is `MAXDNAME` (1025) bytes, so the 1024-byte limit is safe there.\n\nRoot cause: `FuzzCheckForBogusWildcard` passes `check_for_bogus_wildcard` a `name` buffer that is only as big as the fuzz input string, and `extract_name` writes up to 1024 bytes of expanded name into it. That overran the heap block and corrupted the next chunk header, which glibc caught in `free()` during `gb_cleanup`.\n\nFix here: `fuzz_rfc1035.c`, in `FuzzCheckForBogusWildcard` (around lines 186\u2013206). Pass a `MAXDNAME`-sized (at least 1025 bytes) name buffer, such as `daemon->namebuff`, instead of the buffer from `gb_get_null_terminated`. If that buffer is only meant to be an input name, use a separate output buffer for `extract_name`. `rfc1035.c`'s `check_for_bogus_wildcard` needs no change as long as callers supply a `MAXDNAME` buffer.",
+ "error": null
+}

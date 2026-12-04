@@ -1,0 +1,65 @@
+{
+ "case": "case06",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 17.8,
+ "tool_calls": 9,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "info locals",
+  "bt -full 12",
+  "frame 3",
+  "p/x s->s.refs[0].f->width",
+  "p *s->s.refs[0].f",
+  "p *b"
+ ],
+ "turns": 10,
+ "cost_usd": 0.07530010000000001,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 12206,
+  "cache_read_input_tokens": 72221,
+  "output_tokens": 1923,
+  "output_tokens_details": {
+   "thinking_tokens": 192
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 12206,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1012,
+    "cache_read_input_tokens": 19268,
+    "cache_creation_input_tokens": 2104,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2104
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in FFmpeg's VP9 decoder (libavcodec), not in the opus library. I didn't find any opus frame in the stack, and I couldn't tie the fault to anything opus did.\n\n**What the dump shows**\n- The program died with SIGSEGV in `ff_vp9_put32_avx` (`vp9mc.asm:651`). It was reading address `0xe684020`, which is past the end of a reference frame buffer.\n- The call chain is `vp9_decode_frame` \u2192 `decode_sb` \u2192 `ff_vp9_decode_block` \u2192 `inter_recon` \u2192 `inter_pred_8bpp` \u2192 `mc_chroma_unscaled` \u2192 the motion-compensation copy routine. This is inter prediction reading from the reference frame.\n- The reference frame (`s->s.refs[0].f`) is only 769\u00d71 pixels, and its linesize is 800.\n- The block being predicted is a 32x16 block at row 0, col 0. Its motion vector is (0, 0) and it uses the smooth 8-tap filter.\n- The block asks for 32x16 luma and 16x8 chroma from a reference that has 1 row of luma. That is far more than the buffer holds, so the copy reads off the end.\n- The usual guard against this is the edge-emulation check, which is meant to copy the reference through a padded temporary buffer when the block reaches past the frame edge. Here it did not take effect, so the read went out of bounds.\n\nI could not confirm exactly how the frame ended up 1 row high. Most locals in the optimized frames were unavailable. The pattern fits a fuzzed stream whose frame size differs from its reference, with the size or reference check failing to catch it.\n\n**Root cause:** The VP9 decoder in libavcodec predicts from a reference frame (769\u00d71) that is much smaller than the block it is predicting. The out-of-bounds check in `mc_chroma_unscaled` / `inter_pred` (`vp9recon.c`, `vp9_mc_template.c`) doesn't stop the read. The result is an out-of-bounds read in `ff_vp9_put32_avx`. It is a bug in FFmpeg's VP9 code, not in opus.\n\n**Fix here:** `libavcodec/vp9recon.c` and `vp9_mc_template.c`, in `mc_chroma_unscaled` / `inter_pred`, and the reference-size validation in `vp9.c` (`update_size` / the ref-frame checks in `decode_frame_header`). Reject or clamp references whose dimensions are incompatible with the current frame, and make the edge-emulation condition cover the 1-row reference. If you only call opus, check whether this fuzz harness is wired to the right target, since the crash never reaches opus code.",
+ "error": null
+}

@@ -1,0 +1,69 @@
+{
+ "case": "case21",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 44.5,
+ "tool_calls": 11,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "bt -frame-info short-location 5 40",
+  "bt",
+  "frame 25",
+  "x/8gx 0x3c281640",
+  "x/24gx 0x3c281260",
+  "x/8gx 0x3c280310",
+  "x/12gx 0x3c281420",
+  "info symbol 0x5cd6d8",
+  "x/36gx 0x3c281560"
+ ],
+ "turns": 12,
+ "cost_usd": 0.1212103,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 14565,
+  "cache_read_input_tokens": 153603,
+  "output_tokens": 4755,
+  "output_tokens_details": {
+   "thinking_tokens": 2857
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 14565,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2528,
+    "cache_read_input_tokens": 22785,
+    "cache_creation_input_tokens": 948,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 948
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap-corruption abort inside the PLY parser. glibc aborted with `free(): invalid pointer` while `ply_parser::parse` was destroying its `element` list (`ply_parser.cpp:532`).\n\n**What the dump shows**\n- The failing free is the control block at `0x3c281650`. It belongs to a `shared_ptr<property>` that owns a `list_property<unsigned int, float>`.\n- The release itself was normal. The strong count had dropped to -1 and the vtable is intact. The weak release then freed the block.\n- The block's malloc size field at `0x3c281648` is `0x0`. It should be `0x31`, so glibc rejected the free.\n- Just below it is a free 0x20-byte chunk at `0x3c281630`. It has 0x18 usable bytes, which is 24 (`0x3c281630`\u2013`0x3c281648`). The zeroed byte is the first byte past those 24.\n- A single `0x00` written there turns `0x31` into `0x0`. That pattern is a one-byte NUL overflow, such as writing a terminating NUL one past a 24-byte allocation. It could also be a string-copy or bounds error on the same kind of buffer.\n\n**Limits of this analysis**\n- The abort happens at teardown, so the stack doesn't show who wrote the byte. The write came earlier, while the header was being parsed.\n- The PCL source isn't on this machine, so I haven't pinpointed the exact write.\n- The 0x20 chunk is probably a short header token or name buffer, but I couldn't confirm that.\n\nRoot cause: Something in the PLY header parsing in `ply_parser.cpp` (called from `PLYReader::parse`) writes one byte past a 24-byte heap buffer, almost certainly a NUL terminator. That zeroes the size field of the next heap chunk, which holds a `list_property<uint,float>` control block. The free of that block aborts when the parser tears down its elements at `ply_parser.cpp:532`.\n\nFix here: Fix the off-by-one in the header-parsing code in `pcl/io/src/ply/ply_parser.cpp` that builds or copies token, name or line buffers. Allocate `len + 1` bytes, or use `std::string` and `std::vector<char>` with bounds checks. Don't fix the destructor at line 532. To find the exact write, rebuild the fuzzer with AddressSanitizer and rerun the same input. ASan reports the first bad write directly.",
+ "error": null
+}

@@ -1,0 +1,71 @@
+{
+ "case": "case26",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 33.4,
+ "tool_calls": 12,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "bt 30",
+  "x/12gx 0x3fdd9810",
+  "x/24gx 0x3fdbf9a0",
+  "info line VC5Decompressor.h:123",
+  "x/8gx 0x3fdda280",
+  "x/12gx 0x3fdbf9a0-0x30",
+  "list rawspeed::VC5Decompressor::Wavelet::HighPassBand::decode",
+  "info functions VC5Decompressor::",
+  "p *(rawspeed::VC5Decompressor::Wavelet*)0x7ffce45c50d0",
+  "x/12gx 0x3fdd9a00"
+ ],
+ "turns": 13,
+ "cost_usd": 0.1185108,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 17014,
+  "cache_read_input_tokens": 132888,
+  "output_tokens": 3713,
+  "output_tokens_details": {
+   "thinking_tokens": 1473
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 17014,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1480,
+    "cache_read_input_tokens": 24439,
+    "cache_creation_input_tokens": 1741,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1741
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption in `VC5Decompressor`, found when its destructor ran. I couldn't pin down the exact line that did the overwrite, because the `.cpp` source isn't on this machine. That part of the diagnosis is an inference.\n\n**What the core shows**\n- `~VC5Decompressor` (`VC5Decompressor.cpp:57`) destroys the `Wavelet` array. That destroys a `HighPassBand`, whose `std::vector<short>` frees its buffer. glibc aborts with \"double free or corruption (out)\" on the block at `0x3fdd9820`.\n- `Wavelet` #0 has `width=134, height=10`, which is 1340 shorts, or 0xa78 bytes. That matches this buffer exactly: begin `0x3fdd9820`, capacity end `0x3fdda298`. The allocation is therefore the right size for those dimensions, and the vector itself is not at fault.\n- The chunk header after the buffer, at `0x3fdda298`, is zeroed. glibc rejects the free because that next-chunk size is invalid.\n- Garbage pixel-like values such as `0x042d` and `0xf7a6` sit inside and around the buffer. So some code wrote shorts outside the 1340-element band.\n- The vector's `end` equals its `begin`, so it reports size 0 while its capacity is 1340 shorts. The band is written through raw pointers or `Array2DRef`, not through the vector's bounds.\n- The input is a 2792-byte fuzzer file, `/tmp/poc`. It supplies dimensions and band layout that the decoder trusts.\n\n**Likely mechanism**\nThe code that writes into the wavelet band buffers, probably the reconstruct step (`ReconstructableBand::combine/processLow/processHigh`, `combineLowHighPass`, `reconstructPass`) or `HighPassBand::decode`, uses dimensions that aren't checked against the allocated band size. The fuzzed input makes the write run past 1340 shorts and overwrite the next heap chunk.\n\nRoot cause: The wavelet band code in `VC5Decompressor.cpp` writes more shorts than the band's `vector<short>` buffer holds. The buffer is `width*height` = 134\u00d710 here, and the write size comes from attacker-controlled VC5 header values that were never checked against it. The overrun zeroes the next heap chunk's header, so the `HighPassBand` destructor's `free` aborts.\nFix here: `librawspeed/decompressors/VC5Decompressor.cpp`. In `Wavelet::reconstructPass`, `combineLowHighPass` and `ReconstructableBand::processLow/processHigh/combine`, and in `HighPassBand::decode`/`parseLargeCodeblock`, check that the output and input band dimensions are consistent and that every write index stays below the band's `width*height`. Reject the file with a `RawspeedException` if they aren't. To confirm the exact line, rebuild with ASan and run `/tmp/poc`.",
+ "error": null
+}

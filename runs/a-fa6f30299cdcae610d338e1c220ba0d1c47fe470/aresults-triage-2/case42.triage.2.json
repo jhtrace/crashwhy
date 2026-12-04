@@ -1,0 +1,73 @@
+{
+ "case": "case42",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 52.0,
+ "tool_calls": 13,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 6",
+  "x/48gx 0x29d22180-0x80",
+  "x/12i 0x4c29f8-40",
+  "x/12gx 0x29d20140",
+  "p *this",
+  "x/4gx 0x29d3a170",
+  "x/8gx 0x29d3a100",
+  "info registers rbx r15 rbp r12 r13 r14",
+  "x/8gx 0x29d1e2a0",
+  "x/6gx 0x29d3e180",
+  "x/6gx 0x29d3a180+0x4010-0x10"
+ ],
+ "turns": 14,
+ "cost_usd": 0.1335109,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 14435,
+  "cache_read_input_tokens": 132849,
+  "output_tokens": 6245,
+  "output_tokens_details": {
+   "thinking_tokens": 3926
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 14435,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2492,
+    "cache_read_input_tokens": 21979,
+    "cache_creation_input_tokens": 1622,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1622
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption: the DRC input buffer, `mDrcInBuf`, was overrun. `free` then aborted when it released the output buffer. I couldn't read the source, so which code did the overrun is inferred from buffer sizes, not seen.\n\n**What the core shows**\n- The abort is glibc's \"corrupted size vs. prev_size\". It comes from `free()` in `Codec::deInitXAACDecoder` (`xaac_dec_fuzzer.cpp:307`), which was freeing `mOutputBuffer` (0x29d22180, chunk size 0x18010).\n- The output buffer's own header is fine. The neighbouring heap chunks are the problem.\n- The next chunk after the output buffer is `mDrcInBuf`, with header 0x29d3a180 and size 0x4010. That means its buffer is 0x4000 bytes.\n- The chunk after that is `mDrcOutBuf`. Its header at 0x29d3e190 (`prev_size` and `size`) is all zeros, but it should hold a size of about 0x4011.\n- With a size of 0, glibc reads the `mDrcInBuf` chunk as free. It then tries to merge it into the freed output buffer. The merge checks `mDrcInBuf`'s size (0x4010) against the next chunk's `prev_size` (0), and that check fails, so glibc aborts.\n- So something wrote zeros past the end of the 0x4000-byte `mDrcInBuf`. It reached at least 0x29d3e19f, so the overrun was 8 bytes or more.\n- The codec was configured with `mNumChannels` = 6, `mOutputFrameLength` = 4096, `mPcmWdSz` = 16 and `mMpegDDRCPresent` = 1. The output buffer is 0x18000 bytes, which is 4096 \u00d7 6 channels \u00d7 4 bytes. The DRC buffers are only 0x4000 bytes, which is 4096 \u00d7 4. They look sized for a fixed small channel count.\n- Six channels of 16-bit samples need 4096 \u00d7 6 \u00d7 2 = 0xC000 bytes, which is three times what the DRC buffer holds. This match is my inference. I didn't see the write itself.\n\nRoot cause: the buffer for the MPEG-D DRC input, `mDrcInBuf` (0x4000 bytes), is too small for a 6-channel stream with DRC enabled. The DRC step writes past its end and zeroes the next chunk's header, which `free` detects later in `deInitXAACDecoder`.\n\nFix here: in the DRC buffer allocation in `xaac_dec_fuzzer.cpp` (`mDrcInBuf` and `mDrcOutBuf`), size both from the real `mNumChannels \u00d7 mOutputFrameLength \u00d7 bytes-per-sample` instead of a fixed 0x4000. Also bound the DRC copy and process step by the stream's channel count. I'd check the matching DRC channel handling in libxaac too. To confirm, run the fuzzer under ASan, which will flag the first bad write.",
+ "error": null
+}

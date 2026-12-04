@@ -1,0 +1,67 @@
+{
+ "case": "case28",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 39.8,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "bt 25",
+  "frame 8",
+  "x/12wx 0x98dc8a8",
+  "x/100wx 0x98dc740",
+  "info registers",
+  "disassemble /s 0x0812f2e0,0x0812f370",
+  "x/60wx 0x98dc980",
+  "info frame"
+ ],
+ "turns": 11,
+ "cost_usd": 0.1216552,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 16020,
+  "cache_read_input_tokens": 110832,
+  "output_tokens": 4646,
+  "output_tokens_details": {
+   "thinking_tokens": 2724
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 16020,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2243,
+    "cache_read_input_tokens": 23542,
+    "cache_creation_input_tokens": 1643,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1643
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The block that failed to free was overrun earlier, so I can't name the exact writer from this core. The crash is a heap-corruption abort in `FreePicture`.\n\n**What the core shows**\n- The program died with SIGABRT. glibc printed `double free or corruption (!prev): 0x098dc8b8`.\n- The abort is raised inside `WelsCommon::WelsFree`. The call chain is `FreePicture`, then `DestroyPicBuff` (decoder.cpp:272), `WelsRequestMem` (decoder.cpp:515), `SyncPictureResolutionExt` (decoder.cpp:954), and `AllocPicBuffOnNewSeqBegin` (decoder_core.cpp:2291).\n- So the stream triggered a new sequence with a changed resolution. The decoder was freeing the old picture buffers so it could reallocate them.\n- The free that aborted is `pic_queue.cpp:162`. It is the first entry of the per-picture array of pointers at `pPic+0x94`, and it holds 0x98dc8c0. `pPic` is 0x98dc750.\n- That block was aligned-allocated with 0xc0 bytes requested. Its heap chunk header at 0x98dc8b4 holds 0xe1, which is sane.\n- The header of the next chunk, at 0x98dc994, holds **0** where 0xe1 was expected. glibc's `!prev` check (the next chunk's \"previous in use\" bit) therefore fails.\n- The surrounding bytes are all zeros. That pattern fits a zero-fill or memset that wrote past the end of a neighbouring per-picture array.\n- The picture is 96\u00d748 pixels (6\u00d73 macroblocks). The array sizes were chosen at allocation time, so the overrun came from earlier decoding. It did not come from the free itself.\n\n**What I couldn't determine:** the source isn't on this machine, and the build is optimized, so the locals are gone. I didn't find which array the overrun came from. The likely candidates are the per-MB arrays allocated with the picture, such as the MB-type, MV and ref-index arrays. They may be sized from one set of dimensions and written using another.\n\nRoot cause: A heap buffer overflow in the decoder's per-picture buffers corrupted the next heap chunk's header (its size field was zeroed). It surfaced when a resolution change made `WelsRequestMem` \u2192 `DestroyPicBuff` \u2192 `FreePicture` free the old pictures (`pic_queue.cpp:162`).\n\nFix here: In the picture allocation code (`AllocPicture` in `codec/decoder/core/src/pic_queue.cpp`) and in `WelsRequestMem` / `SyncPictureResolutionExt` (`decoder.cpp`), make every per-MB array size match the MB width and height used when it is written. Then reproduce with ASan and this input to find the exact writer.",
+ "error": null
+}

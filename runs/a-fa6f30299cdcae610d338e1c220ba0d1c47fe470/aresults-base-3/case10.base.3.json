@@ -1,0 +1,68 @@
+{
+ "case": "case10",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 27.3,
+ "tool_calls": 11,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case10/sysroot",
+  "core-file /tmp/acases/case10/core",
+  "bt 25",
+  "frame 9",
+  "list grfmt_png.cpp:395,450",
+  "info locals",
+  "print *this",
+  "print img"
+ ],
+ "turns": 12,
+ "cost_usd": 0.11552400000000002,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 19635,
+  "cache_read_input_tokens": 118380,
+  "output_tokens": 2511,
+  "output_tokens_details": {
+   "thinking_tokens": 401
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 19635,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1419,
+    "cache_read_input_tokens": 18993,
+    "cache_creation_input_tokens": 9808,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 9808
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap corruption abort that comes from a PNG (APNG) frame whose offset is never checked against the image size. I could not read the source, because `/src/...` isn't on this machine. The cause below comes from the decoder state in the core, not from reading the code.\n\n**Backtrace**\n- `abort()` was called from glibc's heap checker. It fired during `free`, inside `cv::Mat::deallocate`, called from `cv::Mat::release` and `~Mat`.\n- That destructor ran at the end of `cv::Mat::copyTo`, called from `cv::PngDecoder::readData` at `grfmt_png.cpp:445`.\n- `imdecode` called `readData` on the fuzzer input.\n- `abort()` is only where the corrupted heap was noticed. The damage was done earlier.\n\n**Decoder state in the core**\n- The image is 150x150 (`m_width` and `m_height`). It is palette color type 3 with 8-bit depth.\n- The frame control (`fcTL`) data has `w0=150, h0=150, x0=512, y0=0`.\n- So the frame rectangle runs from x=512 to x=662 on an image that is only 150 pixels wide.\n- Each frame buffer is exactly 90000 bytes (150\u00d7150\u00d74). `mat_cur`'s data runs 0x5631dac3d580 to 0x5631dac53510, and the next heap chunk starts right after it.\n- Compositing a frame at `x0=512` writes about 2 KB per row past the end of the 150\u00d74-byte rows. That overwrites neighbouring heap chunk headers and data.\n- The `free` of that Mat then hit a damaged chunk and aborted.\n\nRoot cause: the APNG `fcTL` chunk handler in `PngDecoder` (`grfmt_png.cpp`) takes `x_offset`, `y_offset`, `width` and `height` from the file and never checks them against the IHDR dimensions. A frame at `x0=512` on a 150x150 image makes the frame copy and compose step write outside the frame buffer, which corrupts the heap.\n\nFix here: `modules/imgcodecs/src/grfmt_png.cpp`, in the `fcTL` parsing in `PngDecoder::readHeader` / `nextFrame`. Reject the frame, and fail the decode, unless `w0 > 0 && h0 > 0 && x0 + w0 <= m_width && y0 + h0 <= m_height`. Do the sum in 64-bit or with an overflow check. Optionally also bounds-check inside the compose/copy loop.\n\nRoot cause: The decoder trusts the `fcTL` frame rectangle (`x0=512`, `w0=150`) without checking it fits the 150x150 IHDR canvas. Compositing the frame writes past the end of its 90000-byte buffer and corrupts the heap, and glibc aborts when `Mat::release` frees it.\n\nFix here: `grfmt_png.cpp`, `PngDecoder` `fcTL` handling (`readHeader` / `nextFrame`): validate `x0 + w0 <= m_width` and `y0 + h0 <= m_height` (plus nonzero w and h) and fail the decode otherwise.",
+ "error": null
+}

@@ -1,0 +1,90 @@
+{
+ "case": "case10",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 51.6,
+ "tool_calls": 22,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case10/sysroot",
+  "core-file /tmp/acases/case10/core",
+  "bt 25",
+  "frame 5",
+  "info source",
+  "p *this",
+  "frame 9",
+  "info locals",
+  "x/12gx 0x5631dac53500",
+  "x/6gx 0x5631dac3d570",
+  "disassemble /s 0x5631a7e9b000,0x5631a7e9b040",
+  "find /b 0x7ffe81c00000, 0x7ffe81c20000, 'f','r','e','e','('",
+  "frame 8",
+  "info frame",
+  "p *(cv::_OutputArray*)&_dst",
+  "x/24gx $sp",
+  "frame 9",
+  "p img",
+  "p *this"
+ ],
+ "turns": 23,
+ "cost_usd": 0.21197749999999999,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 33120,
+  "cache_read_input_tokens": 248655,
+  "output_tokens": 5458,
+  "output_tokens_details": {
+   "thinking_tokens": 2304
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 33120,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1506,
+    "cache_read_input_tokens": 36452,
+    "cache_creation_input_tokens": 5835,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 5835
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "**Root cause:** the crash is a heap overflow in the APNG decoder, which corrupted the heap. `free()` detected it and called `abort()`, giving SIGABRT.\n\nHow the evidence fits together:\n\n- **Where it died:** abort came from glibc `free()`, called by `cv::Mat::~Mat`, `Mat::release`, `Mat::deallocate` and `StdMatAllocator::deallocate`. That destructor ran inside `cv::Mat::copyTo`, called from `cv::PngDecoder::readData` at `grfmt_png.cpp:445`. The input reached it through `imdecode`.\n- **Bad frame values:** the decoder object has `m_width = 150`, `m_height = 150`, and an APNG frame with `w0 = 150`, `h0 = 150`, `x0 = 512`, `y0 = 0`. The frame's x offset (512) plus its width (150) is far beyond the 150\u2011pixel canvas. These values come from the file's `fcTL` chunk and were never checked against the image size.\n- **The damaged buffer:** the 150\u00d7150 `CV_8UC4` buffer at `0x5631dac3d580` is 90000 bytes and ends at `0x5631dac53510`. The `UMatData` allocation `u = 0x5631dac53520` sits right after it. Memory from `0x\u202653500` onward is zeroed, including that allocation's malloc chunk header. That fits frame rows being written at `x0 = 512` past the end of the buffer.\n- **Why it aborted:** when the Mat was released, `free()` found the destroyed chunk metadata and aborted.\n\nI couldn't read the source, because `/src` isn't available here. So I haven't seen the exact line that does the out-of-bounds write. Nothing in the core shows the write itself, so the link between the bad offset and the overflow is an inference from the layout above.\n\n**Fix here:** `modules/imgcodecs/src/grfmt_png.cpp`, in `PngDecoder`'s APNG code. Where the `fcTL` chunk is parsed, and before frames are composited in `readData`/`nextFrame`, reject the frame unless `w0 > 0`, `h0 > 0`, `x0 + w0 <= m_width` and `y0 + h0 <= m_height`. Use overflow-safe arithmetic for those sums. Also size the buffers from the validated values, so the row copy and compositing cannot write outside the 150\u00d7150 buffer.\n\nRoot cause: the APNG `fcTL` frame rectangle (`x0 = 512`, `w0 = 150` on a 150\u00d7150 canvas) is never validated, so frame data is written past the end of the 90000\u2011byte Mat buffer. That corrupts the adjacent heap chunk header, and `free()` aborts when the Mat is released.\n\nFix here: `grfmt_png.cpp` (`cv::PngDecoder`, `fcTL` handling and `readData`/`nextFrame`): enforce `x0 + w0 <= m_width` and `y0 + h0 <= m_height` before compositing.",
+ "error": null
+}

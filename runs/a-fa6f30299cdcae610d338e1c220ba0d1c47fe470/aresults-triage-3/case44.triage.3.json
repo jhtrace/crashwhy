@@ -1,0 +1,75 @@
+{
+ "case": "case44",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 33.5,
+ "tool_calls": 14,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 10",
+  "info locals",
+  "list 560,620",
+  "x/24gx 0x706f1e0",
+  "bt -full 11-16",
+  "bt 8 -full",
+  "x/12i 0x535b1d-30",
+  "bt 18",
+  "x/8gx 0x706f250+0x140-0x10",
+  "frame 11",
+  "p *primitive_info@4",
+  "x/30gx 0x706f260"
+ ],
+ "turns": 15,
+ "cost_usd": 0.1036096,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 13119,
+  "cache_read_input_tokens": 125176,
+  "output_tokens": 3858,
+  "output_tokens_details": {
+   "thinking_tokens": 1490
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 13119,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1465,
+    "cache_read_input_tokens": 20771,
+    "cache_creation_input_tokens": 1516,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1516
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption: `ConvertPathToPolygon` is where glibc caught it, not where it happened. I couldn't check the source because `render.c` isn't available. That means the exact line below comes from reading the data, not from the code.\n\n**What the core shows**\n- `malloc` aborted with \"corrupted size vs. prev_size: 0x706f250\". It was called from `ConvertPathToPolygon` (`render.c:601`), which was called from `DrawPolygonPrimitive` (`render.c:4772`). `DrawPrimitive` and `DrawImage` come next, started by `ReadMVGImage` (`coders/mvg.c:224`).\n- The input was a 38-byte MVG file: `path w(H1 1m0 1m3 1m3'3\\rviewbox0 0 3 1 the follo\u2026`. It is malformed path data.\n- The block at `0x706f250` is the `path_info` array (`path_info=0x706f260`). It holds 24-byte `PathInfo` entries, each a 16-byte point and a 4-byte code. The block holds 0x130 usable bytes, which is about 12 entries.\n- The entries run past the end of that block. They continue past the block end at `0x706f390`, into the neighbouring chunk. The data there is input text (`\"228\u2026 green \"118\u2026`). The block's own header and its neighbours' headers are damaged too, which is what glibc detected.\n- The `primitive_info` array that `path_info` was built from is odd. It starts with one subpath of `coordinates = 2`, followed by many separate one-point `PathPrimitive` entries. The parser emitted more subpaths and points than the first entry's coordinate count suggests.\n\n**Reading of the cause (an inference)**\n`path_info` is sized from the primitive data, and the conversion function then writes more entries than that size. The count it allocates for doesn't cover every subpath, move and close entry a malformed path can produce. That function is probably `ConvertPrimitiveToPath` in `magick/render.c`, which `DrawPolygonPrimitive` calls just before `ConvertPathToPolygon`. I didn't see its frame or source in the core.\n\nRoot cause: the `PathInfo` array that `DrawPolygonPrimitive` builds from the path primitives (`magick/render.c`, around line 4772) is allocated too small for the malformed MVG path. The conversion writes entries past the end of it and corrupts the heap. glibc only noticed when `ConvertPathToPolygon` (`render.c:601`) called `malloc`.\n\nFix here: in `ConvertPrimitiveToPath` in `magick/render.c`, size the `path_info` allocation from the total coordinates of all subpaths, plus the extra move and close entries and the terminator. Alternatively, bounds-check the write index and fail cleanly on a malformed path. Check the same sizing in `DrawPolygonPrimitive`.",
+ "error": null
+}

@@ -1,0 +1,89 @@
+{
+ "case": "case20",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 56.2,
+ "tool_calls": 22,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case20/sysroot",
+  "core-file /tmp/acases/case20/core",
+  "x/12i 0x4e7463-40",
+  "info source",
+  "info frame",
+  "info line *0x4e7463",
+  "x/30i 0x4ee6c0",
+  "x/12gx $rsp",
+  "x/25i 0x4e7463",
+  "info line PosixParser.cpp:1328",
+  "x/12i 0x4e79eb",
+  "x/8i 0x667a00",
+  "x/s 0x809868",
+  "x/12gx *(long*)0x7ffdff7f06c0-0x80",
+  "info registers rbp rsp rip rbx",
+  "x/24ag 0x7ffdff7f06c0",
+  "info proc mappings",
+  "x/60i 0x4ee7f2"
+ ],
+ "turns": 23,
+ "cost_usd": 0.1846693,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 24844,
+  "cache_read_input_tokens": 267033,
+  "output_tokens": 5853,
+  "output_tokens_details": {
+   "thinking_tokens": 2781
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 24844,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1113,
+    "cache_read_input_tokens": 30617,
+    "cache_creation_input_tokens": 3394,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3394
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is an AK `VERIFY` failure inside the Shell POSIX parser. The failing check is `has<T>()` at `AK/Variant.h:394`, reached from `parse_compound_list()` at `PosixParser.cpp:1328`. I couldn't pin down the exact fix because the Serenity source isn't on this machine (`/src` is missing), so the last step rests on disassembly alone.\n\n- **Crash site:** the process died with SIGILL, which is how `ak_verification_failed()` aborts. The frame that called it is `parse_compound_list()`, right after `call parse_term()`. The assertion string in the binary is `has<T>() at .../AK/Variant.h:394`.\n- **What the code does there:** it reads the index byte of the result that `parse_term()` returned (at `-0x60(%rbp)`). If the index is 1, it takes the error path. If it is 0, it takes the value path. If it is anything else, it falls through to the `has<T>()` VERIFY at `0x4e7a0a`, and that is the branch that fired. In other words, the returned `ErrorOr`/`Variant` held an index that matches neither alternative.\n- **Input shape:** the return addresses on the stack repeat the same cycle many times: `parse_compound_list` \u2192 `parse_term` \u2192 `parse_and_or` \u2192 `parse_pipe_sequence` \u2192 `parse_command` \u2192 `parse_compound_command` \u2192 `parse_brace_group` \u2192 `parse_compound_list`. That points to deeply nested `{ ... }` brace groups, so the fuzzer input is probably many nested braces. I didn't confirm how deep it goes.\n- **Unconfirmed link:** I haven't shown why the nesting leaves the variant in a bad state. The `ak_verification_failed()` backtrace and its saved registers also looked unreliable, so I'm relying on the disassembly, not the frame chain. One possibility is that the result slot is only partly filled on some path. Another is that the nesting depth is the trigger and the parser has no recursion limit.\n\nRoot cause: in `parse_compound_list()` (`Userland/Shell/PosixParser.cpp:1328`), the result of `parse_term()` is unwrapped as a `Variant`/`ErrorOr` with an invalid index. This happens on a deeply nested brace-group input. The unwrap then trips `VERIFY(has<T>())` at `AK/Variant.h:394`.\n\nFix here: `Userland/Shell/PosixParser.cpp`, in `parse_term()` and `parse_compound_list()`. Make every return path of `parse_term()` fully set its result as either a value or an error. Check that result before unwrapping it at line 1328, and propagate the error instead of unwrapping it. Also add a nesting-depth limit to the recursive parse chain so hostile input gets a parse error instead of an assertion.",
+ "error": null
+}

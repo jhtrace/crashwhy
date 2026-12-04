@@ -1,0 +1,85 @@
+{
+ "case": "case26",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 59.3,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "bt -frame-info short-location 30",
+  "x/16gx 0x3fdbf980",
+  "list rawspeed::VC5Decompressor::Wavelet::AbstractBand::AbstractBand",
+  "x/24gx 0x3fdd9800",
+  "info line VC5Decompressor.h:123",
+  "x/12gx 0x3fdda270",
+  "info functions VC5Decompressor::",
+  "x/40gx 0x3fdbf9a0-0x100",
+  "x/2gx (char*)&main_arena+96",
+  "ptype rawspeed::VC5Decompressor::Wavelet",
+  "x/12gx 0x3fdda290-0x20",
+  "frame 18",
+  "p *this",
+  "p *(rawspeed::VC5Decompressor::Wavelet::HighPassBand*)0x3fdbf9a0",
+  "info proc mappings",
+  "x/16gx 0x3fdda220",
+  "list VC5Decompressor.cpp:600,700"
+ ],
+ "turns": 20,
+ "cost_usd": 0.19386749999999997,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 24583,
+  "cache_read_input_tokens": 296155,
+  "output_tokens": 6586,
+  "output_tokens_details": {
+   "thinking_tokens": 3568
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 24583,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1735,
+    "cache_read_input_tokens": 33030,
+    "cache_creation_input_tokens": 718,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 718
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The band data overran its heap buffer by a few bytes, and that corrupted glibc's heap metadata. The abort comes later, when the decompressor is destroyed. I could not pin the exact source line of the overflow, because the source isn't available here.\n\n**What the dump shows**\n- The crash is `SIGABRT` from glibc: `double free or corruption (out): 0x3fdd9820`. It happens in `~VC5Decompressor`, which destroys a `Wavelet` and its `HighPassBand`, and then frees that band's `std::vector<short> data`.\n- The band belongs to the first wavelet, which is 134\u00d710. That needs 1340 shorts, and the vector's buffer is exactly that size: `begin=0x3fdd9820`, `end_cap=0x3fdda298`, so 0xa78 bytes.\n- The buffer's own chunk header is intact (size `0xa81`). The 8 bytes right after the buffer, at `0x3fdda298`, are zero. glibc reads that spot as the next chunk's size field.\n- Everything from `0x3fdda200` up to `0x3fdda298` is zero, and the dequantized values (0x42d = quant 1069, and 0x85a = 2\u00d7quant) stop before it. The overrun is therefore small and writes zeros, so I'd read it as a few extra pixels written past the end of the buffer, not a large overflow.\n- glibc's check on the following chunk then fails with \"(out)\".\n- Frame 5's `__ptr=0xcf0` is an optimizer artifact. The real pointer is `0x3fdd9820`, and the vector's own fields look sane.\n\n**Likely mechanism**\n- `HighPassBand::decode` in `VC5Decompressor.cpp` (around line 512) writes decoded run-length values into `data`, which is sized `wavelet.width * wavelet.height`.\n- The loop does not enforce that bound strictly. The input is a crafted 2792-byte file, so a run-length count can push the write pointer past the last pixel.\n- I did not confirm this against the disassembly. The zero-valued write just past the end fits it.\n\nRoot cause: `VC5Decompressor::Wavelet::HighPassBand::decode` (`VC5Decompressor.cpp`, near line 512) writes one or more zero values past the end of the `width*height` (1340-element) `data` vector, because the run-length count from `getRLV` isn't checked against the remaining pixel count. The write overwrote the next heap chunk's size field, and glibc aborted when the vector was freed in `~AbstractBand`.\n\nFix here: `HighPassBand::decode` in `VC5Decompressor.cpp`. Check the remaining pixel count before every write, and throw a `RawDecoderException` if a run-length count or the band-end marker would go past `width*height`. Don't write through a raw pointer without that check. Using `data.at()` or `push_back` against a reserved size would also work.",
+ "error": null
+}

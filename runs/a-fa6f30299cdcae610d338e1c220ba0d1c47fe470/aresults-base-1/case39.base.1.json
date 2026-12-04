@@ -1,0 +1,81 @@
+{
+ "case": "case39",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 37.6,
+ "tool_calls": 18,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case39/sysroot",
+  "core-file /tmp/acases/case39/core",
+  "frame 5",
+  "list tree.c:3700,3740",
+  "frame 6",
+  "print *entity",
+  "print *ctxt",
+  "print *(xmlNode*)entity->children",
+  "print *(xmlNode*)entity->last",
+  "frame 12",
+  "print *ctxt",
+  "print *(xmlNode*)0x318243e0",
+  "print *(xmlNode*)0x31820710",
+  "x/12gx 0x31820700"
+ ],
+ "turns": 19,
+ "cost_usd": 0.11842160000000002,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 16102,
+  "cache_read_input_tokens": 187656,
+  "output_tokens": 3520,
+  "output_tokens_details": {
+   "thinking_tokens": 832
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 16102,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1087,
+    "cache_read_input_tokens": 24119,
+    "cache_creation_input_tokens": 1150,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1150
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a double free of a text node inside a general entity's child list. glibc aborted when `free()` caught it. I could not read the libxml2 source here, so the code path that freed the node first is inferred, not observed.\n\n**Evidence from the core**\n- The abort comes from `free()` inside `xmlFreeNodeList` (`tree.c:3733`). The call chain is `xmlFreeEntity` \u2192 `xmlFreeEntitiesTable` \u2192 `xmlFreeDtd` \u2192 `xmlFreeDoc`. It runs from `xmlParseDocument` (`parser.c:10841`), on the error path after parsing failed (`wellFormed=0`, `instate=EOF`, `disableSAX=1`).\n- The input is a fuzzer case. It has a bogus `version=\"6.\"`, `encoding=\"Cp437\"`, and an internal entity `<!ENTITY a '\u2026'>` that contains markup, such as an element named `comment`.\n- The entity `a` (0x31823af0) has `children = 0x31820710`. That first child is a text node, and its heap chunk is already freed. Its `type` field reads 830472208 (0x31800010) and its `_private` field holds a pointer. Those are glibc tcache `next` and `key` words that overwrote the node's first 16 bytes.\n- The entity's child list is `text(0x31820710) \u2192 element \"comment\"(0x318243e0) \u2192 \u2026 \u2192 text(0x31824560)`. Only the first text node had already been freed. The list is still linked and still points to it.\n- So that text node was freed once while it was still linked as the entity's first child. `xmlFreeEntity` then freed it a second time.\n\n**Probable cause:** the node was freed when it was merged with or replaced by another text node, or on a parse-error cleanup path. The entity's `children` and `last` pointers were left pointing at it. This is the entity-content parse in `xmlParseReference`, which attaches the parsed nodes to the entity. The `ent->children` list isn't kept consistent with what was freed once the parse failed and the document was torn down.\n\nRoot cause: A text node at the head of an entity's child list (entity `a`, first child 0x31820710) was freed once during entity-content parsing. The entity's `children` pointer still referenced it, so `xmlFreeEntity` \u2192 `xmlFreeNodeList` freed it again and glibc aborted. The trigger is malformed input: an internal entity containing markup, with a bad `version` and `encoding`, which makes the parse fail.\nFix here: `xmlParseReference` in `parser.c`, where the parsed entity content is attached to `ent`, together with `xmlFreeEntity` in `entities.c:130`. Keep `ent->children` and `ent->last` consistent whenever a child text node is merged or freed. Don't leave a dangling child on the error path. Updating libxml2 to a release that includes the upstream fix for this entity-children double free is the simplest route. Please check that the statically linked libxml2 is the version you intend to ship.",
+ "error": null
+}

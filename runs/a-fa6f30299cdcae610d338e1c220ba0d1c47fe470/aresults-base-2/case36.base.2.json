@@ -1,0 +1,90 @@
+{
+ "case": "case36",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 51.8,
+ "tool_calls": 22,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case36/sysroot",
+  "core-file /tmp/acases/case36/core",
+  "bt 8",
+  "x/6i $pc-12",
+  "info registers rip rsp rbp rax rbx rcx rdx",
+  "x/3i $pc",
+  "info registers r12 r13 r14 r15 rdi rsi",
+  "x/12i 0x467420",
+  "x/gx $rbp-0x38",
+  "x/24gx $rsp",
+  "info line *0x467449",
+  "x/40gx $rbp-0x100",
+  "x/8gx $rbp",
+  "info locals",
+  "x/12gx 0x171bd980",
+  "info line src/pcre2_match.c:6270",
+  "find /b 0x7ffe402cf600, 0x7ffe402d1fd0, 0xff",
+  "info scope src/pcre2_match.c:6290",
+  "x/30i 0x467300"
+ ],
+ "turns": 23,
+ "cost_usd": 0.1773036,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 25116,
+  "cache_read_input_tokens": 229836,
+  "output_tokens": 5380,
+  "output_tokens_details": {
+   "thinking_tokens": 2260
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25116,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1437,
+    "cache_read_input_tokens": 26220,
+    "cache_creation_input_tokens": 8063,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 8063
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "pcre2_match_8 overran its 10,240-byte on-stack frame buffer (`stack_frames_vector`) while filling it with 0xFF bytes. The fill ran over the rest of the function's stack frame, and the next read of `re` from that frame faulted. I did not have `src/pcre2_match.c`, so I did not confirm the exact line that overruns.\n\n**Evidence from the core**\n- The crash is a SIGSEGV at `pcre2_match.c:6298` (`pcre2_match_8+2025`). The faulting instruction is `mov 0x5c(%r15),%ebx`, which reads a field of `re` (the compiled pattern), and `r15` is `0xffffffffffffffff`.\n- `r15` was reloaded from the stack slot `-0x38(%rbp)`. That slot is where the local `re` lives, and it now holds `-1`.\n- The backtrace is garbage (`#1 0xffffffffffffffff`). That is because the saved `rbp` and the return address are also `0xff\u2026ff`.\n- Many other locals in the frame are `-1` as well: `start_match`, `end_subject`, `bumpalong_limit` and `frame_size`.\n- `stack_frames_vector` is a 10,240-byte array at `rbp-10720`, so it ends at `rbp-480`. The solid run of `0xff` starts inside that array and continues past its end, over the locals above it and over the saved `rbp` and return address.\n- The 0xFF pattern matches how pcre2 initialises match-frame capture slots with `memset(..., 0xff, ...)`.\n- The fuzzer's pattern has a very large number of capture groups, with repeated `(^)++|` alternatives. The frame size is derived from that capture count, so it can exceed the fixed stack buffer.\n\n**Cause and fix**\nRoot cause: In `pcre2_match_8`, the match frame, whose size grows with the pattern's capture count, is initialised with a 0xFF memset into the fixed 10,240-byte stack buffer `stack_frames_vector`, and that memset is not bounded by the buffer size. It runs past the buffer, wipes the function's locals (`re`, `frame_size`, `start_match` and others) and the saved `rbp` and return address, and the next dereference of `re` faults.\n\nFix here: `src/pcre2_match.c`, in `pcre2_match()` where `frame_size` is computed and `stack_frames_vector` is chosen (around line 6270\u20136298). Make the frame size cover the full ovector for `re->top_bracket` or `match_data->oveccount`. Use the stack buffer only if the whole frame fits in `START_FRAMES_SIZE`, and otherwise allocate the frames on the heap. Bound the 0xFF memset by the allocated size.",
+ "error": null
+}

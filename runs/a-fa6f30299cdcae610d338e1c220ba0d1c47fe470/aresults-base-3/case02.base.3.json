@@ -1,0 +1,81 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 34.3,
+ "tool_calls": 18,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case02/sysroot",
+  "core-file /tmp/acases/case02/core",
+  "frame 5",
+  "list hashmgr.cxx:100,140",
+  "info frame",
+  "x/12i $pc-40",
+  "print *this",
+  "x/gx 0xba75fd0",
+  "x/hx 0xba75ff0",
+  "x/2s 0x7f7ac9556000",
+  "x/8gx 0xba76000",
+  "info registers rbx rdi r14 r15",
+  "info symbol 0x52db0b",
+  "info line HashMgr::parse_aliasf"
+ ],
+ "turns": 19,
+ "cost_usd": 0.1140999,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 15415,
+  "cache_read_input_tokens": 184919,
+  "output_tokens": 3390,
+  "output_tokens_details": {
+   "thinking_tokens": 785
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15415,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 847,
+    "cache_read_input_tokens": 23469,
+    "cache_creation_input_tokens": 1112,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1112
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a double free of an `AF` alias entry when `HashMgr` is destroyed. I couldn't see the source (`hashmgr.cxx` isn't on this machine), so I didn't see the first free. I'm inferring it from the heap state and the input.\n\n**What the core shows**\n- The process died with SIGABRT inside glibc's `free`. The call chain is `abort` \u2192 libc malloc error handler \u2192 `operator delete[]`, called from `HashMgr::~HashMgr` at `hashmgr.cxx:131`.\n- That destructor was running because `LLVMFuzzerTestOneInput` (`affdicfuzzer.cxx:69`) destroyed the `Hunspell` object. The fuzz input was an affix file containing `FLAG num`, `AF 1`, and `AF -25,5 ...`.\n- In `HashMgr`, `aliasf` holds one pointer, `0xba76010`, and `aliasflen` holds the length 2. The destructor's loop calls `delete[]` on `aliasf[0]`, which is the first free in the loop (`rbx` = 0).\n- The heap chunk at `0xba76010` was already freed. Its header is a size-0x20 chunk, and its first 16 bytes hold a tcache `next` pointer and a tcache key (`0xba75010`) instead of data. glibc's tcache double-free check aborted on that key.\n- The entry `-25,5` is malformed (a negative flag number) in `FLAG num` mode. The `AF` parser, `HashMgr::parse_aliasf` (around `hashmgr.cxx:1023`), most likely freed the entries on that error path. It then returned without clearing `aliasf` and `aliasflen`, so the destructor freed the same entry again.\n\nRoot cause: `HashMgr::parse_aliasf` hits an error on the malformed `AF -25,5` line and frees the alias entries, but leaves `aliasf` and `aliasflen` still pointing at them. `HashMgr::~HashMgr` (`hashmgr.cxx:131`) then calls `delete[]` on `aliasf[0]` again, which is a double free.\n\nFix here: `HashMgr::parse_aliasf` in `hashmgr.cxx`, around line 1023. On every error path, free each entry once, then clear `aliasf` and `aliasflen` and set `numaliasf` to 0 so the destructor has nothing left to free. Setting each entry to null after freeing it works too. Check that the destructor loop at line 131 only frees non-null entries.",
+ "error": null
+}

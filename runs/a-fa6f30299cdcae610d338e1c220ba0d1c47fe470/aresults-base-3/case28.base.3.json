@@ -1,0 +1,85 @@
+{
+ "case": "case28",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 52.3,
+ "tool_calls": 20,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case28/sysroot",
+  "core-file /tmp/acases/case28/core",
+  "frame 8",
+  "list 130,175",
+  "p *pPic",
+  "frame 9",
+  "x/s *(char**)0xec3dac41",
+  "frame 8",
+  "x/30i 0x0812f365-90",
+  "info registers esi edi ebp esp",
+  "find /w 0x98dc000, 0x98ddfff, 0x98e25c0",
+  "x/12wx 0x98e25c0-16",
+  "p &((WelsDec::SPicture*)0)->pMv",
+  "x/8wx 0x98dc750+0x88",
+  "x/6wx 0x98dc8c0-16",
+  "x/60wx 0x98dc8b0"
+ ],
+ "turns": 21,
+ "cost_usd": 0.1567675,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 19268,
+  "cache_read_input_tokens": 217135,
+  "output_tokens": 5793,
+  "output_tokens_details": {
+   "thinking_tokens": 2760
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 19268,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1674,
+    "cache_read_input_tokens": 26915,
+    "cache_creation_input_tokens": 1519,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1519
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption that `free()` detected, and a buffer overrun is the likely cause. I couldn't confirm which write caused it. I had no source files and no symbols for libc.\n\n**Evidence from the core**\n- The process died with SIGABRT in `abort()`, called from glibc's `free()` error path. `WelsCommon::WelsFree` (`memory_align.cpp:113`) called it. `libc` is 32-bit 2.23 and I couldn't read its error text.\n- The call chain is `WelsRequestMem` (`decoder.cpp:515`) \u2192 `DestroyPicBuff` (`decoder.cpp:272`) \u2192 `FreePicture` (`pic_queue.cpp:162`) \u2192 `WelsFree`. It runs during `AllocPicBuffOnNewSeqBegin`, when a new SPS triggers a re-allocation and the old picture buffers are freed.\n- The pointer being freed is `pPic->pMv[0]` (`0x98dc8c0`). That is the first iteration of the per-list free loop (`edi=0`, offset `0x94`).\n- That block's allocation header records a size of `0xc0` (192 bytes). That is 3 macroblocks \u00d7 64 bytes, which matches the 16\u00d748 picture (1\u00d73 MBs).\n- The same picture has `iMbNum = 4`, which is one more MB than the buffer was sized for.\n- The heap chunk that follows the `pMv[0]` block has a zeroed header. Its size field is 0 instead of a valid chunk size. That is what glibc's `free()` consistency check rejects. The bytes near the end of the block (`0x98dc980`\u2013`0x98dc994`) hold stray values (`0xe1`, `0xe1`), so something wrote past the end of the 192-byte block.\n\n**Interpretation:** a previous decode wrote per-MB data (`pMv` or `pRefIndex`) for more MBs than the picture's buffers were allocated for. Likely triggers are a mismatch between the MB count in use and the sizes allocated for a picture, or a stale `iMbNum` after a resolution change. The overrun trashed the neighbouring heap chunk's header, and the crash surfaced later, when the old pictures were freed.\n\nRoot cause: heap buffer overflow in the decoder's per-picture `pMv`/`pRefIndex` arrays. They were allocated for 3 MBs (192 bytes), but the picture is used with `iMbNum = 4`. The overrun corrupted the next heap chunk's header, and `free()` aborted when `FreePicture` released the buffers.\nFix here: `codec/decoder/core/src/pic_queue.cpp`, in the picture allocation (`AllocPicture`) and in the code that sets or updates `iMbNum` and the picture dimensions (`decoder.cpp`, `WelsRequestMem`/`SyncPictureResolutionExt`). Allocate with the same MB count that is later used for indexing, and bounds-check MB indices against it. To find the exact overrunning write, run the input under ASan.",
+ "error": null
+}

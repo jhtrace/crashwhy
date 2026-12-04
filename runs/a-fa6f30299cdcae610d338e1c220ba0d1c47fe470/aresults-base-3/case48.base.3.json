@@ -1,0 +1,81 @@
+{
+ "case": "case48",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 37.8,
+ "tool_calls": 18,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case48/sysroot",
+  "core-file /tmp/acases/case48/core",
+  "info registers rip rax rcx rdx rsi rdi",
+  "x/6i $pc-12",
+  "x/3i 0x46dbf2",
+  "info registers",
+  "frame 5",
+  "info locals",
+  "print *b",
+  "print s->s.frames[0].tf.f->width",
+  "print s->s.refs[b->ref[0]].f->width",
+  "print s->rows",
+  "print s->s.frames[0].tf.f->height",
+  "info proc mappings"
+ ],
+ "turns": 19,
+ "cost_usd": 0.1266321,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 17190,
+  "cache_read_input_tokens": 194041,
+  "output_tokens": 3842,
+  "output_tokens_details": {
+   "thinking_tokens": 1061
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 17190,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1022,
+    "cache_read_input_tokens": 24096,
+    "cache_creation_input_tokens": 2260,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2260
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "This crash is in ffmpeg's VP9 decoder (libavcodec), not in opus. The backtrace has no opus frames. The program is the `ffmpeg_AV_CODEC_ID_VP9_fuzzer` harness decoding `/tmp/poc`. I did not find a cause in opus code.\n\n**What the core shows**\n- The SIGSEGV is at `put_bilin_2d_hv_c` (`libavcodec/vp9dsp_template.c:2189`). The faulting instruction is `movzwl 0x80(%r12,%rbp,2)`.\n- `r12 = 0x7ffe1936cfa0` is the on-stack `tmp[]` scratch buffer of the bilinear filter. Adding 0x80 reaches `0x7ffe1936d020`, which is past the top of the stack mapping. The loop has run off the end of its stack buffer.\n- The call chain is `decode_sb`, then `ff_vp9_decode_block`, `inter_recon` (16bpp), `mc_chroma_unscaled`, `put_bilin_16hv_c`, `put_bilin_2d_hv_c`.\n- The block is a 32x32 inter block with `FILTER_BILINEAR`, `mv = (1, 4)` and `bytesperpixel=2`. It sits at row 16, col 0.\n- The frame is very tall and narrow: 86 x 28163, so `s->rows = 3521`. The block is nowhere near the bottom edge.\n- The bilinear function's frame shows `h=0`. That is probably an artifact of optimized-out arguments, so treat it as a hint and not as proof. The row loop is a do/while, which would underflow when `h` is 0. The stack was also overrun, so the upper frames' values (for example `src=0x10000000000`) are unreliable.\n\n**What I did not establish**\n- I could not confirm exactly where the bad height or loop count comes from. The source files are missing and the arguments are optimized out.\n- The likely area is the bilinear filter's row loop and its `h` argument, or the VP9 reference-scaling and size handling for this odd frame geometry.\n\nRoot cause: ffmpeg's VP9 decoder crashes in the 16-bit bilinear MC path (`put_bilin_2d_hv_c`, `libavcodec/vp9dsp_template.c`). Its row loop runs past the on-stack `tmp[]` buffer, most likely because it was called with `h == 0` and the do/while loop underflows. The input is a tiny-width, very tall (86x28163) VP9 frame. This is not an opus bug.\n\nFix here: `libavcodec/vp9dsp_template.c` (`do_bilin_2d_c` / `put_bilin_2d_hv_c`) and its caller `mc_chroma_unscaled` in `libavcodec/vp9recon.c`. Make sure `h` is always at least 1, and bound the loop by the `tmp[]` size. If your opus code isn't involved, this needs an ffmpeg upstream patch or an ffmpeg update.",
+ "error": null
+}

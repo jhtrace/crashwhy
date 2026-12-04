@@ -1,0 +1,91 @@
+{
+ "case": "case32",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 107.8,
+ "tool_calls": 22,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 6",
+  "x/12gx 0x558079d583b0",
+  "frame 5",
+  "p *face",
+  "x/16gx 0x558079d5af00",
+  "p *(struct FT_FaceRec_*)0x558079d5b140",
+  "x/24gx 0x558079d5ae80",
+  "x/16gx 0x558079d5ae00",
+  "p *(FT_DriverRec*)0x558079d58600",
+  "info symbol 0x558047adc250",
+  "ptype/o CFF_SizeRec",
+  "p *(FT_Module_Class*)0x558047c7ab20",
+  "p *(FT_Driver_Class*)0x558047c7ab20",
+  "p *((FT_DriverRec*)0x558079d58600)->clazz",
+  "disassemble /s cff_size_request",
+  "disassemble /s cff_size_select",
+  "disassemble /s cff_size_init",
+  "x/2wx 0x558079d5b140+0x448",
+  "info frame",
+  "x/40gx 0x558079d5ad20"
+ ],
+ "turns": 23,
+ "cost_usd": 0.3281338,
+ "usage": {
+  "input_tokens": 34,
+  "cache_creation_input_tokens": 41760,
+  "cache_read_input_tokens": 388158,
+  "output_tokens": 12221,
+  "output_tokens_details": {
+   "thinking_tokens": 8955
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 41760,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2437,
+    "cache_read_input_tokens": 49963,
+    "cache_creation_input_tokens": 965,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 965
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I could only partly pin this down: the crash is a heap corruption, and I have not identified the code that wrote the bad bytes.\n\n**What the core shows**\n- The abort is glibc's `free(): invalid pointer`. It fires in `ft_mem_free` (`ftutil.c:172`), called from `destroy_face` (`ftobjs.c:982`), `FT_Done_Face` and `LLVMFuzzerTestOneInput` (`ftfuzzer.cc:380`).\n- The block being freed is `face->internal` at `0x558079d5af10`. It is a valid `FT_Face_InternalRec`; its transform matrix of 0x10000/0/0/0x10000 is intact.\n- Its malloc chunk header is corrupted. `prev_size` is `0x80` and the size field is `0x1`. Corrupted metadata of this kind is what makes glibc reject the pointer. The face is a CFF face (driver `cff_driver_class`, `size_object_size` 96).\n- The bytes just before it are not part of the face. From `0x558079d5ae88` up to the bad header (about 0x80 bytes) there is a stale copy of an `FT_Size_Metrics` block: ppem `0x14`, scales `0x147ae`, ascender `0x500`, and so on. This copy sits 0x40 bytes past the real one in the freed CFF size object at `0x558079d5ae30`. It overwrote the header of the neighbouring freed chunk, which is still linked into the tcache (`0x558079d5aea0`), and ran on into the header in front of `face->internal`.\n- So an earlier write went out of bounds in the CFF size/metrics path. The free in `destroy_face` is only where glibc noticed.\n\n**What I checked and could not explain**\n- Disassembly of `cff_size_init`, `cff_size_request` and `cff_size_select` (`cffobjs.c`) shows the size object is 96 bytes.\n- It also shows `cff_size_init` allocating a fixed 0x808-byte array (257 entries) and filling it with one entry per subfont. That array is not bounded by anything I could see in the dump.\n- I could not match the stray metrics copy to a specific store. The CFF font data was already freed in the core, and there are no sources or watchpoints in a post-mortem dump.\n\nRoot cause: Heap buffer overflow in the CFF driver's size handling. An out-of-bounds write of size metrics landed past the 96-byte CFF size object and clobbered the next chunks' malloc headers, including the one in front of `face->internal`. The invalid `free()` in `destroy_face` is only where it was caught.\n\nFix here: `src/cff/cffobjs.c`, in `cff_size_init`, `cff_size_request` and `cff_size_select` (lines ~158\u2013333). Bound the per-subfont loops and the 0x808-byte `internal->subfonts` array by `num_subfonts` (at most 256) when the font is loaded, and make sure metrics are only written into the real `FT_SizeRec`. Then rerun this input under AddressSanitizer to confirm the exact faulting store.",
+ "error": null
+}

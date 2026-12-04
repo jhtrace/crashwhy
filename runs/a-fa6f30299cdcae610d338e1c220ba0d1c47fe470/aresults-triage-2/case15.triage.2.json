@@ -1,0 +1,67 @@
+{
+ "case": "case15",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 31.7,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 9",
+  "x/60gx 0x2a875ee0-0x10",
+  "x/8gx 0x2a87c100",
+  "x/12gx 0x2a876dc0",
+  "frame 5",
+  "x/30i 0x4b4a67-100",
+  "x/40gx 0x2a876b50",
+  "info symbol 0x00007fda1b6e5b78"
+ ],
+ "turns": 11,
+ "cost_usd": 0.0939522,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 12505,
+  "cache_read_input_tokens": 109302,
+  "output_tokens": 3297,
+  "output_tokens_details": {
+   "thinking_tokens": 1462
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 12505,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1648,
+    "cache_read_input_tokens": 20526,
+    "cache_creation_input_tokens": 1145,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1145
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption that glibc detected inside `fclose`. The code that did the damage ran earlier, so I could only narrow it down to the parser. I did not identify the exact line.\n\n**What the dump shows**\n- The program died with SIGABRT. glibc reported `corrupted size vs. prev_size: 0x2a876df0`.\n- The abort came from `free()`, called by `fclose()` at `regress/fuzz/fuzz_sudoers.c:59`. That `fclose` closes the `fmemopen` stream `sudoersin`.\n- The `fclose` is only where the corruption was noticed. It runs right after `init_parser(NULL, \u2026)` and `sudoersparse()`, and the damage predates it.\n- The stream's buffer is intact. The damaged chunk is a small 0x20-byte parser node near `0x2a876df0`.\n- The word at `0x2a876dc8`, where the preceding chunk's size field should be, holds `0x7fda1b6e5b78`. That value is a libc pointer into the heap bins. The same value sits in the second word of every neighbouring node. Chunks on that heap page that sudo allocated and then freed carry this bin pointer.\n- That suggests a node in the parser's list was freed, and its stale bin pointer was then copied or written over a live chunk header. In other words, a use-after-free or double free of those parser list entries, not a plain linear overflow.\n\nNothing in the dump pinpoints the freeing or stale-write site. I had no symbols for the sudo library, so I could not name the function. The fuzz harness is also not the cause. It calls `init_parser()` then `sudoersparse()`, then `init_parser()` again to free the parse tree, and then `fclose`.\n\nRoot cause: Heap corruption from a stale or double-freed node in the sudoers parser's lists (`sudoersparse`/`init_parser` in `parse.c`/`gram.y`). A freed node's bin pointers overwrote the size field of a neighbouring chunk, and `fclose`'s `free()` caught it.\n\nFix here: The cleanup in `init_parser()` and the list handling in the `gram.y` actions, which are the code that builds and frees the parse-tree nodes. Make sure each node is freed once and unlinked from every list that still points to it. To find the exact line, rebuild with ASan (or run under valgrind) and replay the crashing input. It will report the first bad write or free.",
+ "error": null
+}

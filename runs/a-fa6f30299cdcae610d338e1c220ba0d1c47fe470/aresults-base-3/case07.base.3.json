@@ -1,0 +1,96 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 53.0,
+ "tool_calls": 26,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case07/sysroot",
+  "core-file /tmp/acases/case07/core",
+  "frame 6",
+  "print cm->fc",
+  "print cm->frame_contexts",
+  "x/12i 0x4d6b00",
+  "print &cm->fc",
+  "print &cm->frame_contexts",
+  "x/2gx (char*)cm+0x11f8",
+  "x/6gx 0x2e119040-16",
+  "find /s 0x7ffd00000000, +0x1000000, \"free()\"",
+  "print *cm->fc@0",
+  "x/24gx 0x2e118fc0",
+  "print *cm",
+  "disassemble /s vp9_remove_common",
+  "disassemble /s vp9_decoder_remove",
+  "x/2gx (char*)cm+0x1168-0x290+0x290",
+  "info symbol 0x4d6b02",
+  "print (long)&((VP9_COMMON*)0)->seg_map_array",
+  "find /g 0x2e117000, 0x2e125000, (long)0x2e119040",
+  "print sizeof(FRAME_CONTEXT)"
+ ],
+ "turns": 27,
+ "cost_usd": 0.2633889,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 43244,
+  "cache_read_input_tokens": 322129,
+  "output_tokens": 5814,
+  "output_tokens_details": {
+   "thinking_tokens": 2201
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 43244,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1235,
+    "cache_read_input_tokens": 51728,
+    "cache_creation_input_tokens": 682,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 682
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a double free of `cm->fc`, reported by glibc when the decoder is torn down. I could not find the earlier free that caused it, because the core has no stack for it and the libvpx source isn't on this machine.\n\n**What the core shows**\n- The program died with SIGABRT inside glibc `free()`. The stack is `vpx_codec_destroy` \u2192 `decoder_destroy` (`vp9_dx_iface.c:61`) \u2192 `vp9_decoder_remove` (`vp9_decoder.c:248`) \u2192 `vp9_remove_common` (`vp9_alloccommon.c:171`).\n- The faulting call is `vpx_free(cm->fc)`. At that point `cm->fc` is `0x2e119040`, which is not NULL.\n- `vpx_free` frees the original pointer stored just below the aligned one. Here that pointer is `0x2e119030`, and it is the user pointer of a chunk that is already in a free list.\n  - Chunk header: size `0x821`, meaning a 0x820-byte chunk that is free.\n  - Its user area holds the free-list pointers `0x7f3a7e671200` and `0x2e119030`.\n  - The size fits `sizeof(FRAME_CONTEXT)` (2044 bytes) plus `vpx_memalign` overhead, so this chunk is the `fc` allocation.\n- So `cm->fc` was freed earlier and never set to NULL. It is a stale pointer, and `vp9_remove_common` freed it a second time.\n- The decoder was in an error state when this happened. `cm->error` holds `VPX_CODEC_CORRUPT_FRAME` with the detail \"Truncated packet or corrupt tile length\". The decoder had decoded only a key frame, and `current_video_frame` is 0.\n- The other buffers freed earlier in `vp9_remove_common` are NULL, as they should be. Only `fc` was left dangling.\n\n**What I did not establish**\n- I did not find which code freed `fc` first. A search of the core's heap region found only one reference to `fc`, in `cm->fc` itself.\n- The most likely place is the corrupt-frame error path, or a buffer-reset or free routine that releases `cm->fc` without clearing the field.\n\nRoot cause: `cm->fc` (the `FRAME_CONTEXT` allocation) is freed once earlier, apparently on the corrupt-tile error path, without being set to NULL. `vp9_remove_common` then frees it again during `vpx_codec_destroy`, and glibc aborts on the double free.\n\nFix here: find the earlier `vpx_free(cm->fc)` (or any free of the `fc` block) and set `cm->fc = NULL` right after it. The destroy path is `vp9_remove_common` (`vp9/common/vp9_alloccommon.c:171`). Also make sure the corrupt-tile error path (`vp9_decodeframe.c`, \"Truncated packet or corrupt tile length\") does not free `fc` or leave it dangling.",
+ "error": null
+}

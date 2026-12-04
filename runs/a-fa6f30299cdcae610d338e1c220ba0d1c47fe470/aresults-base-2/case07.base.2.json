@@ -1,0 +1,103 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 86.3,
+ "tool_calls": 29,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case07/sysroot",
+  "core-file /tmp/acases/case07/core",
+  "frame 6",
+  "list 150,180",
+  "x/12i 0x4d6b00",
+  "print *cm",
+  "print (long)&((VP9_COMMON*)0)->above_context",
+  "print/x *(long*)($rbx+0x11f8)",
+  "info registers rbx rdi",
+  "x/8gx 0x2e119030",
+  "x/s *(char**)(__libc_argv-0)",
+  "frame 5",
+  "x/12gx 0x2e119000",
+  "find /g 0x2e100000, 0x2e130000, 0x2e119040",
+  "info symbol 0x4d6b25",
+  "disassemble vp9_decoder_remove",
+  "disassemble vp9_remove_common",
+  "print/d (long)&((VP9_COMMON*)0)->frame_contexts",
+  "print/d (long)&((VP9_COMMON*)0)->fc",
+  "print/d (long)&((VP9_COMMON*)0)->seg_map_array",
+  "disassemble /s vp9_dec_alloc_mi",
+  "info line vp9_decoder_create",
+  "disassemble 0x4cb4b0,0x4cb740",
+  "python import subprocess; o=subprocess.run(['objdump','-d','--no-show-raw-insn','-C','/tmp/acases/case07/vpx_dec_fuzzer_vp9'],capture_output=True,text=True).stdout; import re; fn=None; hits=set()\n[ (lambda m: None)(0) for _ in [0] ]\nfor l in o.splitlines():\n    m=re.match(r'^[0-9a-f]+ <(.*)>:',l)\n    if m: fn=m.group(1)\n    if re.search(r'0x11f8\\(',l): hits.add((fn,l.strip()))\nprint(sorted(hits))",
+  "python import subprocess,re; o=subprocess.run(['objdump','-d','--no-show-raw-insn','/tmp/acases/case07/vpx_dec_fuzzer_vp9'],capture_output=True,text=True).stdout; print(sorted(set(f for f,l in [(re.match(r'^[0-9a-f]+ <(.*)>:',x) and 0, x) for x in []])) or [l for l in o.splitlines() if '0x11f8(' in l or re.match(r'^[0-9a-f]+ <vp9.*>:',l) and False][:40])"
+ ],
+ "turns": 30,
+ "cost_usd": 0.3507023,
+ "usage": {
+  "input_tokens": 40,
+  "cache_creation_input_tokens": 51853,
+  "cache_read_input_tokens": 627103,
+  "output_tokens": 8050,
+  "output_tokens_details": {
+   "thinking_tokens": 3653
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 51853,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1376,
+    "cache_read_input_tokens": 60668,
+    "cache_creation_input_tokens": 352,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 352
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a double free of `cm->fc` during decoder teardown. I did not find the call that freed it the first time, so the fix location below is my best guess.\n\n**What the dump shows**\n- The abort comes from glibc, not a segfault. The stack is `abort` \u2192 glibc free internals \u2192 `vpx_free` \u2192 `vp9_remove_common` (`vp9_alloccommon.c:171`) \u2192 `vp9_decoder_remove` \u2192 `decoder_destroy` \u2192 `vpx_codec_destroy`, called from the fuzzer at `vpx_dec_fuzzer.cc:123`.\n- The faulting call is the `vpx_free(cm->fc)` in `vp9_remove_common`. The instruction after it, `movq $0,0x11f8(%rbx)`, is the one that nulls the field. The field at offset 0x11f8 (4600) is `cm->fc`.\n- `cm->fc` is still non-NULL, at `0x2e119040`. `vp9_decoder_create` allocates it with `vpx_calloc(1, 0x7fc)`.\n- The heap chunk behind it (`0x2e119030`, size `0x821`) already looks freed. Its first word is `0x7f3a7e671200`, which looks like a glibc free-list pointer rather than FRAME_CONTEXT data. So the block was freed before this call, and `cm->fc` kept pointing at it. That makes this a second free of the same pointer.\n- `vp9_decoder_remove` calls `vp9_remove_common` once and the fuzzer destroys the codec once, so the first free happened somewhere else.\n- The decoder was in an error state when it was destroyed. `cm->error` holds `VPX_CODEC_CORRUPT_FRAME` with the detail \"Truncated packet or corrupt tile length\". A frame had been partly set up (`mi_rows=5`, `log2_tile_cols=1`), but `mip`, `above_context` and the segmentation maps were all NULL.\n- The input was a corrupt VP9 stream that failed mid-frame in the tile-size check. The first free most likely ran on that error or cleanup path.\n\n**What I could not confirm**\n- The source files weren't available, and my attempts to search the whole binary for other users of offset 0x11f8 failed. Because of that, I don't know which function did the first free.\n\nRoot cause: `cm->fc` is freed twice. It is freed once on an earlier path, probably the corrupt-frame error or cleanup path after \"Truncated packet or corrupt tile length\". It is then freed again by `vp9_remove_common` (`vp9_alloccommon.c:171`) during `vpx_codec_destroy`, because the earlier free never set `cm->fc` to NULL.\n\nFix here: find the earlier free of `cm->fc` and make it set `cm->fc = NULL` right after freeing, or remove it so that only `vp9_remove_common` frees `fc`. Start with the decode error and cleanup paths in `vp9/decoder/vp9_decoder.c` and `vp9/decoder/vp9_decodeframe.c`. A breakpoint on `vpx_free` that fires when its argument is `0x2e119040` in a rerun with the crashing input would show the exact first free.",
+ "error": null
+}

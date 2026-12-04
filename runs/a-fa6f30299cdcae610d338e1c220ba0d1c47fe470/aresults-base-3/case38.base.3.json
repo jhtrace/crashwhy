@@ -1,0 +1,77 @@
+{
+ "case": "case38",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 35.8,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case38/sysroot",
+  "core-file /tmp/acases/case38/core",
+  "list Flow.cpp:395,440",
+  "frame 5",
+  "x/12i 0x52d9dd-40",
+  "x/8i 0x52d9d8-24",
+  "info registers rbx rdi rax r12 r13 r14 r15",
+  "disassemble /s 0x52d980,0x52d9e0",
+  "info source",
+  "info line *0x52d980",
+  "print/x *(long*)((char*)this+0x1b0)",
+  "print *this"
+ ],
+ "turns": 17,
+ "cost_usd": 0.16836549999999997,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 27603,
+  "cache_read_input_tokens": 234655,
+  "output_tokens": 3444,
+  "output_tokens_details": {
+   "thinking_tokens": 727
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 27603,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1736,
+    "cache_read_input_tokens": 31418,
+    "cache_creation_input_tokens": 5351,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 5351
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is an `abort()` from glibc's heap checker. `Flow::~Flow` called `free()` on a pointer that was never returned by `malloc`. I couldn't read the source, because `src/Flow.cpp` isn't on this machine, so the field names below come from the debug info and the disassembly.\n\n**Evidence**\n- **Stack:** the abort comes from `free()` called in `Flow::~Flow` at `src/Flow.cpp:437`. That destructor runs from `GenericHash::cleanup`, then `NetworkInterface::cleanup` at `NetworkInterface.cpp:3746`, then `LLVMFuzzerTestOneInput` at `fuzz_dissect_packet.cpp:203`. The crash happens during teardown after the input has been processed.\n- **What is freed:** the instruction before the `free` loads `0x1b0(%r12)`, and `%r12` is the `Flow` (`this` = 0x12db98c0). That offset is the first slot of the `Flow::protos` union. The same slot is read as `http.last_url`, `dns.last_query`, `mdns.name`, `ssdp.location`, `netbios.name` and `ssh.client_signature`.\n- **Which branch ran:** the destructor chose its branch from the flow's detected protocol. `ndpiDetectedProtocol.app_protocol` is 5, which I believe is nDPI's DNS, so the code freed `protos.dns.last_query`.\n- **The bad pointer:** the slot holds `0x12dc1bfc`, pointing at the text \"proxy????in.intel.com.network0\". That is not the start of a heap block. It sits 0xdc bytes into the `ndpiFlow` allocation at `0x12dc1b20`. It looks like a pointer into nDPI's own flow buffer (for example the host or server name), not a `strdup`'d copy.\n- **Other fields in the union:** the neighbouring union fields hold garbage, such as `last_server = 0xfffffffffffffffe` and `last_method = PUT`. The stats show both `num_put = 1` and `num_soa = 1`. So the same slot was written as one protocol's field and read as another's.\n\n**Conclusion:** the pointer was stored in the `protos` union without being copied, or was written under one protocol and freed under another. At teardown the DNS branch frees `protos.dns.last_query`, and that pointer is a borrowed interior pointer into nDPI's buffer, which `free()` rejects.\n\nRoot cause: `Flow` keeps its per-protocol strings in the `protos` union. Some dissector stores a borrowed pointer into the nDPI flow buffer there (`ndpiFlow + 0xdc`) instead of a `strdup`'d copy. The flow's protocol is then 5 (DNS), so `Flow::~Flow` frees `protos.dns.last_query` at `Flow.cpp:437`, which is not a heap block start, and glibc aborts.\n\nFix here: `Flow::~Flow` (`src/Flow.cpp:~427\u2013437`, the `free(protos.*)` calls chosen by `ndpiDetectedProtocol.app_protocol`) and the code that fills `protos.*` pointers (the `Flow.cpp` protocol-info setters). Make those setters always store an owned `strdup` copy, and free the old value when the protocol changes. Also make the destructor free according to which protocol actually populated the union, not the final detected protocol.",
+ "error": null
+}

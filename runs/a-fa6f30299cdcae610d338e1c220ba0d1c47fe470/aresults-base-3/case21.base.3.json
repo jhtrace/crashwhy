@@ -1,0 +1,79 @@
+{
+ "case": "case21",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 41.7,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case21/sysroot",
+  "core-file /tmp/acases/case21/core",
+  "bt -frame-info short-location 25 45",
+  "x/6gx 0x3c281650",
+  "bt -past-main off -25",
+  "frame 5",
+  "frame 25",
+  "info source",
+  "x/s *(char**)((long)&__abort_msg)",
+  "x/12gx 0x3c281420",
+  "x/8gx 0x3c280300",
+  "find /g 0x3c280000, 0x3c282000, 0x3c281430",
+  "x/4gx 0x3c2800e0"
+ ],
+ "turns": 18,
+ "cost_usd": 0.13377070000000002,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 18153,
+  "cache_read_input_tokens": 223767,
+  "output_tokens": 3873,
+  "output_tokens_details": {
+   "thinking_tokens": 1399
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 18153,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 940,
+    "cache_read_input_tokens": 27101,
+    "cache_creation_input_tokens": 218,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 218
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap double free (glibc abort) in `ply_parser::parse`, when it destroys its element list at `ply_parser.cpp:532`. I couldn't find where the first free happened, and the `ply_parser.cpp` source isn't available here, so the fix location below is a best guess.\n\n**What the core shows**\n- The process died with SIGABRT. The stack is `abort`, then glibc's heap-corruption check, then `shared_ptr<ply_parser::property>::~shared_ptr`. That is inside `~element()`, inside `vector<shared_ptr<element>>::~vector`, inside `ply_parser::parse` (`ply_parser.cpp:532`), called from `PLYReader::parse`, `readHeader` and `read`.\n- The `property` object at `0x3c281430` was already freed when the destructor reached it. Its first word is 0 and the second is `0x3c280010`, which looks like glibc's tcache next-pointer and key. That pattern means the chunk is on the free list.\n- Freeing it again triggered the abort. The `property`'s control block at `0x3c281650` has a single owner, so this is not a shared-count underflow.\n- A second slot at `0x3c2800e0` also holds the raw pointer `0x3c281430`, with a null control block. That suggests the same `property` pointer was stored in two places, one of them outside the control block's ownership.\n\n**Root cause:** The same `property` object is released twice during `ply_parser`'s cleanup. It is freed once by an earlier path, probably a parse-error or malformed-header path. The fuzzer input is presumably a malformed PLY. It is then freed again when `parse` tears down its elements and properties. The likely mechanism is a raw `property` pointer being held or wrapped separately from the `shared_ptr` that owns it.\n\n**Fix here:** `pcl/io/src/ply/ply_parser.cpp`, in `ply_parser::parse` and the header-parsing callbacks that create `element` and `property` objects. Make each `property` owned by exactly one `shared_ptr`: build it with `make_shared` and never wrap a raw pointer in a second `shared_ptr`. Don't free or reset it manually on error paths. Verify with a debug build (ASan) and the fuzzer input.",
+ "error": null
+}

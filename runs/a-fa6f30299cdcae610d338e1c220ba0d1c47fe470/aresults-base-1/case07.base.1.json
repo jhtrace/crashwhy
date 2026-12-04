@@ -1,0 +1,87 @@
+{
+ "case": "case07",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 48.6,
+ "tool_calls": 21,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case07/sysroot",
+  "core-file /tmp/acases/case07/core",
+  "frame 6",
+  "info source",
+  "x/12i 0x4d6b00",
+  "print {cm->fc, cm->frame_contexts, cm->mip, cm->seg_map_array[0], cm->above_context, cm->last_frame_seg_map}",
+  "print &cm->fc",
+  "print &cm->frame_contexts",
+  "x/6gx cm->fc-0 - 0 + 0x0 ? (long)cm->frame_contexts-16 : 0",
+  "x/8gx 0x2e119030",
+  "x/2gx ((long)cm->fc & ~0xf) - 0x10 + 0x0",
+  "x/6gx 0x2e119010",
+  "print sizeof(FRAME_CONTEXT)",
+  "disassemble vp9_remove_common",
+  "print *pbi",
+  "find /g 0x2e100000, 0x2e140000, (long)0x2e119040",
+  "info line *0x4d6b25"
+ ],
+ "turns": 22,
+ "cost_usd": 0.1414991,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 17088,
+  "cache_read_input_tokens": 228311,
+  "output_tokens": 5026,
+  "output_tokens_details": {
+   "thinking_tokens": 1811
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 17088,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1261,
+    "cache_read_input_tokens": 25432,
+    "cache_creation_input_tokens": 823,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 823
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap double free (or corrupted free) of `cm->fc`. I confirmed that the `fc` block was already freed. I could not find where it was freed the first time.\n\n**What I found**\n- The process died with SIGABRT inside glibc `free()`. The call path is `LLVMFuzzerTestOneInput` (size=0) \u2192 `vpx_codec_destroy` \u2192 `decoder_destroy` (vp9_dx_iface.c:61) \u2192 `vp9_decoder_remove` (vp9_decoder.c:248) \u2192 `vp9_remove_common` (vp9_alloccommon.c:171) \u2192 `vpx_free(cm->fc)` \u2192 `free` \u2192 `abort`.\n- The faulting call is the free of `cm->fc`. I matched the disassembly to the source line and confirmed the field offset: `&cm->fc` is `cm+0x11f8`.\n- `cm->fc` is `0x2e119040`, so the raw malloc pointer that `vpx_free` releases is `0x2e119030`.\n- That chunk's header reads size `0x821`, which is a normal in-use size. The first 16 bytes of its user area hold a libc pointer (`0x7f3a7e671200`) and a pointer to itself. That is what free-list bookkeeping looks like, so the block had already been freed and glibc caught the second free.\n- Every `vpx_free` earlier in `vp9_remove_common` nulls its field right afterwards, so the duplicate free did not come from this function. It must be another path that freed the same block without clearing the pointer.\n- The library is also not compiled with debug-friendly source here (the source files are missing), so I worked from disassembly and symbols only.\n\n**What I could not determine**\n- I did not find the first free. My search of the heap for other copies of the `fc` pointer failed because of an unreadable memory range.\n- Fixing that would need the source tree or a run under ASan or valgrind with the same input.\n- The decoder was destroyed after a zero-length input, so the likely suspects are an error or partial-initialisation path. For example, `vp9_decoder_create` or `init_decoder` may free `cm->fc` on a failure path and leave `cm->fc` and `pbi` live.\n\nRoot cause: `cm->fc` (the VP9 frame context, `vp9_alloccommon.c:172`) is freed twice. `vp9_remove_common` frees a block that an earlier path (probably an error or init-failure cleanup in the decoder create/init code) had already freed without setting the pointer to NULL. glibc detects this and aborts.\nFix here: Find the other place that frees `cm->fc` before `vp9_decoder_remove` runs, most likely in `vp9_decoder_create` or its failure path in `vp9/decoder/vp9_decoder.c`, or in `init_decoder` in `vp9/vp9_dx_iface.c`. Make it clear the pointer after freeing, or make it free through `vp9_remove_common` only. Also set `cm->fc = NULL` wherever the block is released. Confirm with an ASan run of this input.",
+ "error": null
+}

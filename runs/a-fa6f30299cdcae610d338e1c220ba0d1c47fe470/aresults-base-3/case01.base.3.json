@@ -1,0 +1,101 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 55.1,
+ "tool_calls": 28,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case01/sysroot",
+  "core-file /tmp/acases/case01/core",
+  "frame 7",
+  "info source",
+  "x/12gx this->imgdata.rawdata.raw_alloc",
+  "print this->imgdata.rawdata.raw_alloc",
+  "print this->imgdata.image",
+  "print this->imgdata.rawdata",
+  "print this->imgdata.sizes",
+  "info line *0x4d981b",
+  "print this->imgdata.rawdata.raw_image",
+  "print this->imgdata.rawdata.color4_image",
+  "print this->imgdata.rawdata.color3_image",
+  "print this->imgdata.rawdata.float_image",
+  "x/12i 0x4d97f0",
+  "x/6gx 0x5cb6f30",
+  "info registers rdi rbx rax rcx",
+  "x/s *(char**)($rsp+0)",
+  "x/4gx $rbx",
+  "print &((LibRaw*)$rbx)->imgdata.image",
+  "x/14i 0x4d97b0",
+  "x/8gx 0x5cbe1d0",
+  "x/2s (char*)0x7fbe37652630",
+  "find /b 0x7ffda5500000, +0x200000, 'f','r','e','e','('"
+ ],
+ "turns": 29,
+ "cost_usd": 0.1535215,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 18998,
+  "cache_read_input_tokens": 204775,
+  "output_tokens": 5700,
+  "output_tokens_details": {
+   "thinking_tokens": 2006
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 18998,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1545,
+    "cache_read_input_tokens": 25025,
+    "cache_creation_input_tokens": 1390,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1390
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow of `imgdata.image`. It was detected when `free_image()` freed that buffer. I didn't see the overflowing write itself, so the exact function that did it is inferred, not confirmed.\n\n**What the core shows**\n- The process died with SIGABRT inside glibc `free()`, called from `LibRaw::free_image` at `src/utils/utils_libraw.cpp:346-347`. That was called from `LLVMFuzzerTestOneInput` at `libraw_fuzzer.cc:81`.\n- `free_image` was freeing `imgdata.image` (`this+8`), which is `0x5cb6f40`. The `p=0x2` in frame 6 is a stale register in optimized code, not the real argument.\n- The malloc chunk header in front of that buffer is intact (size `0x72b1`, about 29 KB). The header of the next chunk, at `0x5cbe1e0`, is overwritten with pixel-like bytes (`0x0007389100ffddfe`). glibc found a garbage size there and aborted.\n- The `image` buffer starts with the same bytes as `rawdata.color4_image`, so it was filled from the decoded raw data.\n- The sizes in `imgdata.sizes` are inconsistent with each other:\n  - `height`\u00d7`width` is 118\u00d7120, while `iheight`\u00d7`iwidth` is 59\u00d760.\n  - `raw_height`\u00d7`raw_width` is 65\u00d7111.\n  - `flip` is 7.\n  - The `image` buffer is sized for about 3,670 pixels, which is the 59\u00d760 figure plus a little. That is far smaller than what 118\u00d7120 or 65\u00d7111 would need.\n\nSo the image buffer was allocated for one set of dimensions, and the copy or convert step wrote pixels using a different, larger set. The extra data ran past the end of the buffer and corrupted the next heap chunk.\n\nRoot cause: In LibRaw's raw-to-image path, the `imgdata.image` buffer is sized from `iheight`\u00d7`iwidth`. The code that fills it uses other, larger dimensions (`height`\u00d7`width` or `raw_height`\u00d7`raw_width`). A crafted input makes these disagree, so pixels are written past the end of the buffer and corrupt the next chunk's header. glibc then aborts in `free()` from `free_image`.\n\nFix here: Fix the allocation and fill in LibRaw's `raw2image`/`raw2image_ex` (and the decoder that sets `height`, `width`, `iheight`, `iwidth` from the file). Make the buffer size and the loop bounds use the same validated dimensions. Reject or clamp inputs where `iheight`/`iwidth` are inconsistent with `height`/`width` or `raw_height`/`raw_width`. `free_image` at `utils_libraw.cpp:346` is only where the corruption was caught, so it needs no change.",
+ "error": null
+}

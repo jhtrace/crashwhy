@@ -1,0 +1,89 @@
+{
+ "case": "case23",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 40.5,
+ "tool_calls": 21,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 7",
+  "x/48wx 0x09d71780-0x40",
+  "x/40wx 0x9d72500-0x60",
+  "list ih264d_free_dynamic_bufs",
+  "p *ps_dec->ps_dec_err_status",
+  "x/12i 0x0813c717-30",
+  "info symbol 0x9d71780",
+  "p/x *ps_dec->pv_scratch_sps_pps_init@0 ",
+  "info line *0x813c715",
+  "p &((dec_struct_t*)0)->ps_pps",
+  "p/x *(int*)((char*)ps_dec+0x1850)@4",
+  "info scope ih264d_free_dynamic_bufs",
+  "p ps_dec->pu1_dec_mb_map == 0x9d71780 || ps_dec->ps_dec_err_status == 0x9d71780",
+  "ptype/o struct _DecStruct",
+  "p sizeof(dec_slice_struct_t)",
+  "p ps_dec->u2_cur_slice_num",
+  "p *ps_dec->ps_dec_slice_buf@1",
+  "p/x *(unsigned*)0x9d71770@4",
+  "p ps_dec->u2_frm_wd_in_mbs * ps_dec->u2_frm_ht_in_mbs"
+ ],
+ "turns": 22,
+ "cost_usd": 0.1763974,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 27156,
+  "cache_read_input_tokens": 210954,
+  "output_tokens": 4663,
+  "output_tokens_details": {
+   "thinking_tokens": 1538
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 27156,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1373,
+    "cache_read_input_tokens": 35555,
+    "cache_creation_input_tokens": 766,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 766
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption: a buffer overflow in the slice-descriptor array corrupted the heap. glibc caught it when `ih264d_delete` freed that array, and the decoder aborted with SIGABRT.\n\n**Evidence**\n- The abort is glibc's `free(): invalid next size (normal): 0x09d71780`. It is raised from `iv_aligned_free`, called by `ih264d_free_dynamic_bufs` at `ih264d_utils.c:2278`, during `ih264d_delete`.\n- The pointer being freed is `ps_dec->ps_dec_slice_buf`. I checked this by offset: the pointer saved at `[esi+0x1854]` is struct offset 6228, which is that field.\n- The heap chunk at `0x9d71778` has size `0xd88`. That gives about 3460 usable bytes, which is 173 entries of `dec_slice_struct_t` (20 bytes each), so valid indices are 0 to 172.\n- `ps_dec->u2_cur_slice_num` is 173 in the core. Entry 173 starts at `0x9d71780 + 173*20 = 0x9d72504`, which is exactly the size field of the next heap chunk.\n- That field now holds 3 instead of a valid chunk size. Nearby words look like pointers and counters from a slice entry. So the code wrote slice entry 173 past the end of the array.\n- The frame has only 6 macroblocks, so the array is not sized by the current frame. The input contains far more slices than the array holds.\n\nI did not read the allocation code (no source on disk), so I haven't confirmed how the array size is computed. I also don't know where the write to entry 173 happens.\n\nRoot cause: the decoder writes `ps_dec_slice_buf[u2_cur_slice_num]` without checking that the index is below the number of entries allocated. A stream with more slices than the array holds (173 or more) overruns the buffer and overwrites the next heap chunk's header. The crash only shows up later, at `free()`.\n\nFix here: add a bounds check in the slice-parsing and slice-setup path where `ps_dec_slice_buf[...]` is written (`u2_cur_slice_num` in `ih264d_parse_decode_slice` / `ih264d_start_of_pic`). Reject the slice or return an error when the index reaches the allocated count. Also check that the allocation in `ih264d_init_dynamic_bufs` / `ih264d_create` (`ih264d_utils.c`) is sized for the maximum slice count the parser permits.",
+ "error": null
+}

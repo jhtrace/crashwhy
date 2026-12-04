@@ -1,0 +1,85 @@
+{
+ "case": "case19",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 50.2,
+ "tool_calls": 20,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case19/sysroot",
+  "core-file /tmp/acases/case19/core",
+  "frame 5",
+  "list cil_binary.c:5015,5050",
+  "x/14i 0x4ccac9-50",
+  "info registers rbx rbp r12 r13 r14 r15 rdi",
+  "x/12gx 0x31815a50",
+  "x/wx 0x317f2360+0xbc",
+  "x/gx 0x31815a50-8",
+  "x/8gx 0x318163d0-16",
+  "x/s *(char**)(&__libc_argv)",
+  "info symbol 0x4ccac9",
+  "x/6gx 0x318164c0",
+  "x/6gx 0x31816600",
+  "shell ls /src/selinux/libsepol/cil/src/cil_binary.c; grep -rn \"perm_value_to_cil\" /src/selinux/libsepol/cil/src/cil_binary.c | head -30",
+  "x/60i 0x4cc9a0"
+ ],
+ "turns": 21,
+ "cost_usd": 0.1476383,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 18298,
+  "cache_read_input_tokens": 224703,
+  "output_tokens": 5192,
+  "output_tokens_details": {
+   "thinking_tokens": 2224
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 18298,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1167,
+    "cache_read_input_tokens": 23797,
+    "cache_creation_input_tokens": 3667,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3667
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow, and glibc caught it when `free()` ran in `cil_binary_create_allocated_pdb`. I couldn't see the source, so the exact overflowing write is inferred from the disassembly and heap contents. The core has no libsepol source and no debug line info for it.\n\n**What the core shows**\n- **Abort path:** it is `SIGABRT` from `abort()` \u2190 glibc's malloc-corruption check \u2190 `free()`. That call comes from `cil_binary_create_allocated_pdb` at `cil_binary.c:5045`, reached through `cil_binary_create` and `cil_build_policydb`.\n- **Which loop:** the failing call is `free(perm_value_to_cil[i])`, in the cleanup loop that runs `i` from 1 to `db->num_classes`. It aborts on the first element.\n- **How it was allocated:** the setup loop at `+208` runs `calloc(0x21, 8)` for each class, which is 33 pointers (`PERMS_PER_CLASS+1`). That is 0x108 bytes, so each one is a 0x110-byte heap chunk.\n- **The overflow:** the chunk at `0x318163c0` has a 0x110 header, but the pointer-array contents run well past 0x110 bytes. The next chunk's size field (at `0x318164d0`) holds a pointer value, `0x318107b0`, where a size should be. Something wrote more than 33 entries into that per-class array.\n\nThe likely writer is the code that fills `perm_value_to_cil[class][perm->value]`. A class that inherits a `common` and also declares its own permissions can exceed 32 permissions in total. CIL doesn't reject that, but the array holds only 32 plus a spare slot.\n\nRoot cause: `perm_value_to_cil[i]` is a fixed 33-slot array (`calloc(PERMS_PER_CLASS+1, sizeof(char*))`). CIL accepts a class whose own permissions plus its common's permissions come to more than 32, and the code that indexes the array by permission value then writes past its end. That corrupts the next heap chunk's header, and `free()` aborts.\n\nFix here: in libsepol's CIL code, first in `cil_binary.c`. Either reject a class whose total permission count (class plus common) exceeds `PERMS_PER_CLASS` before binary generation, or bounds-check the index in the code that fills `perm_value_to_cil`. The check could live in the class and common permission-value assignment (`cil_resolve_ast.c`) or in the verify step. Alternatively, size each array from the real permission count instead of the fixed 33.",
+ "error": null
+}

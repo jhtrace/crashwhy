@@ -1,0 +1,103 @@
+{
+ "case": "case25",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 78.2,
+ "tool_calls": 29,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case25/sysroot",
+  "core-file core",
+  "frame 19",
+  "x/s (char*)0x562ed1f571d0+98000",
+  "info source",
+  "x/s *(char**)(__libc_argv)",
+  "frame 20",
+  "find /s 0x562ed1f00000, +0x100000, \"malloc(): \"",
+  "x/2gx 0x562ed1f571d0-16",
+  "info proc mappings",
+  "x/gx 0x7fd50bbd4c20+96",
+  "info symbol 0x7fd50bbd4c20",
+  "x/6gx 0x562ed1f771c0",
+  "x/8gx 0x562ed1f3eaf8-0x30",
+  "info frame",
+  "disassemble /s 0x562ebf1c5c80,0x562ebf1c5d70",
+  "frame 20",
+  "x/s (char*)0x562ed1f571d0+98300",
+  "x/12s (char*)0x562ed1f571d0+200",
+  "x/16gx 0x562ed1f6f1e0",
+  "info symbol 0x562ebf2f8f00",
+  "x/4gx 0x562ed1f571d0-0x30",
+  "find /g 0x562ed1f00000, 0x562ed1f80000, 0x0000562ed1f571d0",
+  "find /g 0x7ffd3abbf000, 0x7ffd3abc1000, 0x0000562ed1f571d0",
+  "x/6gx 0x7ffd3abbfe58"
+ ],
+ "turns": 30,
+ "cost_usd": 0.2897523000000001,
+ "usage": {
+  "input_tokens": 38,
+  "cache_creation_input_tokens": 39130,
+  "cache_read_input_tokens": 498063,
+  "output_tokens": 8335,
+  "output_tokens_details": {
+   "thinking_tokens": 4412
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 39130,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1579,
+    "cache_read_input_tokens": 48007,
+    "cache_creation_input_tokens": 290,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 290
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap abort inside `malloc`. I found the trigger, but I couldn't pin down the exact line that corrupted the heap, because the source files aren't in the sysroot.\n\n**What happened**\n- Signal: SIGABRT. The stack is `abort` \u2192 glibc malloc internals \u2192 `malloc` \u2192 `operator new(98344)`.\n- The allocation is the copy made when `BufferOutputStream::toString()` (`BufferStream.cpp:129`) builds an `oatpp::String` of 98,336 bytes. That `toString()` was called from `ObjectMapper::writeToString` (`ObjectMapper.cpp:92`) in `ObjectMapper.cpp:55` of the fuzzer. So the program died while serializing a mapped object to JSON.\n- glibc 2.31 aborted because the heap's top chunk looked wrong. The top chunk sits right after the output buffer. Its size is `0xe18`, so it ends at `...77fe8`, which isn't page-aligned. malloc couldn't extend the heap for the 98 KB request and aborted.\n- The output buffer itself was not overrun. It has capacity 0x20000 and position 0x18020 (98,336), so it fits.\n\n**What looks wrong in the data**\n- The serialized JSON is mostly `\\u0000` escapes. The `\"a\"` field holds an object with garbage keys, such as `\"'\\235\u2026\"` and `\"\\u0002\\u0000\\u0000\\u0000f\":{}`.\n- The keys are long runs of NUL and heap-looking bytes, not anything from a normal input. The serializer is reading key strings that aren't valid.\n- Escaping each of those bytes as a 6-byte `\\u0000` is what blew the output up to about 98 KB.\n\nI couldn't confirm which code wrote over the heap metadata. The evidence points to the object that the JSON deserializer built for the `\"a\"` field (a nested map or object) being damaged or uninitialized. The serializer then emitted it.\n\nRoot cause: the serialized object's `\"a\"` field has map entries with garbage keys, so the JSON writer emitted about 98 KB of `\\u0000` escapes. Heap metadata was corrupted along the way (top chunk size `0xe18`, not page-aligned), and glibc aborted on the next `malloc` in `BufferOutputStream::toString`. The exact overwriting write is not identified.\n\nFix here: the oatpp JSON deserializer for nested object/map fields (`oatpp/src/oatpp/json/Deserializer.cpp`) and the matching serializer path in `ObjectMapper::writeToString`. Make sure map keys and values are fully initialized and bounds-checked. To find the bad write, rebuild with ASan and replay this input. It will point at the exact line.",
+ "error": null
+}

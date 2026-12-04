@@ -1,0 +1,83 @@
+{
+ "case": "case41",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 42.4,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case41/sysroot",
+  "core-file /tmp/acases/case41/core",
+  "frame 6",
+  "list /src/h3/src/h3lib/lib/polyfill.c:570,670",
+  "p *iter",
+  "info frame",
+  "frame 5",
+  "p *(GeoPolygon*)0x7fff9d3998f0",
+  "x/12gx 0x55ea340ae890",
+  "x/12i 0x55ea1e8f26f0",
+  "x/40gx 0x55ea340ae7d0",
+  "info symbol 0x55ea1e8f2724",
+  "frame 9",
+  "info locals",
+  "x/6gx 0x55ea340ae860"
+ ],
+ "turns": 20,
+ "cost_usd": 0.1253073,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 15576,
+  "cache_read_input_tokens": 181753,
+  "output_tokens": 4478,
+  "output_tokens_details": {
+   "thinking_tokens": 1655
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15576,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1337,
+    "cache_read_input_tokens": 23096,
+    "cache_creation_input_tokens": 1646,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1646
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow. The fuzzer's output array holds 3 cells, but the polygon fill wrote at least 15 cells into it. That corrupted the next heap chunk, and glibc aborted when `free()` hit the damaged chunk.\n\n**Evidence from the core dump**\n- The backtrace goes `abort` \u2192 glibc `free` error path \u2192 `iterDestroyPolygonCompact` (`polyfill.c:598`, inlined into `iterStepPolygonCompact`) \u2192 `iterStepPolygon` \u2192 `polygonToCellsExperimental`. The call came from `run()` at `fuzzerPolygonToCellsExperimental.c:61`, with `res=0` and `flags=2`.\n- In `run()`, `out = 0x55ea340ae880` and `sz = 3`. That is the size `maxPolygonToCellsSizeExperimental` returned, so `out` is a 3-cell buffer. Its heap chunk header at `0x...ae878` reads `0x21`, which is a 24-byte buffer.\n- Starting at `out`, the heap holds sorted res-0 cell indexes: `0x08075fff\u2026`, `0x08083fff\u2026`, `0x08099fff\u2026` and so on up to `0x080f3fff\u2026`. That is 15 cells, which is 120 bytes written into a 24-byte buffer.\n- The overflow overwrote the next chunk's header at `0x...ae890`. That chunk is `iter->_bboxes` (`0x55ea340ae8a0`). `free(_bboxes)` in `iterDestroyPolygonCompact` then failed glibc's chunk-size check and raised SIGABRT.\n- The input is degenerate. The outer loop has `numVerts = 1`, there are 6 holes, and the resolution is 0 with overlapping containment (`flags=2`).\n\nThe size estimate is far too small for this input. A one-vertex outer loop gives a near-empty bounding box, so the estimate is tiny. The overlapping-containment iterator still emits many large res-0 cells.\n\nI couldn't open the h3 source (`/src/h3/...` isn't on this machine), so the exact lines in the estimator are inferred from the data above, not read from the code.\n\nRoot cause: `maxPolygonToCellsSizeExperimental` returned 3 for a degenerate polygon (1-vertex outer loop, 6 holes, res 0, overlapping containment), but `polygonToCellsExperimental` wrote at least 15 cells into that buffer. This overflowed the heap and corrupted the `_bboxes` chunk header, which made `free()` abort.\n\nFix here: `src/h3lib/lib/polyfill.c`, in `maxPolygonToCellsSizeExperimental`. Make the estimate a true upper bound for overlapping containment on degenerate or tiny polygons. Also make `polygonToCellsExperimental` and `iterStepPolygonCompact` bounds-check against the caller's size instead of writing past it.",
+ "error": null
+}

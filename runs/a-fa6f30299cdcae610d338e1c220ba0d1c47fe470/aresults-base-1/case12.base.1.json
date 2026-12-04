@@ -1,0 +1,87 @@
+{
+ "case": "case12",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 42.9,
+ "tool_calls": 21,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case12/sysroot",
+  "core-file /tmp/acases/case12/core",
+  "frame 6",
+  "list 325,395",
+  "p *exchange_state",
+  "info line *0x4f8f6e",
+  "x/12i 0x4f8f30",
+  "frame 14",
+  "p *exchange_state",
+  "frame 6",
+  "x/8gx $rbp-0x290",
+  "p/x *(long*)($rbp-0x20)",
+  "ptype/o struct _LIBSSH2_SESSION",
+  "set max-value-size unlimited",
+  "ptype/o struct _LIBSSH2_SESSION",
+  "p session->server_hostkey",
+  "x/6i 0x4f8f6e-60"
+ ],
+ "turns": 22,
+ "cost_usd": 0.1686759,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 25225,
+  "cache_read_input_tokens": 228539,
+  "output_tokens": 4487,
+  "output_tokens_details": {
+   "thinking_tokens": 1575
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25225,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1099,
+    "cache_read_input_tokens": 33471,
+    "cache_creation_input_tokens": 921,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 921
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a double free of `session->server_hostkey` in `diffie_hellman_sha_algo`. glibc detected it and called `abort()`, which raised SIGABRT. I couldn't read the source file, so I worked out which pointer was freed from the disassembly and the session struct layout. I didn't see the surrounding source code.\n\n**Crash site**\n- The frames from the abort up to `libssh2_default_free` are glibc's double-free detection (`free` \u2192 `abort`).\n- `libssh2_default_free(ptr=0xf554ed0)` was called from `diffie_hellman_sha_algo` at `kex.c:387-389`.\n- That call frees the value at `session+0xc8`, which is `session->server_hostkey`. The core confirms it: `session->server_hostkey == 0xf554ed0`.\n- The bytes at that address look like a glibc free-list link, not a real host key. So the block had already been freed, and the pointer was left dangling.\n\n**How it got there**\n1. `libssh2_session_handshake` starts the initial key exchange (`group1-sha1`, `reexchange=0`). That is frame 14 of the backtrace, `diffie_hellman_sha_algo` at `kex.c:336`, which calls `_libssh2_packet_burn`.\n2. While it waits for a packet, `_libssh2_packet_add` receives a server KEXINIT (the packet starts with byte 20). It starts a nested key exchange (`reexchange=1`, `group14-sha1`) on the same session.\n3. The nested exchange uses the same `key_state` and `exchange_state` (`0xf56df68` and `0xf56df80`) as the outer one, which is still partway through (`state=sent1`).\n4. At `kex.c:387-389` the nested exchange frees `session->server_hostkey`. The outer exchange had already freed that pointer, so this is a double free.\n\n**Root cause:** A server KEXINIT that arrives in the middle of a key exchange starts a nested key exchange on the same session. It shares the same `key_state` and `exchange_state` as the outer exchange. The nested exchange frees `session->server_hostkey`, and the pointer is never set to NULL after the free, so it is freed a second time.\n\n**Fix here:** In `src/kex.c`, `diffie_hellman_sha_algo` at about line 387-389, set `session->server_hostkey = NULL` and `server_hostkey_len = 0` right after the free. Also guard the free with a NULL check. The deeper fix is in `_libssh2_packet_add` (`packet.c:1387`). It should not call `_libssh2_kex_exchange` for a KEXINIT while a key exchange is already running, so the exchange state isn't shared.",
+ "error": null
+}

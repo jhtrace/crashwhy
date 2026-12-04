@@ -1,0 +1,73 @@
+{
+ "case": "case16",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 23.6,
+ "tool_calls": 13,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 5",
+  "info locals",
+  "list ip6.cpp:380,430",
+  "frame 4",
+  "info locals",
+  "frame 5",
+  "print aMessage.GetLength()",
+  "x/12gx aMessage.mBuffer.mHead",
+  "p *(ot::Message*)aMessage.mBuffer",
+  "p aMessage",
+  "p/x $_siginfo"
+ ],
+ "turns": 14,
+ "cost_usd": 0.075079,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 9813,
+  "cache_read_input_tokens": 102450,
+  "output_tokens": 2555,
+  "output_tokens_details": {
+   "thinking_tokens": 529
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 9813,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1001,
+    "cache_read_input_tokens": 17828,
+    "cache_creation_input_tokens": 1151,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1151
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is an assertion failure in `ot::Message::Write` (`common/message.cpp:597`), called from `ot::Ip6::RemoveMplOption` (`net/ip6.cpp:425`). I couldn't confirm the exact message length from the core, so the root cause below is a strong inference.\n\n**What I saw**\n- The `Write` call used `aOffset=52` and `aLength=11`, so it needed the message to be at least 63 bytes long. The assertion `aOffset + aLength <= GetLength()` failed, so the message was shorter than that.\n- The write is the overwrite of the MPL option with padding. `mplLength` is 9, and 9 + 2 header bytes = 11. The option sits at offset 40 + 12 = 52, right after the 40-byte IPv6 header and the start of the hop-by-hop (HBH) header.\n- The parsed IPv6 header is fuzzer garbage: next header 0 (hop-by-hop), source and destination mostly 0x20 bytes, and a payload length of 0x25, which is 37.\n- `RemoveMplOption` takes the HBH header length (`endOffset=64`) and the MPL option length from the packet. It uses them to write padding without first checking them against the real `aMessage.GetLength()`. A truncated or malformed datagram, such as this fuzz input, then makes it write past the end of the message.\n- The `aMessage` reference in the core shows a bogus pointer (`this=0x1000000`, zeroed fields, probably because it was optimized out), so I couldn't read the actual length. There was also no source available to read, so I worked from the disassembly-level locals.\n\nRoot cause: `Ip6::RemoveMplOption` trusts the HBH header length and MPL option length from the packet. It calls `Message::Write(52, 11, ...)` to pad over the MPL option on a message shorter than 63 bytes, which trips the `aOffset + aLength <= GetLength()` assertion.\n\nFix here: in `Ip6::RemoveMplOption` (`net/ip6.cpp`, around line 425), check that the HBH header, `endOffset` and the option's offset and length (`mplOffset + 2 + mplLength`) all fit within `aMessage.GetLength()`. Return an error and drop the packet if they don't, before the `Write`. Also make sure `ProcessReceiveCallback` and `HandleDatagram` check the IPv6 payload length against the message length.",
+ "error": null
+}

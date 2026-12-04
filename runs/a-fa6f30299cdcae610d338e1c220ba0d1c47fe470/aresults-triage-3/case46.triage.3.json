@@ -1,0 +1,59 @@
+{
+ "case": "case46",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 14.8,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 5",
+  "info locals",
+  "p *aspect",
+  "x/12i $pc-40"
+ ],
+ "turns": 7,
+ "cost_usd": 0.053558499999999995,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 8240,
+  "cache_read_input_tokens": 66745,
+  "output_tokens": 1390,
+  "output_tokens_details": {
+   "thinking_tokens": 200
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8240,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 822,
+    "cache_read_input_tokens": 15691,
+    "cache_creation_input_tokens": 1717,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1717
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Root cause: the Ogg link table was indexed past its allocation. At the crash, `aspect->number_of_links_indexed` is 8, but `number_of_links_allocated` is 3. So `aspect->linkdetails` (an array of 0x38-byte entries) was written past its 3 allocated entries, and the writes landed on the heap. `FLAC__ogg_decoder_aspect_finish` (`ogg_decoder_aspect.c:187`) then loops over all 8 indexed links and calls `free()` on each entry's pointer field at offset 0x28. Entries 3 to 7 are out-of-bounds heap garbage, so glibc aborted with \"free(): invalid pointer\". The values `current_linknumber=7` and `current_linknumber_advance_read=8` fit the same picture: the decoder kept advancing through a chained Ogg stream while the table never grew. I didn't have the source, so I haven't seen the exact line that appends a link without growing the table. That code is in the chained-stream link-indexing path that updates `number_of_links_indexed` and `number_of_links_allocated`.\n\nRoot cause: In the chained-Ogg link-indexing code, `number_of_links_indexed` is incremented and `linkdetails[]` is written without making sure `number_of_links_allocated` is large enough. The table grew to 8 entries on a 3-entry allocation, which corrupted the heap. `FLAC__ogg_decoder_aspect_finish` then freed junk pointers from the out-of-bounds entries.\n\nFix here: Where a new link is appended (the code that updates `number_of_links_indexed` and `number_of_links_allocated` for `linkdetails`), grow the array with `realloc` before writing whenever `indexed >= allocated`. Check the `realloc` result, and zero the new entries so the finish-time `free()` loop only sees valid or NULL pointers. As a safety net, the loop at `ogg_decoder_aspect.c:187` should be bounded by `min(indexed, allocated)`.",
+ "error": null
+}

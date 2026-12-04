@@ -1,0 +1,109 @@
+{
+ "case": "case40",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 59.8,
+ "tool_calls": 31,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 8",
+  "frame 7",
+  "p *(cmsIT8*)0x7f7713873010",
+  "x/12gx 0x7f7713873010-16",
+  "frame 5",
+  "x/6i 0x4b633f-20",
+  "p ((cmsIT8*)0x7f7713873010)->TablesCount",
+  "frame 7",
+  "x/12i $pc-40",
+  "info symbol 0x7fff06e9d740",
+  "p &((cmsIT8*)0)->MemorySink",
+  "p ((cmsIT8*)0x7f7713873010)->MemorySink",
+  "info registers rbx r14 r15 rsp",
+  "x/4gx 0x3d906e40",
+  "x/4gx 0x3d906e60",
+  "x/8gx 0x7fff06e9d740",
+  "p *((cmsIT8*)0x7f7713873010)->MemorySink",
+  "x/6gx 0x3d906010",
+  "bt 12",
+  "x/8gx 0x3d90b170",
+  "x/s 0x3d90b180",
+  "x/4gx 0x3d910170",
+  "x/4gx 0x3d90b160",
+  "x/24gx 0x3d90b0f0",
+  "x/6gx 0x3d90a0d0",
+  "x/4gx 0x3d910180",
+  "x/48gx 0x3d90b180+0x4f00",
+  "p ((cmsIT8*)0x7f7713873010)->Allocator",
+  "p ((cmsIT8*)0x7f7713873010)->Tab[0]"
+ ],
+ "turns": 32,
+ "cost_usd": 0.1739577,
+ "usage": {
+  "input_tokens": 32,
+  "cache_creation_input_tokens": 18594,
+  "cache_read_input_tokens": 284277,
+  "output_tokens": 7109,
+  "output_tokens_details": {
+   "thinking_tokens": 3095
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 18594,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1196,
+    "cache_read_input_tokens": 26478,
+    "cache_creation_input_tokens": 1281,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1281
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've traced the crash to an unchecked `NUMBER_OF_FIELDS` value in the IT8 parser. The core's state fits that; I didn't have the source, so I haven't confirmed it in the code.\n\n**What happened**\n- `cmsIT8LoadFromMem` finished its work and called `cmsIT8Free`, which freed the allocator's second 40 KB block.\n- glibc aborted with \"double free or corruption (!prev)\". The block's neighbouring chunk header had been overwritten with pointer values, as the chunk header at 0x3d910178 shows.\n- That chunk's header, at the end of the block, holds one of those pointers. The memory after it is a long run of consecutive pointers, such as `3d911258, 3d911260, ...`, which is not valid heap metadata. A pointer array was written past the end of its allocation.\n- Table 0 is in a bad state: `Tab[0].nSamples = 1073741823` (0x3FFFFFFF), `nPatches = 0` and `Data = NULL`. The input is a fuzz file that declares `NUMBER_OF_FIELDS` as roughly 2^30.\n- `DataFormat` is a `char*` array that needs `(nSamples+1) * sizeof(char*)` bytes. With `nSamples` this large, that size is computed in 32 bits: 0x40000000 \u00d7 8 wraps to 0. `AllocChunk` therefore hands out a tiny or zero-sized piece of the allocator block.\n- The code then writes `DataFormat[i]` for every `i < nSamples`. Those writes run through the rest of the block and past its end. They corrupt the next heap chunk, and glibc catches it at free time.\n\n**Root cause:** `NUMBER_OF_FIELDS` is accepted without an upper bound. The `(nSamples+1)*sizeof(char*)` allocation size overflows 32 bits, so the `DataFormat` array is far too small. The loop that fills `DataFormat` then writes past the end of the allocator block and corrupts the heap. `cmsIT8Free` only reveals this later.\n\n**Fix here:** In `cmscgats.c`, in the `NUMBER_OF_FIELDS` handling and `AllocateDataFormat`/`AllocateDataSet`, reject `nSamples` (and `nPatches`) above a sane limit before allocating. Compute the allocation size in 64 bits or check it for overflow. Also make `AllocChunk` fail when the requested size doesn't fit in the block.",
+ "error": null
+}

@@ -1,0 +1,95 @@
+{
+ "case": "case42",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 106.5,
+ "tool_calls": 24,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 6",
+  "x/48gx 0x29d22180-0x80",
+  "x/8gx 0x29d20140",
+  "x/24gx 0x29d22170-0x60",
+  "list 295,310",
+  "x/12i 0x4c29f8-40",
+  "info frame",
+  "info registers rbx r15 rdi",
+  "ptype this",
+  "x/12gx *(void**)((char*)this+0x58)",
+  "print this->mMemoryVec",
+  "x/40gx 0x29d22170-0x140",
+  "info symbol 0x00007fe49fc0dbe0",
+  "x/12gx 0x29d3a170",
+  "python\na=0x29d1e298\ninf=gdb.selected_inferior()\nimport struct\nfor i in range(40):\n    ps,sz=struct.unpack('<QQ',bytes(inf.read_memory(a,16)))\n    print(hex(a+16),hex(ps),hex(sz))\n    if (sz&~7)==0: break\n    a+=sz&~7\n    if a>0x29d3b000: break\nend",
+  "python import struct; inf=gdb.selected_inferior(); exec(\"a=0x29d1e290\\nfor i in range(40):\\n    ps,sz=struct.unpack('<QQ',bytes(inf.read_memory(a,16)))\\n    print(hex(a+16),hex(ps),hex(sz))\\n    if (sz&~7)==0 or a>0x29d3b000: break\\n    a+=sz&~7\\n\")",
+  "x/8gx 0x29d3e190",
+  "info proc mappings",
+  "bt 8",
+  "print *this",
+  "print/x *(void**)((char*)this+0x40+0x18) @4",
+  "disassemble 'Codec::initMPEGDDDrc'"
+ ],
+ "turns": 25,
+ "cost_usd": 0.34451740000000003,
+ "usage": {
+  "input_tokens": 34,
+  "cache_creation_input_tokens": 45691,
+  "cache_read_input_tokens": 346054,
+  "output_tokens": 12708,
+  "output_tokens_details": {
+   "thinking_tokens": 9021
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 45691,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1322,
+    "cache_read_input_tokens": 35329,
+    "cache_creation_input_tokens": 19527,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 19527
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption from a buffer overflow. glibc aborted inside `free()` while `Codec::deInitXAACDecoder` was freeing the codec's memory blocks (`xaac_dec_fuzzer.cpp:307`).\n\n**What the core shows**\n- The `Codec` object has 6 channels, 16-bit samples and a frame length of 4096. One frame is 4096 \u00d7 6 \u00d7 2 = 49,152 bytes. `mOutputBuffer` is a 0x18010-byte chunk, which fits that size.\n- `mDrcInBuf` (0x29d3a190) and `mDrcOutBuf` (0x29d3e1a0) are the two DRC scratch buffers. `Codec::initMPEGDDDrc()` allocates each with `malloc(0x4000)`, a fixed 16 KB (`0x4c1d29` and `0x4c1ed4`). That is about a third of one 6-channel frame.\n- `mDrcInBuf` is the chunk at 0x29d3a180, and `mDrcOutBuf` sits right after it. The `mDrcOutBuf` chunk header at 0x29d3e190 is all zeros: its size field is 0 and its prev_inuse bit is cleared.\n- `free(mOutputBuffer)` checks the chunk after it, `mDrcInBuf`. The zeroed header makes glibc think that chunk is free. glibc then tries to unlink it and finds its size (0x4010) doesn't match the next chunk's prev_size (0). That is the \"corrupted size vs. prev_size\" abort.\n- `mDrcOutBuf` also contains the same 0xffff table pattern that `mOutputBuffer` holds at the same offset. So the DRC code is writing multichannel PCM into these 16 KB buffers.\n\n**What I didn't confirm**\n- I didn't find the exact instruction that wrote the zeros. libxaac is statically linked into the fuzzer, and the source and writer frames weren't available. The writer is the DRC path that fills `mDrcInBuf` with this frame's output.\n- The overflow runs past the end of `mDrcInBuf` and zeroes the next chunk's header. The crash only shows up later, at free time.\n\nRoot cause: `initMPEGDDDrc()` allocates `mDrcInBuf` and `mDrcOutBuf` as fixed 0x4000-byte buffers. The DRC code then writes a full multichannel frame (6 ch \u00d7 4096 \u00d7 2 B = 48 KB) into them, overflowing `mDrcInBuf` into the next heap chunk's header. The crash itself only appears later, when `free()` checks that header.\nFix here: `Codec::initMPEGDDDrc()` in `fuzzer/xaac_dec_fuzzer.cpp`, at the two `malloc(0x4000)` calls for `mDrcInBuf` and `mDrcOutBuf`. Size them from the real frame size, `mOutputFrameLength * mNumChannels * (mPcmWdSz / 8)`, and bound the length passed to the DRC process call to that size. If libxaac's DRC process routine writes more than the caller's buffer size, fix that bound there as well.",
+ "error": null
+}

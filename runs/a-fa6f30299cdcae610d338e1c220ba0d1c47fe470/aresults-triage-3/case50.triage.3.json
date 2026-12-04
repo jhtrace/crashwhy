@@ -1,0 +1,71 @@
+{
+ "case": "case50",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 61.9,
+ "tool_calls": 12,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 5",
+  "list FBXParser.cpp:185,225",
+  "x/12i $pc-30",
+  "x/24gx 0xec230d0",
+  "frame 6",
+  "frame 5",
+  "info registers r14 rbx r12 r13 r15 rbp",
+  "disassemble /s 0x963500,0x96392c",
+  "disassemble 0x9638a0,0x96392c",
+  "x/20i 0x963540"
+ ],
+ "turns": 13,
+ "cost_usd": 0.1487945,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 15717,
+  "cache_read_input_tokens": 124705,
+  "output_tokens": 7342,
+  "output_tokens_details": {
+   "thinking_tokens": 5218
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15717,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 4083,
+    "cache_read_input_tokens": 20800,
+    "cache_creation_input_tokens": 4085,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 4085
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is an abort from glibc (\"free(): invalid pointer\"). It comes from the FBX parser's error path in `Assimp::FBX::Scope::Scope` (`FBXParser.cpp`, around line 214). I could not pin down the exact line that corrupted the heap.\n\n**What the core shows**\n- The program is `assimp_fuzzer`, a fuzz build with sanitizer coverage. It has one thread and received SIGABRT.\n- The call chain is `FBXImporter::InternReadFile`, then `Parser::Parser`, then `Scope::Scope`, then `Element::Element`, then a nested `Scope::Scope`, which calls `operator delete`, which calls `free` and aborts.\n- That `delete` sits in the exception cleanup of the nested `Scope::Scope`. The code is `ParseError(...)`, then `~Element()`, then `operator delete(r14)`. So the parser hit a malformed FBX input and threw, and the unwinding freed a half-built `Element` at `0xec23110`.\n- The heap block at that address is invalid. glibc finds a size field of 0 at `0xec23108`.\n- That address overlaps the `Scope` that is still under construction. Its `elements` map has a begin pointer of `0xec23100` and a size of 0, and it sits at `this=0xec230f8`, inside the heap region of the enclosing `Element` at `0xec230d0`.\n- `this=0xec230f8` is not 16-byte aligned, so it cannot be a direct `malloc` result. I didn't resolve this.\n- The map being empty means that `Element` was not yet owned by the map.\n- I had no source files, so this comes from the disassembly and memory, not from reading the code.\n\n**Why it is probably wrong:** `Scope::Scope` manages `Element` objects by hand with raw `new` and `delete`. Owning the object in two places (the exception cleanup and the map) breaks easily when `ParseError` throws partway through, and a malformed FBX makes it throw.\n\nRoot cause: while parsing a malformed FBX file, `Scope::Scope` (`FBXParser.cpp`) throws from `ParseError` with a raw-`new` `Element` still alive. The exception cleanup then runs `~Element()` and `delete` on a pointer that is not a valid heap block, and glibc aborts.\n\nFix here: `Assimp::FBX::Scope::Scope` in `code/AssetLib/FBX/FBXParser.cpp` (around lines 205\u2013214), together with the `Element::Element` constructor at line 152 that creates the nested `Scope`. Hold each `Element` in a `std::unique_ptr` until it is inserted into `elements`, so there is one owner and no manual `delete`. Check that `Element::compound` is not freed twice or left half-built when the nested `Scope` throws. Also reproduce with the fuzz input under ASan to find the first bad write.",
+ "error": null
+}

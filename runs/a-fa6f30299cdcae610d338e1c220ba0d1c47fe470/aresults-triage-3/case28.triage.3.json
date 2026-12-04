@@ -1,0 +1,69 @@
+{
+ "case": "case28",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 36.8,
+ "tool_calls": 11,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "bt 25",
+  "x/24wx 0x098dc8b8-48",
+  "frame 8",
+  "list codec/decoder/core/src/pic_queue.cpp:135,170",
+  "p *pPic",
+  "x/12wx 0x98dc990",
+  "x/20i 0x0812f365-60",
+  "info line *0x812f365",
+  "x/8wx 0x98dc990-16"
+ ],
+ "turns": 12,
+ "cost_usd": 0.1099647,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 13951,
+  "cache_read_input_tokens": 109287,
+  "output_tokens": 4320,
+  "output_tokens_details": {
+   "thinking_tokens": 2294
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 13951,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1482,
+    "cache_read_input_tokens": 21896,
+    "cache_creation_input_tokens": 1223,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1223
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap overflow in a picture buffer. glibc aborted on a corrupted heap block while the decoder was freeing pictures during a resolution change.\n\n**What happened**\n- The abort comes from `free()` inside `WelsDec::FreePicture` (`pic_queue.cpp:162`). `FreePicture` was called from `DestroyPicBuff`, `WelsRequestMem` and `SyncPictureResolutionExt` (`decoder.cpp:954`), which `AllocPicBuffOnNewSeqBegin` triggered when a new SPS arrived. glibc printed `double free or corruption (!prev)`.\n- The block being freed, `0x98dc8b8`, is the original allocation behind `pPic->pMv[0]` (`0x98dc8c0`). The decoder's aligned allocator stores the original malloc pointer just before the aligned one.\n- That block is a 0xe0-byte chunk. The size field of the next chunk, at `0x98dc994`, is 0, but the neighbouring chunks have 0xe1 there. The overflow zeroed that header, so glibc's check on the next chunk's \"previous in use\" bit failed. Zeros are what a motion-vector buffer would hold, so I think the overrun came from a write to that buffer.\n- The picture being freed is inconsistent. `iWidthInPixel=16` and `iHeightInPixel=48` give 1\u00d73 = 3 macroblocks, but `iMbNum=4`. The buffer was sized for fewer macroblocks than the decoder later wrote to.\n- Because of that mismatch, I think the per-picture arrays (`pMv`, `pRefIndex`, `pMbType` and the like) were allocated from different dimensions than the ones the decode path later used.\n\nI couldn't confirm this from source. The source files aren't on the machine, and I didn't find the exact write that overran the buffer. The macroblock-count mismatch and the zeroed neighbouring header are what point to it.\n\nRoot cause: a heap buffer overflow in the per-picture motion data (`pMv`/`pRefIndex`). That data is sized from the picture's macroblock dimensions, but the decoder wrote more entries than were allocated. It then zeroed the next heap chunk's header, and glibc aborted when `FreePicture` freed the block during the resolution change.\n\nFix here: `codec/decoder/core/src/pic_queue.cpp`, in the picture allocation (`AllocPicture`, the code that sets `iMbNum` and allocates `pMv`/`pRefIndex`/`pMbType`) and the `FreePicture` call at line 162. Compute `iMbNum` and every per-MB array size from the same validated width and height. Also check that the decoder's MB-count bound, when it writes MV and ref data in the decode path, matches what was allocated.",
+ "error": null
+}

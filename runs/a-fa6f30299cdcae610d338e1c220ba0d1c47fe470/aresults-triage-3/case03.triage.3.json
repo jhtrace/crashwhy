@@ -1,0 +1,64 @@
+{
+ "case": "case03",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 24.8,
+ "tool_calls": 9,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "close_gdb_session"
+ ],
+ "commands": [
+  "bt 20",
+  "frame 9",
+  "info source",
+  "x/40wx 0x08fadea0-16",
+  "frame 7",
+  "p *thread_context"
+ ],
+ "turns": 10,
+ "cost_usd": 0.0780456,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 10194,
+  "cache_read_input_tokens": 104176,
+  "output_tokens": 2682,
+  "output_tokens_details": {
+   "thinking_tokens": 740
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 10194,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 910,
+    "cache_read_input_tokens": 18567,
+    "cache_creation_input_tokens": 795,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 795
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is glibc aborting on heap corruption (SIGABRT, \"double free or corruption (!prev)\"). It happened while `free()` was releasing `tmp` in `destroy_thread_context`, which `blosc2_getitem` calls through `free_thread_context`. The path was `LLVMFuzzerTestOneInput`, then `blosc2_schunk_decompress_chunk`, `frame_decompress_chunk`, `frame_get_lazychunk`, `get_coffset` (frame.c:1716), and `blosc2_getitem`.\n\nThe evidence is in the thread context at 0x8fad300:\n- `tmp_blocksize` is 0x40000020 (about 1 GiB). It comes from the untrusted chunk header.\n- `tmp` is a tiny heap block of 0xc8 bytes, so the allocation size wrapped around.\n- `tmp2`, `tmp3` and `tmp4` are 0x48fadecc, 0x88fadef8 and 0xc8fadf24. Each is `tmp` plus a multiple of the huge blocksize, wrapped modulo 2^32. They don't point at valid memory.\n- This is a 32-bit build (lib32 libc), where `size_t` is 32 bits, so the size multiplication overflows.\n- The block that was freed has a smashed chunk header and is filled with 0x20 bytes. The wild `tmp*` pointers let later code write far outside the small block, which corrupted the heap.\n\nI didn't have the source files, so I didn't read the allocation code itself. The overflow is inferred from the pointer arithmetic and the sizes above.\n\nRoot cause: In `blosc2_getitem`, the thread-context setup (`init_thread_context`/`create_thread_context`, blosc2.c) takes `blocksize` from the chunk header without checking it. It then computes the `tmp` allocation size as roughly `blocksize*N + ebsize` and carves `tmp2`, `tmp3` and `tmp4` out of it. With a crafted `blocksize` of 0x40000020, that arithmetic overflows 32-bit `size_t`. The result is a tiny allocation with out-of-range sub-pointers, which corrupts the heap and aborts in `free`.\n\nFix here: Validate `blocksize` in blosc2.c, in the thread-context creation used by `blosc2_getitem` (where `tmp` is allocated, before `free_thread_context` at blosc2.c:2576), and in the header parsing. Reject any `blocksize` over `BLOSC_MAX_BLOCKSIZE` or inconsistent with `nbytes`. Do the size computation with overflow checks, and fail if `blocksize*N + ebsize` overflows.",
+ "error": null
+}

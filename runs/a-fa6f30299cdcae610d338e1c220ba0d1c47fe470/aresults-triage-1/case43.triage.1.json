@@ -1,0 +1,65 @@
+{
+ "case": "case43",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 21.9,
+ "tool_calls": 9,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 5",
+  "info locals",
+  "x/30i 0x4b3870",
+  "info symbol 0x4ab5f8f",
+  "info registers r12 r15 rbx rbp",
+  "x/12gx 0x4ab5f8f-0x20",
+  "disassemble /s LLVMFuzzerTestOneInput"
+ ],
+ "turns": 10,
+ "cost_usd": 0.15852270000000002,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 31521,
+  "cache_read_input_tokens": 102567,
+  "output_tokens": 2215,
+  "output_tokens_details": {
+   "thinking_tokens": 619
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 31521,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1108,
+    "cache_read_input_tokens": 18250,
+    "cache_creation_input_tokens": 22436,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 22436
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a bug in the fuzzer harness, not in lz4. `LLVMFuzzerTestOneInput` frees a pointer that is 0xffff bytes into a heap block, so glibc aborts with \"free(): invalid pointer\".\n\n- **Abort site:** SIGABRT comes from glibc's `free()` (`free(): invalid pointer`), called at `round_trip_fuzzer.c:111`. The return address is 0x4b38c9, which follows `call free` at 0x4b38c4.\n- **Bad argument:** that call passes `r12` = 0x4ab5f8f. The function sets it at +165 with `lea r12,[rbx+0xffff]`, where `rbx` is the result of `malloc(LZ4_compressBound(n) + 0xffff)` (the `dstPlusLargePrefix` buffer). So `r12` is the `dst` pointer, offset 65535 bytes into that block. The real block base, 0x4aa4dc0, is saved at `[rbp-0x48]`.\n- **Not heap corruption:** the bytes at 0x4ab5f8f\u22128 are zeros, which is just the interior of a live buffer. Nothing overran it, and no lz4 call corrupted it. glibc found a fake chunk header (size 0) at that interior address.\n- **lz4 calls:** `LZ4_compress_default`, `LZ4_decompress_safe`, `LZ4_decompress_safe_partial` and `LZ4_decompress_safe_partial_usingDict` all returned results the harness accepted. Every round-trip check passed, and execution reached the cleanup code at the end.\n\nRoot cause: the harness frees `dst` (`dstPlusLargePrefix + largeSize`, an interior pointer) instead of the pointer `malloc` returned, so glibc aborts with \"free(): invalid pointer\". It is not an lz4 defect.\n\nFix here: `round_trip_fuzzer.c:111`. Change `free(dst)` to `free(dstPlusLargePrefix)`, the original `malloc` result (line 25).",
+ "error": null
+}

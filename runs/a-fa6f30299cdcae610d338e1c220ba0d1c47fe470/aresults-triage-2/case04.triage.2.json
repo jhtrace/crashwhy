@@ -1,0 +1,87 @@
+{
+ "case": "case04",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 74.4,
+ "tool_calls": 20,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 6",
+  "list fuzz_util.c:30,70",
+  "info locals",
+  "x/24gx 0x3daa9880",
+  "disassemble LLVMFuzzerTestOneInput",
+  "x/40gx 0x3daa9930",
+  "disassemble canonicalise",
+  "disassemble gb_get_null_terminated",
+  "disassemble parse_hex",
+  "x/8gx 0x10883b0",
+  "disassemble get_null_terminated",
+  "disassemble gb_cleanup",
+  "x/60gx &pointer_arr",
+  "x/2gx $rbp-0x30",
+  "info registers rbx r12 r14 r15 rbp",
+  "x/14gx 0x3daa9820",
+  "x/12gx 0x3daa9a60",
+  "disassemble hash_questions"
+ ],
+ "turns": 21,
+ "cost_usd": 0.3579621,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 59074,
+  "cache_read_input_tokens": 349541,
+  "output_tokens": 8666,
+  "output_tokens_details": {
+   "thinking_tokens": 5601
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 59074,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1077,
+    "cache_read_input_tokens": 50435,
+    "cache_creation_input_tokens": 17805,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 17805
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap overflow caused by the harness (`fuzz_util.c`), not by the dnsmasq code. glibc aborted in `free()` with \"invalid next size (fast)\" on `0x3daa98a0`, when `gb_cleanup` ran at `fuzz_util.c:63`. The corruption happened earlier, inside the call to `hash_questions` at `fuzz_util.c`.\n\n- **Why the buffer is too small.** `gb_cleanup` frees the 60 strings that `gb_get_null_terminated` handed out. Each is a `malloc(0x4c)` block, which is 75 characters plus a NUL. The corrupted block is the last one, `0x3daa98a0`. In `LLVMFuzzerTestOneInput` that pointer is held in `r14`, and it is the second name the harness pulled from the input.\n- **How it gets overwritten.** The harness calls `hash_questions(data, size, r14)`, so that 76-byte block is the `name` buffer argument. `hash_questions` passes it to `extract_name(..., name, ...)`, which decodes the DNS name into it. It then lowercases the buffer in place at `+0x1c0..`.\n- **What the dump shows.** The block and everything after it are filled with `0x20` bytes. A `.` appears every 33 bytes, which is a wire-format name made of 32-byte labels, decoded to text. The block's NUL terminator at offset `0x4b` and the next chunk's size field at `0x58` are both overwritten with `0x20`. The overrun runs for at least 0x1c0 bytes, which is why glibc rejects the next size.\n- **What is not at fault.** `get_null_terminated` copies exactly 0x4b bytes plus a NUL, so it is safe. `canonicalise` allocates `strlen+1`, so it is safe too. The first string, `0x3daa9840`, was already freed normally.\n\nRoot cause: the harness gives `hash_questions()` a 76-byte `gb_get_null_terminated` buffer as its `name` argument. That function decodes the packet's name into it (`extract_name`) and lowercases it in place, and the decoded name can be up to `MAXDNAME` (1025) bytes. A question name with long labels therefore overruns the block, trashes the next chunk's header, and `free()` aborts in `gb_cleanup`.\n\nFix here: `fuzz_util.c`, in `LLVMFuzzerTestOneInput` at the `hash_questions(data, size, name)` call. Pass a dedicated buffer of at least `MAXDNAME` (1025) bytes, such as a `char name[MAXDNAME]` or a `malloc(MAXDNAME)` block, instead of the 76-byte string. dnsmasq's real callers use `daemon->namebuff` for this, which is `MAXDNAME` bytes. `rrfilter` and `is_name_synthetic` may need the same treatment if they take a name buffer. Optionally, document `hash_questions`'s `MAXDNAME` requirement for `name` in the dnsmasq header.",
+ "error": null
+}

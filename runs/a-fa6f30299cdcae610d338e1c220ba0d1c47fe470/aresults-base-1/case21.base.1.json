@@ -1,0 +1,85 @@
+{
+ "case": "case21",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 59.4,
+ "tool_calls": 20,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case21/sysroot",
+  "core-file /tmp/acases/case21/core",
+  "x/8gx 0x3c281640",
+  "frame 13",
+  "info source",
+  "x/12gx 0x3c281240",
+  "x/8gx 0x3c280300",
+  "x/40gx 0x3c281420",
+  "info symbol 0x5cd6d8",
+  "x/4gx 0x3c281680",
+  "x/4gx 0x3c2816e0",
+  "x/4gx 0x3c2819a0",
+  "x/4gx 0x3c280340",
+  "info symbol 0x5c6ae0",
+  "info symbol 0x5c6d00",
+  "x/24gx 0x3c281560"
+ ],
+ "turns": 21,
+ "cost_usd": 0.16261630000000002,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 19907,
+  "cache_read_input_tokens": 225663,
+  "output_tokens": 6037,
+  "output_tokens_details": {
+   "thinking_tokens": 3223
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 19907,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1364,
+    "cache_read_input_tokens": 28306,
+    "cache_creation_input_tokens": 768,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 768
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a double free of a `list_property<unsigned int, float>` object, found when `ply_parser::parse` tears down its `elements_` vector. I couldn't pin down which earlier code released the object first, because the PCL sources aren't on this machine.\n\n**What the core shows**\n- The program died with SIGABRT, raised by glibc's `free()` heap-corruption check. The libc frames have no symbols, but the abort comes straight out of `free` and the faulting call is in `__shared_weak_count::__release_shared`.\n- The stack at the crash is:\n  - `ply_parser::parse` at `ply_parser.cpp:532` is destroying its `std::vector<shared_ptr<element>>`.\n  - That destroys an `element` (`ply_parser.h:363`), which destroys its `vector<shared_ptr<property>>`.\n  - That drops the last reference on a `shared_ptr<property>` whose control block is a `__shared_ptr_pointer<list_property<unsigned int, float>*, \u2026>`. This is the plain `shared_ptr(new list_property\u2026)` constructor, not `make_shared`.\n- The property object at `0x3c281430` is already in the glibc tcache. Its first two words are 0 and the tcache key `0x3c280010`, so it had been freed before this destructor ran.\n- The control block at `0x3c281650` is intact, and its refcount went from 0 to -1, as expected for a last release. So the shared_ptr bookkeeping looks consistent, and the property memory was freed from somewhere else.\n- The `std::function` callbacks inside that property point at `PLYReader::listPropertyDefinitionCallback<unsigned int, float>`'s lambdas, and they hold `PLYReader*` (`0x7ffc5025ead0`). The input declared a `list uint float` property.\n- The element's other three properties were already destroyed cleanly, and their chunks are free.\n\n**Root cause:** A `list_property<uint, float>` was freed twice on this input's path through `ply_parser`, apparently because two owners held the same raw pointer, so `~element` freed memory that was already gone. That is a guess from the heap state, not something I confirmed in the source.\n\n**Fix here:** `pcl/io/src/ply/ply_parser.cpp` (the property-definition handling that builds the `list_property` and the `shared_ptr<property>` held in `element::properties`) and `PLYReader::listPropertyDefinitionCallback` in `pcl/io/src/ply_io.cpp`. Make sure each property object has exactly one owning `shared_ptr` and no second owner or delete. Prefer `make_shared` and copying the `shared_ptr`, never re-wrapping a raw pointer.",
+ "error": null
+}

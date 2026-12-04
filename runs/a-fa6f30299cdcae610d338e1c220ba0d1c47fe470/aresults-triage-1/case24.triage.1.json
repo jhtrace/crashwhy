@@ -1,0 +1,61 @@
+{
+ "case": "case24",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 19.6,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 5",
+  "info source",
+  "x/12gx 0x39bf7fb0-16",
+  "x/16gx 0x39bfdfd0-0x40",
+  "disassemble /s 0x8d6a00,0x8d6aa0"
+ ],
+ "turns": 8,
+ "cost_usd": 0.0770421,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 12096,
+  "cache_read_input_tokens": 70841,
+  "output_tokens": 2155,
+  "output_tokens_details": {
+   "thinking_tokens": 619
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 12096,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1339,
+    "cache_read_input_tokens": 17527,
+    "cache_creation_input_tokens": 3734,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3734
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow in `KCompressionDevice::seek()`. The `read()` there is larger than the buffer it reads into. I read this from the disassembly, because the source file isn't on this machine, so I haven't compared it with the original source.\n\n- **Where it aborted:** `free()` aborted with \"invalid next size\". The call chain was `KTar::openArchive`, then `KCompressionDevice::seek` (`kcompressiondevice.cpp:252`), then the destructor of a temporary `QByteArray`.\n- **The overrun:** the freed block is a 0x6000-byte buffer, and its chunk is 0x6030 bytes. The chunk after it, and the data around it, is filled with tar header text (`\"./P sssss\u2026\"`, `\"susstarss\u2026\"`). That means far more than 0x6000 bytes were written into it. The overrun data came from the archive input.\n- **The bug, from the disassembly at lines 245\u2013250:**\n  1. The code stores `bytesToRead` (in r12) at `[rbp-0x28]`.\n  2. It builds the scratch buffer as `QByteArray(*qMin(bytesToRead, 0x6000), 0)`. That caps the buffer at 0x6000 bytes.\n  3. It then calls `read(buf.data(), bytesToRead)`, using the uncapped value from `[rbp-0x28]` and not the capped one.\n  4. When the seek distance is over 0x6000, `read()` writes the full distance into a 0x6000-byte buffer.\n  5. The `rbp-0x28`/`rbp-0x30` stack slots also hold the `qMin` arguments, which fits this reading.\n- **Check the result:** the code compares `read()`'s return value with `bytesToRead`, so it never notices the overrun.\n\nRoot cause: `KCompressionDevice::seek()` allocates a skip buffer capped at `qMin(bytesToRead, 0x6000)` bytes. It then reads the full, uncapped `bytesToRead` into it, so any seek of more than 0x6000 bytes (here from a crafted tar archive) overflows the heap block and corrupts the next chunk.\n\nFix here: `src/kcompressiondevice.cpp` around lines 245\u2013252, in `KCompressionDevice::seek()`. Compute `const qint64 chunk = qMin(bytesToRead, (qint64)0x6000)`, size the buffer with it, and read in a loop of at most `chunk` bytes per call until the requested distance is consumed. Don't pass the full `bytesToRead` to a single `read()`.",
+ "error": null
+}

@@ -1,0 +1,67 @@
+{
+ "case": "case34",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 21.9,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "list 615,650",
+  "info locals",
+  "x/12i 0x4c2738-40",
+  "p *stream",
+  "p *frame",
+  "p &((h2o_http2_stream_t*)0)->req._write_req_chunk.cb",
+  "info registers r14 r13"
+ ],
+ "turns": 11,
+ "cost_usd": 0.0708801,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 11015,
+  "cache_read_input_tokens": 89721,
+  "output_tokens": 1782,
+  "output_tokens_details": {
+   "thinking_tokens": 118
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 11015,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 693,
+    "cache_read_input_tokens": 19663,
+    "cache_creation_input_tokens": 520,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 520
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a NULL function-pointer call in `handle_data_frame`. The triage's dlclose explanation is wrong: no library was unloaded.\n\n**What happened**\n- Frame #1 is `handle_data_frame` at `connection.c:636`. The faulting instruction is `call [r14+0x360]`, and `r14` is the stream (`0x2850fbf0`).\n- Offset `0x360` is `stream->req._write_req_chunk.cb`, and in the dump that field is `0x0`.\n- The stream is in `H2O_HTTP2_STREAM_STATE_RECV_BODY`. It is a POST to `/proxy/`, with `num_reprocessed = 1`, `_req_body.streamed_body_size = 4`, and `request_blocked_by_server = 1`.\n- A DATA frame arrived (length 4, stream 13) after the request had been reprocessed. This looks like a `/reproxy-test/` request that was reproxied to `/proxy/`.\n- The streaming-body callback was never installed for the reprocessed request, or was reset to NULL. `handle_data_frame` calls it unconditionally for streamed request bodies.\n- I couldn't read the source in the dump, because `connection.c` isn't available. The reprocess explanation comes from the stream state, not from the code.\n\nRoot cause: `handle_data_frame` (`lib/http2/connection.c:636`) calls `stream->req._write_req_chunk.cb` without a NULL check. This stream was reprocessed (reproxy), and reprocessing left the callback NULL while the stream was still in RECV_BODY and receiving DATA frames.\nFix here: In `lib/http2/connection.c`, in `handle_data_frame` around line 636, check that `stream->req._write_req_chunk.cb` is non-NULL before calling it. Also make the reprocess and delegate path keep or re-establish the request-body streaming callback, or close the stream with an error. That path is in `lib/core/request.c`, in `h2o_reprocess_request` and `h2o_replace_request_deferred`.",
+ "error": null
+}

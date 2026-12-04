@@ -1,0 +1,94 @@
+{
+ "case": "case15",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 72.0,
+ "tool_calls": 25,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case15/sysroot",
+  "core-file /tmp/acases/case15/core",
+  "frame 9",
+  "x/12i 0x4b4a67-40",
+  "find /s 0x00007fda1b000000, +0x600000, \"free()\"",
+  "info frame",
+  "p *(struct _IO_FILE*)sudoersin",
+  "info source",
+  "x/30i 0x4bcdc0",
+  "x/8gx 0x2a87c110-16",
+  "x/8gx 0x2a87e110-16",
+  "x/s *(char**)(&__libc_argv)",
+  "x/4gx (long)sudoersin-16",
+  "info symbol 0x4b8c90",
+  "x/60i 0x4bce37",
+  "x/4gx 0x2a896000-16",
+  "info proc mappings",
+  "disassemble init_lexer",
+  "p idepth",
+  "disassemble pop_include"
+ ],
+ "turns": 26,
+ "cost_usd": 0.255946,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 37332,
+  "cache_read_input_tokens": 283180,
+  "output_tokens": 7824,
+  "output_tokens_details": {
+   "thinking_tokens": 4449
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 37332,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1219,
+    "cache_read_input_tokens": 38890,
+    "cache_creation_input_tokens": 7609,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 7609
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a double free of the stdio buffer. `fclose(sudoersin)` at `fuzz_sudoers.c:59` frees a buffer that was already freed. I didn't find which earlier call freed it.\n\n**What the core shows**\n- The process died with SIGABRT inside glibc 2.23. The stack is `abort` \u2190 `free` \u2190 `_IO_setb` \u2190 `_IO_file_close_it` \u2190 `fclose` \u2190 `LLVMFuzzerTestOneInput` (`fuzz_sudoers.c:59`, `fclose(sudoersin)`).\n- `sudoersin` is an intact FILE. Its flags are `0xfbad2418` and `_fileno` is -2, which means a memory-backed stream from `fmemopen`.\n- The FILE's buffer starts at `0x2a87c110`, and that buffer still holds the fuzz input text. The 8-byte size field just before it reads `0x19f01`. That is not the size of an 8 KB buffer chunk. A chunk starting at `0x2a87c100` with that size ends at `0x2a896000`, which is the end of the heap mapping.\n- So this chunk has already been freed and merged into the heap's top chunk. The second `free` on it is glibc's \"double free or corruption (top)\" check. I inferred that message from the heap layout. The abort text itself isn't in the core.\n- `idepth` is 0 at the crash. The `#include` stack was already unwound.\n\n**Where the first free probably came from**\n- The `fclose()` calls in the sudo lexer are `pop_include` (`0x4cc355`) and `init_lexer` (`0x4cd5b6`). Both close the current or stacked input file.\n- `fuzz_sudoers.c` runs `init_parser(NULL, 0, 1)` right before its own `fclose(sudoersin)`. That is the `init_lexer` / `pop_include` unwinding path.\n- Either that path or the lexer's end-of-input handling probably closed the top-level `sudoersin` FILE or its buffer once already. The fuzz harness then closes it again.\n- I couldn't confirm which one. The heap pages weren't dumped in the core, there is no source for the lexer, and I didn't trace the first `free`.\n\nRoot cause: The stream behind `sudoersin` is released twice. The sudo lexer/parser teardown (`pop_include`/`init_lexer` in the `init_parser` reset) probably frees the FILE or its buffer first. The harness then calls `fclose(sudoersin)` at `fuzz_sudoers.c:59`, and glibc aborts on the second free of the buffer.\n\nFix here: Give the top-level input file a single owner. Either the lexer cleanup (`pop_include`/`init_lexer` in `lex.l`) must not close the top-level stream and must clear `sudoersin` if it does, or the harness at `fuzz_sudoers.c:59` must skip its `fclose`. Confirm which one closes it first by breaking on `fclose` for that FILE.",
+ "error": null
+}

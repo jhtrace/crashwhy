@@ -1,0 +1,96 @@
+{
+ "case": "case19",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 59.2,
+ "tool_calls": 26,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case19/sysroot",
+  "core-file /tmp/acases/case19/core",
+  "frame 5",
+  "x/12i $pc-40",
+  "info locals",
+  "info registers r13 r15 rbx",
+  "x/12gx $r15-16",
+  "x/4dw $r13+0xb8",
+  "x/8gx 0x318163d0-16",
+  "info symbol 0x4ccac9",
+  "x/60i cil_binary_create_allocated_pdb+330",
+  "x/6gx 0x318164c0",
+  "x/s *(char**)($rsp+0)",
+  "frame 4",
+  "shell ls /src/selinux/libsepol/cil/src/cil_binary.c /tmp/acases/case19; find /tmp/acases/case19 -name 'cil_binary.c'",
+  "info functions perm_to_policydb|cil_class_to_policydb|__cil_perm",
+  "info line cil_binary.c:5045",
+  "info functions cil_binary|cil_class|cil_perm|cil_common",
+  "info functions perm",
+  "info functions _to_policydb",
+  "disassemble /s cil_classorder_to_policydb"
+ ],
+ "turns": 27,
+ "cost_usd": 0.2631812,
+ "usage": {
+  "input_tokens": 36,
+  "cache_creation_input_tokens": 40747,
+  "cache_read_input_tokens": 365612,
+  "output_tokens": 6356,
+  "output_tokens_details": {
+   "thinking_tokens": 2677
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 40747,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1588,
+    "cache_read_input_tokens": 36540,
+    "cache_creation_input_tokens": 13374,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 13374
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow in libsepol's CIL binary generation. `free()` aborted because the heap metadata had already been overwritten.\n\n**Evidence**\n- The backtrace is `abort` \u2190 `free` \u2190 `cil_binary_create_allocated_pdb` (`cil_binary.c:5045`) \u2190 `cil_binary_create` \u2190 `cil_build_policydb`. The abort happens in the cleanup loop that frees `perm_value_to_cil[i]` for each class. It dies on the first call, `i=1`.\n- The chunk being freed is `0x318163d0`, with size field `0x111`. That is a 264-byte allocation, which is 33 pointers, or `(PERMS_PER_CLASS + 1) * 8`.\n- The array stored in that chunk is longer than 33 entries. It is full of valid `char*` values, and they continue past the chunk's end. At `0x318164d0`, where the next chunk's size field should be, there is a pointer (`0x318107b0`). So the next chunk's header was overwritten, and `free()` aborted on the corrupted metadata.\n- The disassembly of `cil_classorder_to_policydb` (`cil_binary.c:~337-357`) shows how the overflow happens:\n  - For a class that uses a `common`, it first adds the common's permission count to `cladatum->permissions.nprim`.\n  - It then stores each class permission at `perm_value_to_cil[class][++nprim]`, so the index starts after the common's permissions.\n  - The row is a fixed 33-slot array. A class with `common perms + own perms > 32` writes past the end.\n\n**Why the input gets this far:** the input is a CIL policy with a class whose own permissions plus its `common` permissions exceed 32. Nothing checks that combined total before binary generation.\n\nI didn't have the source files, so the 33-slot allocation size comes from the heap chunk size and not from reading the `malloc` call.\n\nRoot cause: `cil_classorder_to_policydb` fills a fixed 33-entry `perm_value_to_cil[class]` array (`PERMS_PER_CLASS + 1`). It indexes that array by the permission value, which includes the common's permissions. A class whose own permissions plus its common's permissions exceed 32 therefore writes past the end of the array and corrupts the next heap chunk. `free()` in the cleanup loop at `cil_binary.c:5045` then aborts.\n\nFix here: `libsepol/cil/src/cil_resolve_ast.c`, in `cil_resolve_classcommon`. Reject a class when its own `num_perms` plus the common's `num_perms` is greater than `CIL_PERMS_PER_CLASS` (32), and return an error. As a second safeguard, bounds-check the index in `cil_classorder_to_policydb` (`cil_binary.c:~337-357`) before writing `perm_value_to_cil[class][value]`.",
+ "error": null
+}

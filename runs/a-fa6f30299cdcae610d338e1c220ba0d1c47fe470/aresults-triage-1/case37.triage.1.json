@@ -1,0 +1,71 @@
+{
+ "case": "case37",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 35.8,
+ "tool_calls": 12,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 4",
+  "info locals",
+  "x/24bx 0x1df9c670",
+  "x/24bx 0x7f810f5d2138",
+  "frame 5",
+  "info locals",
+  "x/64bx 0x1df9c640",
+  "p *xd",
+  "x/40gx 0x1df9c440",
+  "x/12i 0x4f64e4-30"
+ ],
+ "turns": 13,
+ "cost_usd": 0.13223780000000002,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 20215,
+  "cache_read_input_tokens": 111858,
+  "output_tokens": 4016,
+  "output_tokens_details": {
+   "thinking_tokens": 1774
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 20215,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1775,
+    "cache_read_input_tokens": 27168,
+    "cache_creation_input_tokens": 2212,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2212
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is an assertion failure in `get_txb_ctx` (`txb_common.h:373`, `sign <= 2`). The above-context buffer it reads looks like freed heap memory, so this is a use-after-free of the above entropy context. I read that from the heap layout and didn't trace the free itself.\n\n**What the core shows**\n- Thread 1 aborts in `get_txb_ctx`, called from `av1_read_coeffs_txb_facade` (`decodetxb.c:342`). It was reached through `decode_partition`, `parse_tile_row_mt` and `row_mt_worker_hook`, so this is the row-multithreaded decode path.\n- The DC-sign context comes from `a[k] >> 3`, where `a[k]` is an above-context byte. That index can only be 0 to 2 when the byte holds a valid `cul_level | dc_sign << 3` value. Here `k=4`, and `a[4]` is `0xff`, which gives an index of 31.\n- The plane-0 above context `xd->plane[0].above_entropy_context = 0x1df9c670` doesn't look like a coefficient context. Its bytes are `00 00 00 00 ff 00 00 00` repeating every 8 bytes.\n- That heap region has glibc chunk headers (`0x81`) and tcache-style next and key pointers (`0x1df9c5e0`, `0x1df9c660`) inside the range the three planes' above contexts use (`0x1df9c570`, `0x1df9c5f0`, `0x1df9c670`). Those are the marks of freed memory that something else has since written to.\n- The left context is clean (all zero). The tile bounds are `mi_col_end = 88` and the frame is 352x289, so the dimensions look plausible.\n\n**Root cause:** the above entropy-context buffers (`above_context` / `above_entropy_context`) were freed or reallocated while a tile-parse worker still held pointers to them in `xd->plane[].above_entropy_context`. The `0xff` bytes the worker read are heap-allocator data and `0xff` writes from another owner, not valid contexts. The assertion fired because of that stale data.\n\nFrame-size or tile-configuration changes that reallocate the context buffers are the likely trigger. The core doesn't show which path freed them.\n\nRoot cause: In the row-MT decoder, the above entropy-context memory (`xd->plane[].above_entropy_context`) is stale or freed heap memory when a worker uses it, so `get_txb_ctx` reads garbage (`0xff`) and the `sign <= 2` assert fails.\n\nFix here: Fix the lifetime of the above-context buffers. Allocate and size them in `av1_alloc_above_context_buffers` (or the equivalent in `av1/common`/`decodeframe.c`) for the current `mi_cols`. Don't free or realloc them while `parse_tile_row_mt` / `row_mt_worker_hook` workers are active (`decodeframe.c:3143` and `:3216`). Re-point each worker's `xd` at the live buffers when a tile starts, in `av1_zero_above_context` / tile init. Also validate untrusted input so that `get_txb_ctx` can't see an out-of-range context value.",
+ "error": null
+}

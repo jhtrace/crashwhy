@@ -1,0 +1,73 @@
+{
+ "case": "case37",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 39.1,
+ "tool_calls": 13,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 4",
+  "info locals",
+  "x/20bx a",
+  "x/20bx l",
+  "frame 5",
+  "info locals",
+  "x/64bx a-32",
+  "p *xd",
+  "x/160bx 0x1df9c470",
+  "x/48bx 0x1df9c670",
+  "p *xd->mi[0]"
+ ],
+ "turns": 14,
+ "cost_usd": 0.1392915,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 20776,
+  "cache_read_input_tokens": 111455,
+  "output_tokens": 4501,
+  "output_tokens_details": {
+   "thinking_tokens": 2175
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 20776,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2021,
+    "cache_read_input_tokens": 26784,
+    "cache_creation_input_tokens": 3160,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3160
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The decoder aborted on an assertion in `get_txb_ctx` (`txb_common.h:373`, `sign <= 2`). It read a corrupt above-entropy-context byte. I couldn't see the source or tell which write put the bad bytes there, so the last step below is inferred.\n\n**What the dump shows**\n- Thread 1 hit `assert(sign <= 2)` in the DC-sign context loop. The call path is `parse_tile_row_mt` \u2192 `decode_partition` \u2192 `decode_token_recon_block` \u2192 `av1_read_coeffs_txb_facade` \u2192 `get_txb_ctx`. `row_mt_worker_hook` calls `parse_tile_row_mt`, so this is the row-multithreaded decode path.\n- The block is a 128x128 luma block at mi_row 0, mi_col 0, with a 64-wide transform (`txb_w_unit = 16`). The assert fired at `k = 4`.\n- The luma above-context array is `above_entropy_context = 0x1df9c670`. Its bytes are `00 00 00 00 ff 00 00 00 | 00 00 00 00 ff 00 00 00 ...`, so index 4 and index 12 hold 0xff. Each entry packs the coefficient level in the low 3 bits and the DC sign in the bits above. A byte of 0xff decodes to a DC sign of 31, which trips the assert.\n- That array should be all zeros at the top-left of a tile, where there is no above neighbour. The same 0xff-every-8-bytes pattern runs through the neighbouring above-txfm, partition and chroma context arrays. It also covers bytes that are not context data, and a pointer sits in the middle of the txfm array. So the context buffers were never cleared for this tile and still hold old heap contents.\n- The left context at `0x7f810f5d2138` is all zeros and is fine.\n\n**Why it fails**\nThe above-context buffers were not zeroed before this tile was parsed on the row-MT path. The `av1_zero_above_context` step was skipped, or it covered too small a range.\n\nRoot cause: In the row-MT tile parse path, the above entropy context buffers (`xd->above_entropy_context`, plus the txfm and partition contexts) hold stale non-zero heap data when the tile's first row is parsed. The luma above-context bytes at index 4 and 12 are 0xff. That makes `get_txb_ctx` compute a DC sign above 2 and fail `assert(sign <= 2)`. Zeroing at tile start is missing or too narrow in the row-MT parse path, and the 128x128 block with a 64-wide transform exposes it.\n\nFix here: `av1/decoder/decodeframe.c`, in the row-MT path (`parse_tile_row_mt` / `row_mt_worker_hook`, ~lines 3143\u20133253). Call `av1_zero_above_context()` for the tile's full column range, for all planes, before the first superblock row is parsed. Also confirm that the above-context buffers allocated in `av1_alloc_above_context_buffers` are zero-initialised and cover the aligned `mi_cols`. As a separate check, validate that entropy context bytes read from the above array are in range before they feed `get_txb_ctx` (`av1/common/txb_common.h:373`).",
+ "error": null
+}

@@ -1,0 +1,63 @@
+{
+ "case": "case09",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 21.3,
+ "tool_calls": 8,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 5",
+  "info source",
+  "p *blob",
+  "x/24gx (char*)blob-16",
+  "x/12gx 0x123fa310",
+  "x/6i $pc-0x20"
+ ],
+ "turns": 9,
+ "cost_usd": 0.0639708,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 8511,
+  "cache_read_input_tokens": 83888,
+  "output_tokens": 2151,
+  "output_tokens_details": {
+   "thinking_tokens": 706
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8511,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1240,
+    "cache_read_input_tokens": 16774,
+    "cache_creation_input_tokens": 903,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 903
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Status: the abort comes from glibc's heap check during `free`, so I looked at the heap chunk around the blob's data buffer. The source isn't on this machine, so I can't read the code that wrote the buffer.\n\nWhat the heap shows:\n- The blob header chunk at `0x123fa190` is intact.\n- `blob->data` is at `0x123fa320`, in a chunk with size field `0x21`. That is 24 usable bytes, and `blob->len` is 23, so the allocation itself fits.\n- The next chunk's size field at `0x123fa338` holds `0xdbfec129` where a valid size should be. The 4 bytes at `0x123fa334`\u2013`0x123fa337` are also non-zero data. Whatever filled `data` wrote 28 or more bytes into the 24-byte buffer and overwrote the next chunk's header.\n- glibc then reported \"free(): invalid next size (fast)\" when `pgp_finish` \u2192 `pgp_free_blobs` \u2192 `pgp_free_blob` (card-openpgp.c:1144) freed that buffer.\n\nI did not identify the function that did the over-long copy. I'm inferring it is the blob-reading code in `card-openpgp.c`, which has to fill `blob->data` from card data. The allocation size and the copy length appear to be taken from different values, or the copy length isn't checked against the allocated size or the available bytes.\n\nRoot cause: A heap buffer overflow in the OpenPGP driver's blob handling. `blob->data` is allocated as 24 bytes (`len` is 23), but more than 24 bytes were written into it from the fuzzed card response. That overwrote the next heap chunk's size field, and the corruption only surfaced at `free` in `pgp_free_blob`.\nFix here: `card-openpgp.c`, in the code that allocates and fills `blob->data` (the `pgp_read_blob` / `pgp_enumerate_blobs` path). Validate the TLV length against both the allocated size and the bytes actually received before the `memcpy`, and use the same checked length for the allocation, the copy and `blob->len`. The crash site, `pgp_free_blob` at line 1144, is only where the damage was detected.",
+ "error": null
+}

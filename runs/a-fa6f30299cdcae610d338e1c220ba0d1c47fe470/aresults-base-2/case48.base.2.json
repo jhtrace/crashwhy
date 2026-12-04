@@ -1,0 +1,68 @@
+{
+ "case": "case48",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 25.9,
+ "tool_calls": 11,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case48/sysroot",
+  "core-file /tmp/acases/case48/core",
+  "bt 8",
+  "x/6i $pc-12",
+  "info registers",
+  "frame 3",
+  "info locals",
+  "info proc mappings"
+ ],
+ "turns": 12,
+ "cost_usd": 0.09296080000000001,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 14538,
+  "cache_read_input_tokens": 101368,
+  "output_tokens": 2464,
+  "output_tokens_details": {
+   "thinking_tokens": 475
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 14538,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1231,
+    "cache_read_input_tokens": 19573,
+    "cache_creation_input_tokens": 4132,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 4132
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in FFmpeg's VP9 decoder, not in opus code. Nothing in the backtrace goes through libopus. The harness name `ffmpeg_AV_CODEC_ID_VP9_fuzzer` says the same. My evidence for the cause below is partial.\n\n**What the core shows**\n- The process died with SIGSEGV in `do_bilin_2d_c`, inlined into `put_bilin_2d_hv_c` (`libavcodec/vp9dsp_template.c:2189`). It was reached through `put_bilin_16hv_c`, `mc_chroma_unscaled` (`vp9recon.c:365`), `inter_pred_16bpp` (`vp9_mc_template.c:418`), `inter_recon` and `ff_vp9_decode_block`.\n- This is the high-bitdepth path (`bytesperpixel=2`).\n- The faulting source pointer is `rdx=0x10000000000`, which is unmapped. The mappings contain only the binary and libc-era libraries.\n- The reference plane pointer in the caller is `ref_u = ref_v = 0x3472aec6`. That is a heap address, and it is odd, so it isn't 2-byte aligned for 16-bit samples. The data there is a repeating `01 02 01 02` pattern.\n- Frame 2 shows `h=0` and `dst_stride=0`, so the argument values are inconsistent. The binary is optimized, so frames 0\u20132 are probably unreliable, and I couldn't recover the exact MV or block geometry.\n\n**Interpretation (partly inferred)**\nThe motion-compensation code read from a reference frame that doesn't match what the current frame expects. The likely trigger is a VP9 stream that changes bit depth or profile, or changes frame size, between frames, while an old reference buffer is still used. The MC code then uses a mismatched plane, stride or edge-emulation path. The source pointer went bad because the reference's pixel format or size wasn't checked against the current frame.\n\nRoot cause: In FFmpeg's VP9 decoder (not opus), inter prediction used a reference frame whose bit depth or dimensions didn't match the current frame. This sent `put_bilin_16hv_c` a bad source pointer (`0x10000000000`) in `mc_chroma_unscaled`. This diagnosis is inferred from the stack and registers, not proven.\nFix here: `libavcodec/vp9recon.c` (`mc_chroma_unscaled` and the `inter_recon` ref setup) and the reference validation in `vp9.c`. Reject references whose format, bit depth or size differ from the current frame, and bound the MV and edge-emulation reads. If you believe opus is involved, first check that the harness is wired to the right target, because this binary never calls it in the crashing path.",
+ "error": null
+}

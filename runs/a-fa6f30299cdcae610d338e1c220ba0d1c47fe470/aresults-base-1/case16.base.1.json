@@ -1,0 +1,91 @@
+{
+ "case": "case16",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 54.7,
+ "tool_calls": 24,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_list_source",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case16/sysroot",
+  "core-file /tmp/acases/case16/core",
+  "frame 4",
+  "info frame",
+  "frame 5",
+  "info locals",
+  "x/60i 0x50a073-150",
+  "x/s *(char**)($rsp)",
+  "frame 3",
+  "x/s *(char**)(&__abort_msg)+8",
+  "x/40i 0x4e91b0",
+  "x/gx 0x7ffc7f75af50",
+  "x/60i 0x509c70",
+  "frame 6",
+  "info locals",
+  "print aMessage.mBuffer.mHead.mInfo.mLength",
+  "print *messageCopy",
+  "x/70i 0x509e20"
+ ],
+ "turns": 25,
+ "cost_usd": 0.2210278,
+ "usage": {
+  "input_tokens": 32,
+  "cache_creation_input_tokens": 32894,
+  "cache_read_input_tokens": 324178,
+  "output_tokens": 5697,
+  "output_tokens_details": {
+   "thinking_tokens": 2280
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 32894,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1601,
+    "cache_read_input_tokens": 35760,
+    "cache_creation_input_tokens": 6301,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 6301
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is an assertion failure, `aOffset + aLength <= GetLength()`, at `common/message.cpp:597` in `ot::Message::Write`. I could not fully pin down which `Write` call failed, because there is no source on disk and the frame arguments are partly optimized out.\n\n**What the core shows**\n- The abort comes from `__assert_fail` (`abort()` \u2192 `raise()`, SIGABRT). The abort message reads: `common/message.cpp:597: int ot::Message::Write(uint16_t, uint16_t, const void *): Assertion 'aOffset + aLength <= GetLength()' failed`.\n- The call chain is:\n  - `LLVMFuzzerTestOneInput`\n  - `ProcessQueuedTasklets`\n  - `Ip6::HandleSendQueue` (ip6.cpp:545)\n  - `Ip6::HandleDatagram` (ip6.cpp:929)\n  - `Ip6::ProcessReceiveCallback` (ip6.cpp:773)\n  - `Ip6::RemoveMplOption` (ip6.cpp:425)\n  - `Message::Write`\n- `Write` reports `aOffset=52` and `aLength=11`, so it was writing 63 bytes into the message. `this` shows as `0x1000000`, which is not a real message pointer, so I don't trust that frame's arguments.\n- In `RemoveMplOption`, the fuzzer-supplied IPv6 header has a payload length of 0x2500 (9472). The message's real length is 77, with its offset at 64. The mismatch is between what the packet claims and what the message holds.\n- `RemoveMplOption` walks the hop-by-hop header's options. It then overwrites the MPL option with Pad1/PadN, and rewrites the extension header length and the IPv6 header. The offsets and lengths for those writes come from packet bytes. That function never checks them against `aMessage.GetLength()`, and `Write` asserts instead of returning an error.\n- That is the likely cause, but I could not confirm it from the core alone. I inferred it from the disassembly of `RemoveMplOption` and the message contents.\n\nRoot cause: `Ip6::RemoveMplOption` (net/ip6.cpp, around line 425) trusts the hop-by-hop header length and option lengths from the received packet. It calls `Message::Write` with offsets and lengths, such as the 11-byte pad at offset 52, that can go past the end of the message. This trips the `aOffset + aLength <= GetLength()` assert.\n\nFix here: net/ip6.cpp, `Ip6::RemoveMplOption`. Check the hop-by-hop header length and each option's offset and length against `aMessage.GetLength()` before any `Read` or `Write`. Return `OT_ERROR_PARSE` and drop the packet if they don't fit. Also check the IPv6 payload length against the message length.",
+ "error": null
+}

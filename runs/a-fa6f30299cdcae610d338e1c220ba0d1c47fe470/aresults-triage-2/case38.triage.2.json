@@ -1,0 +1,81 @@
+{
+ "case": "case38",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 32.0,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 5",
+  "info source",
+  "x/14i $pc-50",
+  "info line *0x52d9dd",
+  "x/8i 0x52d9d0",
+  "info scope Flow::~Flow",
+  "x/24xb 0x52d9c0",
+  "x/12i 0x52d9b0+0",
+  "x/gx 0x12db98c0+0x1b0",
+  "ptype/o Flow",
+  "p/x ((Flow*)0x12db98c0)->protocol",
+  "p ((Flow*)0x12db98c0)->ndpiDetectedProtocol",
+  "x/12i 0x52d9e2-0x60",
+  "p/x *(unsigned char(*)[88])&((Flow*)0x12db98c0)->protos",
+  "p ((Flow*)0x12db98c0)->protos.icmp"
+ ],
+ "turns": 18,
+ "cost_usd": 0.14007579999999997,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 21626,
+  "cache_read_input_tokens": 190078,
+  "output_tokens": 3452,
+  "output_tokens_details": {
+   "thinking_tokens": 898
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 21626,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 941,
+    "cache_read_input_tokens": 29949,
+    "cache_creation_input_tokens": 843,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 843
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Status: I've traced the abort to the `free()` at `Flow.cpp:437`. I can't see the source, so I'm reading the destructor's disassembly and the `Flow` object's memory to work out which member is being freed.\n\n**What the dump shows**\n- The abort is `free(): invalid pointer`. It comes from `Flow::~Flow` (`Flow.cpp:437`), called from `GenericHash::cleanup`, `NetworkInterface::cleanup` and the fuzzer's `LLVMFuzzerTestOneInput`.\n- The destructor loads the pointer from `this+0x1b0` (offset 432) and frees it. That offset is the start of the `Flow::protos` union. The value is `0x12dc1bfc`, which is not a heap pointer.\n- The flow's L4 protocol is 17 (UDP) and its nDPI `app_protocol` is 5 (DNS). The destructor reads the union as the DNS variant and frees `protos.dns.last_query`.\n- The union's bytes are `fc 1b dc 12 00\u2026`. That fits the ICMP variant: `cli2srv` has type 0xfc and code 0x1b, and `srv2cli` has type 0xdc and code 0x12. So the union was written as small integer fields, not pointers. Those bytes are what the DNS cleanup then frees.\n\nI couldn't see the code that wrote the ICMP-style bytes. My conclusion is therefore an inference from the disassembly and the union layout.\n\nRoot cause: `Flow::protos` is a union whose active member is chosen by different checks in different places. The destructor picks the DNS member from the nDPI protocol (DNS, `app_protocol` 5) on a UDP flow. The ICMP member (type/code bytes, not pointers) had been written into the same union. The destructor then calls `free()` on the integer bytes `0x12dc1bfc` as if they were `protos.dns.last_query`.\n\nFix here: In `Flow::~Flow` (`src/Flow.cpp` around line 437), only free the `protos.*` pointers that belong to the member that was actually initialised. Key that choice on the same L4 protocol and nDPI condition used when the union was set up, not on the nDPI protocol alone. In the code that writes `protos.icmp`, and in the DNS setup, make the two conditions agree. For example, only treat a flow as DNS when `protocol` is UDP or TCP, and zero the union when it is initialised.",
+ "error": null
+}

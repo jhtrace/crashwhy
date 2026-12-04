@@ -1,0 +1,90 @@
+{
+ "case": "case10",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 50.7,
+ "tool_calls": 22,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case10/sysroot",
+  "core-file /tmp/acases/case10/core",
+  "bt 25",
+  "frame 9",
+  "list 420,450",
+  "info locals",
+  "p *mat_cur.u",
+  "x/12gx 0x5631dac53500",
+  "p img",
+  "p *this",
+  "p *(cv::Mat*)0x7ffe81c0c730",
+  "x/8gx 0x5631dac53510-16",
+  "frame 5",
+  "info registers rip rdi rsi",
+  "x/s *(char**)__libc_argv",
+  "find /b 0x7ffe81000000, 0x7ffe81d00000, 'f','r','e','e','(',')'",
+  "x/12i $pc-30",
+  "info registers rbx r14 r15",
+  "x/12i 0x5631a7e9afd0"
+ ],
+ "turns": 23,
+ "cost_usd": 0.18097530000000003,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 25702,
+  "cache_read_input_tokens": 249053,
+  "output_tokens": 5321,
+  "output_tokens_details": {
+   "thinking_tokens": 2207
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25702,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1929,
+    "cache_read_input_tokens": 33304,
+    "cache_creation_input_tokens": 1565,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1565
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow while decoding an animated PNG (APNG). glibc then aborts in `free()` when the destination Mat is released.\n\n**What the core shows**\n- The backtrace is `abort` \u2190 glibc `free` \u2190 `cv::Mat::deallocate` \u2190 `Mat::release` \u2190 `~Mat` \u2190 `Mat::copyTo` \u2190 `PngDecoder::readData` (`grfmt_png.cpp:445`) \u2190 `imdecode`.\n- The Mat being freed has `data=0x5631dac3d580` and `dataend=0x5631dac53510`. That is a 150\u00d7150\u00d74 = 90000-byte buffer, the same one as `frameCur._pixels`.\n- Its `UMatData` (`u=0x5631dac53520`) is the next heap chunk. Both that chunk's header and its contents are all zeros. The chunk header at `0x...53510` is zeroed too, so the size field glibc checks is gone. That is why `free()` aborted.\n- The decoder state shows how the zeros got there. The image is 150\u00d7150, but the current frame has `w0=150, h0=150, x0=512, y0=0` (`m_frame_count=40`, `m_is_fcTL_loaded=true`).\n- A frame at x offset 512 with width 150 lies completely outside a 150-pixel-wide canvas. When the decoder composites the frame onto `frameCur` or `frameRaw` it writes each row at `row + x0*4`. The last rows therefore run about 2 KB past the end of the 90000-byte buffer. It overwrites the neighbouring heap chunk with zeros from the frame data.\n\nI couldn't read the source, because `/src/opencv` isn't on this machine. The cause comes from the heap layout and the decoder fields, not from stepping through the compositing code.\n\nRoot cause: The APNG `fcTL` chunk gives a frame offset and size (`x0=512`, `y0=0`, `w0=h0=150`) that doesn't fit inside the 150\u00d7150 canvas. `PngDecoder` doesn't check this and uses `x0`/`y0` when it composites frames. Its row writes run past the end of the `frameCur` pixel buffer and corrupt the next heap chunk and its `UMatData`. glibc then aborts when that Mat is freed.\n\nFix here: In `modules/imgcodecs/src/grfmt_png.cpp`, add a bounds check where the `fcTL` fields are parsed (`PngDecoder::readHeader`/`processing_start`, which sets `w0`, `h0`, `x0`, `y0`). Reject the frame unless `x0 + w0 <= m_width` and `y0 + h0 <= m_height`, and check the sum in 64-bit or with overflow-safe arithmetic. Also add the same check before the compositing/blend code in `readData` that copies `frameNext` into `frameCur`.",
+ "error": null
+}

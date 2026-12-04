@@ -1,0 +1,105 @@
+{
+ "case": "case42",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 77.8,
+ "tool_calls": 30,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case42/sysroot",
+  "core-file /tmp/acases/case42/core",
+  "frame 6",
+  "list 285,310",
+  "x/12i 0x4c29f8-40",
+  "info symbol 0x00007fe49fab62fc",
+  "p *this",
+  "info registers rbx r15 r12 r13 r14",
+  "x/8gx 0x29d1e2a0",
+  "x/4gx 0x29d1d350",
+  "x/4gx 0x29d22170",
+  "x/4gx 0x29d20150",
+  "x/6gx 0x29d3a180",
+  "x/12gx 0x29d1e2d0",
+  "x/s *(char**)($rsp+0)",
+  "find /b 0x29d00000, 0x29d50000, 'f','r','e','e'",
+  "x/4gx 0x29d3e190",
+  "x/6gx 0x00007fe49fc0dbd0",
+  "shell ls /src/libxaac/fuzzer /tmp/acases/case42; grep -n \"mDrcInBuf\\|mDrcOutBuf\" /src/libxaac/fuzzer/xaac_dec_fuzzer.cpp",
+  "shell cat /tmp/acases/case42/case.json | head -50",
+  "x/16gx 0x29d3e170",
+  "info functions initXAACDecoder|initMPEGDDDrc|Codec::",
+  "info functions Codec",
+  "disassemble /s Codec::initMPEGDDDrc",
+  "shell grep -n \"mDrcInBuf\\|mDrcOutBuf\\|malloc\\|calloc\\|memset\\|memcpy\" /home/runner/.claude/projects/-tmp-tmp4ipdstbf/85fd8500-e0dd-4986-9bed-ae2dab31dc94/tool-results/mcp-gdb-gdb_command-1796359974870-3o8uur.txt | head -40",
+  "shell F=/home/runner/.claude/projects/-tmp-tmp4ipdstbf/85fd8500-e0dd-4986-9bed-ae2dab31dc94/tool-results/mcp-gdb-gdb_command-1796359974870-3o8uur.txt; for n in 59 814 1547 2284; do sed -n \"$((n-4)),$((n))p\" $F | cut -c1-150; echo --; done; grep -n \"0x4000\\|0x4010\\|16384\" $F | head"
+ ],
+ "turns": 31,
+ "cost_usd": 0.22212190000000004,
+ "usage": {
+  "input_tokens": 40,
+  "cache_creation_input_tokens": 23578,
+  "cache_read_input_tokens": 409599,
+  "output_tokens": 8677,
+  "output_tokens_details": {
+   "thinking_tokens": 4344
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 23578,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1282,
+    "cache_read_input_tokens": 31233,
+    "cache_creation_input_tokens": 1512,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1512
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap overflow of the fuzzer's fixed-size DRC buffers. It is caught as a heap-corruption abort when `free` runs during cleanup.\n\n**What I found**\n- The signal is SIGABRT. The stack is `abort` \u2190 libc `free` internals \u2190 `Codec::deInitXAACDecoder` (`xaac_dec_fuzzer.cpp:307`) \u2190 `LLVMFuzzerTestOneInput` (line 876). libc has no symbols, so I couldn't read its abort message and worked out the cause from the heap.\n- The loop in `deInitXAACDecoder` was freeing `mMemoryVec[6]`, which is `mOutputBuffer` (`0x29d22180`).\n- That free aborts because the next chunk in the heap has a damaged header. `mDrcInBuf` (`0x29d3a190`) has a valid chunk header with size `0x4011`, so it holds 0x4000 bytes. The next chunk, `mDrcOutBuf` (`0x29d3e1a0`), has zeros where its prev_size and size fields should be. glibc reads that zero size while consolidating the freed chunk and aborts.\n- The disassembly of `Codec::initMPEGDDDrc` shows both `mDrcInBuf` and `mDrcOutBuf` are allocated with a hardcoded `malloc(0x4000)`.\n- The decoder in this crash has `mNumChannels=6`, `mPcmWdSz=16` and `mOutputFrameLength=4096`. One frame is 4096 \u00d7 6 \u00d7 2 = 49,152 bytes, three times the 16,384-byte DRC buffer. The data past 0x4000 bytes ran into the next chunk's header.\n- I did not catch the overflowing write itself, because the core only shows the aftermath. The sizes, the zeroed header and the contents of `mDrcOutBuf` fit this explanation, but I haven't proven it.\n\nRoot cause: `Codec::initMPEGDDDrc` allocates `mDrcInBuf` and `mDrcOutBuf` as fixed 0x4000-byte buffers. A 6-channel, 16-bit, 4096-sample frame needs about 48 KB, so the DRC processing overflows `mDrcInBuf` and zeroes the next heap chunk's header. The corruption only shows up when `deInitXAACDecoder` calls `free` on the output buffer.\n\nFix here: `Codec::initMPEGDDDrc` in `fuzzer/xaac_dec_fuzzer.cpp` (about lines 400\u2013411, the two `malloc(0x4000)` calls). Size both buffers from `mOutputFrameLength * mNumChannels * (mPcmWdSz / 8)`, or bound the DRC input and output copies to the allocated size. Also check that the libxaac code behind `configMPEGDDrc` and `decodeXAACStream` doesn't write more than the caller's buffer size.",
+ "error": null
+}

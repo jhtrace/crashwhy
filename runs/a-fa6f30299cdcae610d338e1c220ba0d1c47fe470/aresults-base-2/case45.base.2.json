@@ -1,0 +1,78 @@
+{
+ "case": "case45",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 42.0,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_info_registers",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case45/sysroot",
+  "core-file /tmp/acases/case45/core",
+  "x/6i $pc-12",
+  "info source",
+  "x/s $r15",
+  "x/12gx $rbp-0x100",
+  "disassemble /s $pc-120,$pc+10",
+  "x/12gx 0x3449da0",
+  "x/s $rbp-0x150",
+  "p (int)strlen((char*)$rbp-0x150)",
+  "x/s $rbp-0x50",
+  "info frame"
+ ],
+ "turns": 18,
+ "cost_usd": 0.12773400000000001,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 16922,
+  "cache_read_input_tokens": 196580,
+  "output_tokens": 4034,
+  "output_tokens_details": {
+   "thinking_tokens": 1348
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 16922,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1032,
+    "cache_read_input_tokens": 25337,
+    "cache_creation_input_tokens": 752,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 752
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a stack buffer overflow in `ImagineCitationTranslation()` (gt_citation.cpp, near line 187). The buffer overflow follows from the stack contents. I did not see the source, so the exact line that overflows is inferred.\n\n**What happened**\n- The program died with SIGSEGV at `mov (%r14),%rbx`. That instruction is the loop `for (i...) strstr(citation, keyNames[i])` over the static `keyNames[]` table.\n- The table has 4 string pointers followed by a NULL. `r14` was `0x039ba34b75eefdc0`, a non-canonical garbage address, so the table was read far outside its bounds.\n- That bad pointer came from the loop state being overwritten. The stack slot at `rbp-0x48` held the loop pointer, and the one at `rbp-0x50` held what looks like the index. Both now contain text bytes: `\"\\003LUnits \\300\\375\\356uK...\"`. This is part of the attacker's citation string.\n- The local name buffer starts at `rbp-0x150`. It is about 256 bytes (`rbp-0x150` to `rbp-0x50`), and its contents show it ran past that. It holds `\"PCS Name = ... Leica Geosystems ... Projection Name = NAD_198...\"`, which is the crafted `GeoAsciiParams` citation.\n- The code builds that buffer with repeated `strncat(name, value, n)` calls. The code then appends `\"|\"` and writes a NUL terminator at `strlen(name)`. The length `n` comes from the input and is not capped to the space left in the buffer.\n- The fuzzer input is a 1278-byte TIFF whose citation string is 512 bytes long (`nCTStringLen=512`). That is longer than the buffer, so the loop's locals were overwritten.\n\n**Call path:** `GTiffDataset::GetProjectionRef` \u2192 `LookForProjection` \u2192 `GTIFGetOGISDefn` \u2192 `SetCitationToSRS` \u2192 `ImagineCitationTranslation`.\n\nRoot cause: `ImagineCitationTranslation()` appends pieces of the citation string into a fixed ~256-byte stack buffer with `strncat` and `strlen`-based writes, but never limits them to the space left. A long, crafted citation overflows the buffer and overwrites the loop index and pointer saved on the stack, so the next read of `keyNames[i]` goes to a garbage address and segfaults.\n\nFix here: in `ImagineCitationTranslation()` in gt_citation.cpp, around lines 175\u2013187, bound every append to `sizeof(name) - strlen(name) - 1`. Reject or truncate citation values that don't fit, and make sure the `\"|\"` and NUL writes stay inside the buffer. Also check that the `keyNames[]` loop stops at its NULL terminator.",
+ "error": null
+}

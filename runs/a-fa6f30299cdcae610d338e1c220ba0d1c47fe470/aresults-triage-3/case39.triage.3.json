@@ -1,0 +1,67 @@
+{
+ "case": "case39",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 22.2,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 6",
+  "x/12gx 0x31807e04-16",
+  "bt -full 12",
+  "p *(xmlEntity*)0x31823af0",
+  "p *(xmlNode*)0x318243e0",
+  "x/s 0x31807df4-5",
+  "p ((xmlDoc*)0x31820960)->dict",
+  "bt -frame-info short-location 25"
+ ],
+ "turns": 11,
+ "cost_usd": 0.0758238,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 10821,
+  "cache_read_input_tokens": 86618,
+  "output_tokens": 2385,
+  "output_tokens_details": {
+   "thinking_tokens": 577
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 10821,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 946,
+    "cache_read_input_tokens": 18285,
+    "cache_creation_input_tokens": 1704,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1704
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm about to write up the result. The crash happens inside libxml2 while it cleans up after a failed parse. It doesn't happen in libxslt's own code.\n\n**What happened**\n- The input is `<?xml version=\"6.\" encoding=\"Cp437\"?><!DOCTYPE F[<!ENTITY a '\u2026'>`. xslt gave it to `xmlReadMemory`.\n- The parse failed, and `xmlParseDocument` (xmlParseDocument+\u2026, frame 12) called `xmlFreeDoc`.\n- `xmlFreeDoc` \u2192 `xmlFreeDtd` \u2192 `xmlFreeEntitiesTable` \u2192 `xmlFreeEntity` \u2192 `xmlFreeNodeList` then hit an element node, `name=\"comment\"`. That name pointer (0x31807dfc) points inside a different heap block, `\u2026preserve-space\\0comment\\0\u2026`. This is a string in a dictionary's string pool, and it isn't a block of its own.\n- The doc has `dict = NULL`, so `xmlFreeNodeList` took the non-dict path. It called `xmlFree` on the interior pointer, and glibc aborted with `munmap_chunk(): invalid pointer`. The \"size\" it read was the bytes `comment`.\n- The entity's child nodes were built with names interned in the parser's dictionary (`ctxt->dict`). The entity (`owner=1`, `doc=0x31820960`) is freed against a doc whose `dict` is NULL. So the free code can't tell that those names belong to a dict.\n\nI checked the bad name pointer, the doc's NULL `dict`, and the stack. I didn't read the libxml2 source, because `tree.c` and `entities.c` weren't on disk. So I haven't confirmed where the doc's dict gets lost or where the entity's children get built.\n\nRoot cause: Entity content is parsed into child nodes whose names come from the parser dictionary. On the parse-error cleanup path the owning doc has `dict == NULL`. `xmlFreeNodeList` then calls `xmlFree` on a pointer inside the dict's string pool, which is an invalid free.\n\nFix here: libxml2's `xmlFreeEntity` and `xmlFreeNodeList` (entities.c:130 and tree.c:3733). The entity's children need to be freed with the same dict they were created with. That means either setting `doc->dict` (taking a reference) before the entity's children are built, or taking the dict from the entity or parser context when freeing. Nothing in libxslt needs to change.",
+ "error": null
+}

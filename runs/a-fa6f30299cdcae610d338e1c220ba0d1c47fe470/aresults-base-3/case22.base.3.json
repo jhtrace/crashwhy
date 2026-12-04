@@ -1,0 +1,109 @@
+{
+ "case": "case22",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 72.9,
+ "tool_calls": 32,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case22/sysroot",
+  "core-file /tmp/acases/case22/core",
+  "frame 8",
+  "list decoder_core.cpp:1750,1800",
+  "x/12i 0x08113100",
+  "x/20i 0x0811e280",
+  "x/s *(char**)(0xf2b3b010-0)",
+  "info symbol 0x811e2c0",
+  "ptype/o struct TagWelsDecoderContext",
+  "x/4wx 0xf2b3b010+0x1538",
+  "set max-value-size unlimited",
+  "info line *0x811e2bb",
+  "python import gdb; t=gdb.lookup_type('WelsDec::TagWelsDecoderContext'); print([(f.name,f.bitpos//8) for f in t.fields() if 0x1500<=f.bitpos//8<=0x1560])",
+  "x/8wx 0x09f5c830-16",
+  "python print([(f.name,f.bitpos//8) for f in gdb.lookup_type('WelsDec::TagWelsDecoderContext').fields() if 5380<=f.bitpos//8<=5470])",
+  "x/12wx 0x09f5c830-0x20",
+  "find /b $esp, $esp+0x2000, 'f','r','e','e','('",
+  "frame 8",
+  "info frame",
+  "x/2wx 0xffd5bfd0",
+  "x/12i 0x811e200",
+  "python t=gdb.lookup_type('WelsDec::TagWelsDecoderContext'); print([(f.name,f.bitpos//8,str(f.type)) for f in t.fields() if 5300<=f.bitpos//8<=5480 or f.name in('pDqLayersList','pPps','pSps')])",
+  "x/12i 0x811e140",
+  "print ((WelsDec::TagWelsDecoderContext*)0xf2b3b010)->sMb",
+  "x/16wx 0x9f5c9b0",
+  "x/6wx 0x9f5c9e0-16",
+  "x/24wx 0x9f5c7b0",
+  "print *((WelsDec::TagWelsDecoderContext*)0xf2b3b010)->pSps@1"
+ ],
+ "turns": 33,
+ "cost_usd": 0.22596550000000004,
+ "usage": {
+  "input_tokens": 38,
+  "cache_creation_input_tokens": 26447,
+  "cache_read_input_tokens": 390015,
+  "output_tokens": 8110,
+  "output_tokens_details": {
+   "thinking_tokens": 3603
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 26447,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1452,
+    "cache_read_input_tokens": 32571,
+    "cache_creation_input_tokens": 3042,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3042
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap corruption abort inside glibc `free()`. It happens while the decoder tears itself down, and the cause is a mismatch between the per-MB buffer sizes and the active SPS.\n\n**What the core shows**\n- The backtrace runs `abort`, then glibc's `free` error path, then `WelsCommon::WelsFree` (`memory_align.cpp:113`).\n- From there it goes through `UninitialDqLayersContext` (`decoder_core.cpp:1779`), `WelsFreeDynamicMemory`, `WelsCloseDecoder`, `UninitDecoderCtx` and `InitDecoderCtx`.\n- Those are called from `ResetDecoder` and `DecodeFrame2WithCtx` (`welsDecoderExt.cpp:738`), so it is an internal decoder reset during a decode, not the final shutdown.\n- Line 1779 frees `pCtx->sMb.pInterPredictionDoneFlag`.\n- That buffer is 0x1a8 bytes, which is consistent with a 16\u00d718 = 288 MB allocation. `sMb.iMbWidth` is 16 and `sMb.iMbHeight` is 18.\n- The active SPS says `iMbWidth` = 224 and `iMbHeight` = 13, which is 2912 MBs. That is about 10 times more than the buffers were sized for.\n- The heap chunk header for the freed block is inconsistent. It has `prev_inuse` = 0 and a bogus `prev_size` of 0x14d58 (the previous chunk would sit about 85 KB below). glibc 2.23 trips its consistency check on that when `free()` tries to merge the chunk backwards, and calls `abort`. I did not decode the exact glibc message, so this step is inferred from the header.\n\n**Why this happens**\n- The per-MB buffers were allocated for an earlier 16\u00d718 geometry.\n- The decoder then kept parsing and decoding against a new SPS with a very different size (224\u00d713) without reallocating those buffers.\n- The per-MB writes ran past the small buffers and corrupted adjacent heap chunk headers.\n- The corruption was only detected when the reset freed the memory.\n- I did not find which function wrote the out-of-bounds data. It is somewhere in the decode path, not in the free code.\n\nRoot cause: The decoder's per-MB buffers (`sMb.*`, sized for 16\u00d718 MBs) are not re-sized or invalidated when a new SPS with different dimensions (224\u00d713) takes effect. Decoding then writes out of bounds, which corrupts heap chunk headers, and glibc aborts at `free()` in `UninitialDqLayersContext` (`decoder_core.cpp:1779`).\n\nFix here: In `codec/decoder/core/src/decoder.cpp` and `decoder_core.cpp` (SPS activation / `InitialDqLayersContext` / `ResetDecoder` path), compare the new SPS MB width and height with the allocated `sMb.iMbWidth` and `iMbHeight`. If they differ, free and reallocate all the `sMb` buffers before any slice is decoded. Also reject SPS values that don't match the allocated context.",
+ "error": null
+}

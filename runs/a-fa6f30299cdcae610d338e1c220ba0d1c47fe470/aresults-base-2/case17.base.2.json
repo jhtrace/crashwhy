@@ -1,0 +1,75 @@
+{
+ "case": "case17",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 33.5,
+ "tool_calls": 15,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case17/sysroot",
+  "core-file core",
+  "list ssl/statem/statem_clnt.c:2120,2185",
+  "list crypto/dh/dh_lib.c:120,135",
+  "p *r",
+  "frame 6",
+  "frame 3",
+  "p *r",
+  "p *(EVP_PKEY*)0xd672d00",
+  "info line *0x4bb9af",
+  "disassemble /s 0x4bb940,0x4bb9c0"
+ ],
+ "turns": 16,
+ "cost_usd": 0.1114561,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 15604,
+  "cache_read_input_tokens": 155061,
+  "output_tokens": 3349,
+  "output_tokens_details": {
+   "thinking_tokens": 824
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15604,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1348,
+    "cache_read_input_tokens": 20073,
+    "cache_creation_input_tokens": 4698,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 4698
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a double free of a `DH` object in the client's error path in `tls_process_ske_dhe`. It was found from the core dump alone. The `/src/openssl` sources weren't available, so I worked from the disassembly and the object state.\n\n**Evidence**\n- The abort comes from `OPENSSL_die` (`crypto/cryptlib.c:421`). It is called from `DH_free` (`crypto/dh/dh_lib.c:132`), which `evp_pkey_free_it` and `EVP_PKEY_free` reach from `tls_process_ske_dhe` (`ssl/statem/statem_clnt.c:2180`). That is the `EVP_PKEY_free(peer_tmp)` call.\n- The `DH` at `0xd6708b0` has `references = -1`. `DH_free` had just decremented it, so it was already 0 and already freed. Its `params.p` also points into libc heap memory, which means the `BIGNUM` was freed too.\n- The `EVP_PKEY` at `0xd672d00` is a DH key (`type=28`) whose `pkey.dh` is that same `0xd6708b0`. The `EVP_PKEY` therefore owns the `DH`, which is what `EVP_PKEY_assign_DH` does.\n- The error-cleanup disassembly in `tls_process_ske_dhe` runs these calls in order:\n  1. `BN_free` on three `BIGNUM`s (lines 2176\u20132178).\n  2. `DH_free(dh)` at line 2179, with `dh` read from `-0x50(%rbp)`.\n  3. `EVP_PKEY_free(peer_tmp)` at line 2180.\n- The input is a 465-byte ServerKeyExchange from `/tmp/poc`. It makes the function fail after the `DH` was handed to `peer_tmp`, which triggers the cleanup above.\n\n**What happens:** the `DH` is freed by the explicit `DH_free(dh)`. `EVP_PKEY_free(peer_tmp)` then frees it again through `peer_tmp`. The `p`, `g` and `pub_key` `BIGNUM`s are at risk of the same double free if the code frees them in cleanup after `DH_set0_pqg` and `DH_set0_key` took ownership.\n\nRoot cause: In `tls_process_ske_dhe`, the error path frees the `DH` explicitly with `DH_free(dh)` after `EVP_PKEY_assign_DH(peer_tmp, dh)` has already given it to `peer_tmp`. `EVP_PKEY_free(peer_tmp)` then frees it a second time, so the reference count goes from 0 to -1 and `OPENSSL_die` aborts.\n\nFix here: `ssl/statem/statem_clnt.c`, in `tls_process_ske_dhe`. Set `dh = NULL` right after `EVP_PKEY_assign_DH` succeeds, so the `err:` cleanup at line 2179 no longer frees it. In the same way, set `p`, `g` and `bnpub_key` to `NULL` once `DH_set0_pqg` or `DH_set0_key` succeeds, so the `BN_free` calls at lines 2176\u20132178 don't free them again.",
+ "error": null
+}

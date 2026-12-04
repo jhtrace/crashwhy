@@ -1,0 +1,81 @@
+{
+ "case": "case39",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 33.5,
+ "tool_calls": 18,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case39/sysroot",
+  "core-file /tmp/acases/case39/core",
+  "frame 5",
+  "list tree.c:3700,3740",
+  "list entities.c:105,135",
+  "frame 6",
+  "p *entity",
+  "p *entity->children",
+  "p *entity->children->next",
+  "p *entity->last",
+  "p *ctxt->myDoc",
+  "frame 12",
+  "p ctxt->errNo",
+  "p ctxt->wellFormed"
+ ],
+ "turns": 19,
+ "cost_usd": 0.10625620000000001,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 14251,
+  "cache_read_input_tokens": 163882,
+  "output_tokens": 3282,
+  "output_tokens_details": {
+   "thinking_tokens": 579
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 14251,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1106,
+    "cache_read_input_tokens": 22425,
+    "cache_creation_input_tokens": 993,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 993
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've got enough from the core to name the cause. This is a libxml2 crash, not libxslt. The fuzzer harness calls `xmlReadMemory` (`fuzz.c:326`), which is libxml2 code.\n\nThe crash is a heap corruption abort inside libxml2's cleanup after a parse error. The parse failed (`wellFormed=0`, `errNo=73`). `xmlParseDocument` then called `xmlFreeDoc`, which freed the DTD, then its entity table, then the internal general entity `a`, and finally `xmlFreeNodeList` on that entity's children. glibc aborted with SIGABRT on a corrupt or double free.\n\nThe entity's child list was already damaged when it was freed. The first child (`0x31820710`) has garbage fields: `type=830472208` and `_private` holding a pointer. That looks like freed memory that was reused. The later children are still valid. This means the entity's children were freed or detached earlier, while the entity still pointed to them.\n\nThe input is a DTD with `<!ENTITY a '...'>` whose value contains markup like `<comment>`, plus a bad encoding declaration (`Cp437`) and a bad version. When the entity is expanded, `xmlParseReference` builds the entity's content as a node list (`ent->children`/`ent->last`). The new text children are also handled as if they were in the document tree, so a text node can be merged or freed while the entity still points at it. After the error, `xmlFreeDoc` frees the same nodes a second time.\n\nI couldn't read the source (only the `/src/libxml2` paths from the debug info), so I didn't see the exact line that frees the node first. The ownership error is clear from the corrupted list.\n\nRoot cause: In libxml2's entity-reference parsing (`xmlParseReference` in `parser.c`), the node list built for an entity's content is also linked or merged into the document tree. A child node (the first text node of entity `a`) gets freed there, but `ent->children` and `ent->last` still point to it. When the parse error triggers `xmlFreeDoc`, `xmlFreeEntity` \u2192 `xmlFreeNodeList` frees that dangling list again, which is a use-after-free or double free.\n\nFix here: `parser.c`, `xmlParseReference`. Make sure only the entity owns its `children` list. Don't let `xmlAddChild` text merging free nodes that `ent->children` or `ent->last` still reference. When a copy is made, that copy must be what gets attached to the tree. As a hardening step, `xmlFreeEntity` and `xmlFreeNodeList` in `entities.c` and `tree.c` should only free the entity's children when the entity owns them.\n\nRoot cause: A child node of entity `a`'s content list is freed or merged while the entity still points to it in `children`/`last`. The post-error `xmlFreeDoc` \u2192 `xmlFreeEntity` \u2192 `xmlFreeNodeList` then frees it again, and glibc aborts.\nFix here: `parser.c` `xmlParseReference` (entity content node-list ownership and text merging), with a secondary guard in `entities.c` `xmlFreeEntity`.",
+ "error": null
+}

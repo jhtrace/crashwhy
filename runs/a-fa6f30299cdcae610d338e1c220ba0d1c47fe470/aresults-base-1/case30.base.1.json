@@ -1,0 +1,79 @@
+{
+ "case": "case30",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 45.0,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case30/sysroot",
+  "core-file /tmp/acases/case30/core",
+  "frame 8",
+  "list documents.c:60,125",
+  "frame 7",
+  "p *ctxt",
+  "x/12gx 0x66e1470-16",
+  "info frame",
+  "disassemble /s 0x4f7d60,0x4f7dac",
+  "p *(xmlHashTable*)0x66b1ef0",
+  "p *(xmlHashTable*)0x66b1f70",
+  "p *(xmlHashEntry(*)[10])0x66e0f20",
+  "p *(xmlHashEntry*)0x66af610"
+ ],
+ "turns": 18,
+ "cost_usd": 0.1399946,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 17780,
+  "cache_read_input_tokens": 219226,
+  "output_tokens": 4690,
+  "output_tokens_details": {
+   "thinking_tokens": 2060
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 17780,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1373,
+    "cache_read_input_tokens": 26532,
+    "cache_creation_input_tokens": 415,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 415
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a double free in libxml2's parser-context cleanup, and I couldn't confirm which libxml2 code freed the block first. The best fix I can see on the libxslt side is to stop enabling DTD attribute defaulting when it loads imported stylesheets.\n\n**What the core shows**\n- The program aborted with SIGABRT from glibc's `free()` heap check.\n- The stack is `xsltParseStylesheetImport` (imports.c:123), then `xsltDocDefaultLoaderFunc` (documents.c:102), `xmlFreeParserCtxt`, `xmlHashFree` and `xmlHashDefaultDeallocator` (hash.c:378), then `free` and abort.\n- The import is `article.xsl`. Its parse failed with \"xmlParseInternalSubset: error detected in Markup declaration\", so `wellFormed` is 0.\n- The loader's error path runs `xmlFreeDoc(pctxt->myDoc)` and then `xmlFreeParserCtxt(pctxt)`.\n- The parser context was created with `loadsubset=6` and `options=16398`, so DTD loading and attribute defaulting were on.\n- Cleanup then frees the `attsDefault` hash table, which holds 2 entries. The payload at `0x66e1470`, sitting in a 0x150-byte heap chunk, is already a freed chunk. It carries the tcache free-list marker, and `free()` aborts on it.\n- That makes it a double free, or a stale pointer left in the hash table. The likely source is a realloc'd defaults block in libxml2's `xmlAddDefAttrs`, whose old pointer stayed in the table. I didn't confirm that, because the libxml2 source isn't available here.\n- The element and attribute names in those hash entries are an empty string and `\"B\"`. That fits a malformed `<!ATTLIST>` in the document's internal subset.\n\nRoot cause: A malformed DTD `<!ATTLIST>` in the imported `article.xsl` makes the parse fail with defaulted-attribute data partly registered. `xmlFreeParserCtxt` then frees an `attsDefault` entry that was already freed, and glibc aborts.\n\nFix here: In `xsltDocDefaultLoaderFunc` (documents.c, about lines 94\u2013102), stop passing `XML_PARSE_DTDATTR` and `XML_PARSE_DTDLOAD` for imported stylesheets, so libxml2 never builds the defaults table from an untrusted DTD. The real defect is in libxml2's `xmlAddDefAttrs`/`attsDefault` handling in `parserInternals.c`, which needs a patch or an upgrade. Check that against the libxml2 source.",
+ "error": null
+}

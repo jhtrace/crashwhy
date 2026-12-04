@@ -1,0 +1,73 @@
+{
+ "case": "case34",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 29.3,
+ "tool_calls": 15,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case34/sysroot",
+  "core-file /tmp/acases/case34/core",
+  "frame 1",
+  "x/14i 0x4c26f0",
+  "p *frame",
+  "x/12i 0x4c2721",
+  "info registers r14 r13 rdi rbx",
+  "p/x *(h2o_http2_stream_t*)0x2850fbf0",
+  "p ((h2o_http2_stream_t*)0x2850fbf0)->req.write_req"
+ ],
+ "turns": 16,
+ "cost_usd": 0.09758,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 14294,
+  "cache_read_input_tokens": 144040,
+  "output_tokens": 2596,
+  "output_tokens_details": {
+   "thinking_tokens": 393
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 14294,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 954,
+    "cache_read_input_tokens": 21208,
+    "cache_creation_input_tokens": 2253,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2253
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call through a NULL function pointer in `handle_data_frame`, in `lib/http2/connection.c` at line 636. The source isn't on this machine, so I worked from the disassembly and the stream struct in the core.\n\n**What the core shows**\n- Frame #0 is at address 0x0, called from `handle_data_frame` (connection.c:636). The instruction is `call *0x360(%r14)`.\n- `r14` is the stream, `h2o_http2_stream_t` at 0x2850fbf0 (stream_id 13). Offset 0x360 is `stream->req._write_req_chunk.cb`, which is 0.\n- The stream is in state 2 (RECV_BODY). The request was never handed to a handler that streams the body: `_write_req_chunk = {cb = 0, priv = ...}`, and `_req_body.body` is an ordinary buffer.\n- The DATA frame has length 4, type 0 and stream_id 13.\n- The call passes the payload and the END_STREAM flag (`flags & 1`) as arguments, so the code is treating this as a streaming request body.\n- The code calls the write callback without checking that a streaming-body handler registered one. For a normal buffered request body, that pointer is never set.\n\n**Why it happens**\nA client can send DATA on a stream in RECV_BODY when no handler asked for streaming. That includes a request body with no content-length (`content_length = -1`). The DATA path takes the streaming branch anyway and jumps to the NULL callback.\n\nRoot cause: `handle_data_frame` (lib/http2/connection.c:636) calls `stream->req._write_req_chunk.cb` without checking it. That callback is only set when a handler opts into streaming the request body. For a stream in RECV_BODY with a buffered body, it is NULL, so the DATA frame causes a call to address 0.\n\nFix here: in `handle_data_frame` at connection.c:636, take the streaming path only when `stream->req._write_req_chunk.cb != NULL`. Otherwise append the payload to `stream->_req_body.body`, the buffered path. Also check where the stream moves to RECV_BODY and where the callback gets set, so a streaming state can't be entered without a callback.",
+ "error": null
+}

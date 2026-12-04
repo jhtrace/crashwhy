@@ -1,0 +1,75 @@
+{
+ "case": "case19",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 33.1,
+ "tool_calls": 14,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 5",
+  "info locals",
+  "x/12i $pc-40",
+  "print *db",
+  "x/8gx 0x318163d0-16",
+  "p $r15",
+  "x/12gx 0x31815a50",
+  "p *(struct policydb*)$r13",
+  "x/4gx 0x318163d0+0x100",
+  "x/s *(char**)0x318114f0",
+  "info line *0x4ccac9",
+  "x/2gx 0x318164c8"
+ ],
+ "turns": 15,
+ "cost_usd": 0.09752,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 12010,
+  "cache_read_input_tokens": 125040,
+  "output_tokens": 3694,
+  "output_tokens_details": {
+   "thinking_tokens": 1533
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 12010,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1377,
+    "cache_read_input_tokens": 20768,
+    "cache_creation_input_tokens": 410,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 410
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The program aborted because the heap was corrupted earlier, and glibc only noticed when the cleanup code freed a block.\n\n**What the core shows**\n- The abort is `free()` called from `cil_binary_create_allocated_pdb` at `cil_binary.c:5044-5045`. This is the cleanup loop that frees `perm_value_to_cil[i]` for `i = 1..db->num_classes`. It fails on the first iteration, `i = 1`, on block `0x318163d0`.\n- glibc reported \"double free or corruption (!prev)\". The chunk's size field is `0x111`, so the chunk is 0x110 bytes and the next chunk's header should sit at `0x318164d8`.\n- The word at `0x318164d8` holds `0x318102d0`, which is a heap pointer and not a chunk size. The block's contents are still live data: a table of pointers to CIL perm structures. So this is not a true double free. The 0x100-byte array was overrun by one or more entries, and the overrun overwrote the next chunk's header.\n- That array is a per-class `perm_value_to_cil[class]` table. It has room for roughly 32 pointers, but the code wrote at least 33 entries into it. `db->num_classes` is 9 and the outer array looks sane, so the per-class inner table is the one that overflowed.\n- The program has no CIL source or debug sources for `cil_binary.c` here. I did not see the allocation or fill code, so the exact line of the write is inferred, not observed.\n\nRoot cause: In `cil_binary_create_allocated_pdb`, the per-class `perm_value_to_cil[i]` tables are allocated too small for the permission values they are indexed by. One class's table was overrun by at least one entry, which overwrote the next heap chunk's header. The cleanup `free(perm_value_to_cil[i])` at `cil_binary.c:5045` then aborted.\n\nFix here: `cil/src/cil_binary.c`, in the allocation and fill of `perm_value_to_cil[i]` in `cil_binary_create_allocated_pdb`, with the cleanup loop at lines 5044-5045. Size each table from the class's full permission count, including permissions inherited from its common, plus one for the unused index 0. Bounds-check every `perm->value` before storing it. Rerun the fuzzer input under ASan to confirm the exact overflowing write.",
+ "error": null
+}

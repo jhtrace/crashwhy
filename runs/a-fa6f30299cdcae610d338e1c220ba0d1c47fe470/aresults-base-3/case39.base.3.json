@@ -1,0 +1,74 @@
+{
+ "case": "case39",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 30.6,
+ "tool_calls": 15,
+ "tools": [
+  "ToolSearch",
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case39/sysroot",
+  "core-file /tmp/acases/case39/core",
+  "frame 12",
+  "list 10825,10845",
+  "frame 6",
+  "list 105,135",
+  "print *entity",
+  "print *(xmlDoc*)0x31820960",
+  "print *(xmlNode*)0x31820710",
+  "print *(xmlNode*)0x31824560"
+ ],
+ "turns": 16,
+ "cost_usd": 0.09712660000000001,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 13183,
+  "cache_read_input_tokens": 155766,
+  "output_tokens": 2877,
+  "output_tokens_details": {
+   "thinking_tokens": 389
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 13183,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1342,
+    "cache_read_input_tokens": 21351,
+    "cache_creation_input_tokens": 998,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 998
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a double free in libxml2's cleanup code, reached through libxslt's input parsing. The cause was inferred from heap state, not confirmed from source. The core has no source files, so I couldn't read the code around `parser.c:10841`.\n\n**What the core shows**\n- The program is a libFuzzer harness (`/out/xslt`). It aborted with SIGABRT from glibc's heap-corruption check, not from a segfault.\n- The call chain is `xsltFuzzXslt` (`tests/fuzz/fuzz.c:326`), then `xmlReadMemory`, `xmlDoRead` and `xmlParseDocument` (`parser.c:10841`). From there it goes `xmlFreeDoc`, `xmlFreeDtd`, `xmlFreeEntitiesTable`, `xmlHashFree`, `xmlFreeEntity` (`entities.c:130`) and `xmlFreeNodeList` (`tree.c:3733`), which calls `free`, and glibc aborts.\n- The document is malformed. The XML version is `\"6.\"`, the encoding is `Cp437`, and the DOCTYPE is broken. It declares an internal general entity `a` with a roughly 1.5 KB value. `xmlParseDocument` hit a fatal error and cleaned up with `xmlFreeDoc`.\n- In `xmlFreeEntity`, entity `a` (`0x31823af0`) has `owner=1` and `checked=3`. Its `children` list holds text nodes whose `parent` is the entity.\n- The first child (`0x31820710`) is already freed. Its `type` field is heap garbage (`830472208`) and `_private` is a stale pointer. The second child (`0x31824560`) still looks valid.\n- So the entity's child nodes were freed earlier, but the entity still pointed at them. `xmlFreeEntity` then freed that list a second time.\n\n**Why it happens**\nThe entity's content was parsed into child nodes, which is the entity-reference expansion path. Those nodes were freed or reparented elsewhere. This probably happened in the entity-expansion or error-recovery path when the fatal error aborted parsing. The entity's `children` and `last` pointers were not cleared. The entity-table teardown then walked the stale list.\n\nRoot cause: In libxml2 (the parser that libxslt calls through `xmlReadMemory`), a fatal error in a malformed DOCTYPE or entity leaves entity `a` with `children` and `last` pointing at nodes that were already freed. `xmlFreeDoc`, then `xmlFreeDtd`, then `xmlFreeEntity`, then `xmlFreeNodeList` frees that list a second time, and glibc aborts.\n\nFix here: Fix libxml2 first, in `entities.c` and `tree.c`. Where the entity-expansion or error path frees an entity's content nodes, it should also set `ent->children` and `ent->last` to NULL. Alternatively, `xmlFreeEntity` should free only the nodes it still owns. The first step is to rebuild with ASan and replay this input to find the first `free`. The libxslt side (`tests/fuzz/fuzz.c:326`) only passes the input to libxml2 and is not at fault. Updating to a libxml2 release that includes the upstream entity-lifetime fixes is also worth trying.",
+ "error": null
+}

@@ -1,0 +1,81 @@
+{
+ "case": "case06",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 26.6,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "info locals",
+  "info sharedlibrary",
+  "frame 0",
+  "x/3i $pc",
+  "info registers rdi rsi rdx rcx r8 r9 rax",
+  "info proc mappings",
+  "frame 3",
+  "info locals",
+  "p b->ref[0]",
+  "p b->mv[0][0]",
+  "p s->s.frames[0].tf.f->width",
+  "p s->s.refs[0].f->width",
+  "p s->s.refs[0].f->height",
+  "p s->s.frames[0].tf.f->height"
+ ],
+ "turns": 18,
+ "cost_usd": 0.0897023,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 11685,
+  "cache_read_input_tokens": 106603,
+  "output_tokens": 3227,
+  "output_tokens_details": {
+   "thinking_tokens": 653
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 11685,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1333,
+    "cache_read_input_tokens": 19763,
+    "cache_creation_input_tokens": 1090,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1090
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in FFmpeg's VP9 decoder, not in an opus library. The stack has no opus frames, and none of the loaded shared libraries is opus. Everything else is in the statically linked fuzzer binary. So the \"opus library\" description of this program doesn't match the core. I'd check that this is the right core and binary pair.\n\n**What happened**\n- The crash is a SIGSEGV in `ff_vp9_put32_avx` (`vp9mc.asm:651`). It was executing `vmovups ymm0,[rdx]` and reading from `0xe684020`.\n- The call chain is `ff_vp9_decode_block` \u2192 `ff_vp9_inter_recon_8bpp` \u2192 `inter_recon` (`vp9recon.c:578`) \u2192 `inter_pred_8bpp` \u2192 `mc_chroma_unscaled` (`vp9recon.c:375`) \u2192 `ff_vp9_put32_avx`.\n- The stream is a 769\u00d71 frame, and its reference frame is also 769\u00d71.\n- The block is at row 0, col 0 with ref 0 and mv (0,0). The motion vector is zero, so the code treats the block as fully inside the frame and does no edge emulation.\n- The chroma copy then reads a 32-wide block over many rows with a source stride of 800 (`rcx=0x320`). It reads past the end of the 1-row reference buffer, and the read runs off the end of the mapped heap.\n- I didn't confirm which row of the copy faulted. `rdx` is the source pointer, and the destination `rdi` is `0xe638480`.\n\nThe cause is that the inter-prediction path doesn't allow for a frame that is far smaller than the 64\u00d764 superblock. The edge-emulation check in `mc_chroma_unscaled` (and the luma equivalent) doesn't trigger, so it reads rows past the end of the reference buffer. That is the same family as the known FFmpeg VP9 fix for out-of-bounds reads on tiny frames.\n\nRoot cause: In the statically linked FFmpeg VP9 decoder, `mc_chroma_unscaled` copies a 32-pixel-wide block from a 769\u00d71 reference frame with a zero motion vector. The code doesn't treat this as crossing the frame edge, so it does no edge emulation. The copy reads past the end of the reference buffer into unmapped heap, and `ff_vp9_put32_avx` faults.\n\nFix here: `libavcodec/vp9recon.c`, in `mc_chroma_unscaled` (line 375) and its luma counterpart. Make the edge-emulation condition use the real frame height, including heights smaller than the block, and make sure the reference buffer is allocated with enough padded rows. Updating FFmpeg to a version with the tiny-frame VP9 fix would also cover it.",
+ "error": null
+}

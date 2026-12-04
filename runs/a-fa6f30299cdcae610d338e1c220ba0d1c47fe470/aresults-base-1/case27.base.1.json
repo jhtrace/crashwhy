@@ -1,0 +1,110 @@
+{
+ "case": "case27",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 129.7,
+ "tool_calls": 32,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case27/sysroot",
+  "core-file /tmp/acases/case27/core",
+  "thread apply all bt 12",
+  "x/s *(char**)((long)&__abort_msg)",
+  "info symbol 0x00007f210fa7a3ee",
+  "find /b 0x7f210fd7f000-0x1000, +0x3000, 'm','a','l','l','o','c','('",
+  "info proc mappings",
+  "x/60a $rsp",
+  "x/12i 0x00007f210fa84120-30",
+  "x/8i 0x00007f210fa8247c-20",
+  "x/s 0x7f210fba6690",
+  "frame 4",
+  "info registers rbx rbp r12 r13 r14 r15",
+  "x/24gx 0x7f21080078a0-0x20",
+  "x/16gx 0x7f2108007000",
+  "find /g 0x7f2108007000, +0x20000, 0x0000000000000000, 0x8080808080808080",
+  "x/40gx 0x7f2108007780",
+  "find /g 0x7f2108007860, +0x2000, 0",
+  "x/8gx 0x7f2108007fb0",
+  "info line decode_sb",
+  "info symbol 0x7f2108007860",
+  "info line *0x4c7173",
+  "x/120a 0x7f210f8d2ce0",
+  "thread 2",
+  "frame 3",
+  "print *((Dav1dTaskContext*)data)->f",
+  "x/gx 0x7f2108005438",
+  "x/2gx 0x7f21080078d0",
+  "print/x *((Dav1dTaskContext*)data)->f->seq_hdr"
+ ],
+ "turns": 33,
+ "cost_usd": 0.38515040000000006,
+ "usage": {
+  "input_tokens": 48,
+  "cache_creation_input_tokens": 44558,
+  "cache_read_input_tokens": 604324,
+  "output_tokens": 14639,
+  "output_tokens_details": {
+   "thinking_tokens": 10275
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 44558,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1836,
+    "cache_read_input_tokens": 50097,
+    "cache_creation_input_tokens": 3628,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3628
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap-metadata overflow in dav1d's per-frame CDEF line buffer. glibc caught it with `abort()` while a worker thread was exiting. I couldn't see the writing instruction itself, because the core only keeps the aftermath and the libc is stripped. The source file isn't on disk either, so the exact code that overflows is inferred from heap contents and frame fields, not read from the code.\n\n**What the core shows**\n- **Abort:** thread 1 (LWP 382) is a dav1d worker. It aborted inside glibc `free` with the message `double free or corruption (!prev)`. The call came from thread-exit cleanup, in the `start_thread` path.\n- **Not a double free:** the freed chunk's neighbour header had been overwritten. The memory at `0x7f2108007860`\u2013`0x7f21080078e0` and beyond is all `0x80`. That value is mid-grey for an 8-bit pixel, so decoder pixel data was written into heap metadata.\n- **Frame:** it is 8-bit 4:4:4, 320x208, with `sb128` set, `sbh=2`, CDEF and restoration both on, and `n_tc>1`.\n- **Layout:** `f->lf.cdef_line_buf` is a single heap block of about 9.3 KB at `0x7f2108005440`. It is split into 1536-byte planes: Y0, Y1, U0, V0, U1 and V1, with `cdef_buf_plane_sz = {3072, 6144}`.\n- **Where it ends:** the last plane, `cdef_line[1][2]` (V, second set), starts at `0x7f2108007260`. It ends exactly at `0x7f2108007860`, which is the first `0x80` byte.\n- **What it hit:** the `0x80` run starts right at the end of that plane. It overwrites the next chunk's size and header, which is where `lr_line_buf` begins (`0x7f21080078e0`). Later, `free()` checked that neighbouring chunk and aborted.\n\n**Conclusion:** frame setup or CDEF line backup sized the CDEF line buffer for fewer or smaller chroma lines than it later writes. This frame is 4:4:4 with multiple tile threads, restoration on and two superblock rows. At least 0x80 bytes of grey pixels go past the end of the last chroma line region.\n\nRoot cause: In the multithreaded path (`n_tc>1`, 4:4:4, CDEF plus loop restoration), the CDEF line backup writes past the end of the `f->lf.cdef_line_buf` allocation. It overruns the final chroma region and overwrites the next heap chunk's header, and `free()` detects that at thread exit.\n\nFix here: In dav1d `src/decode.c`, `dav1d_decode_frame_init()`, fix the computation of `cdef_buf_plane_sz[]` and the `cdef_line_buf` allocation and plane-pointer setup (`cdef_line[][]`) for 4:4:4. The CDEF line backup/copy code in `src/lf_apply_tmpl.c` and `src/recon_tmpl.c` must also stay inside the sized region. To confirm, rebuild with ASan and rerun this input. It should report the write at the end of `cdef_line_buf`.",
+ "error": null
+}

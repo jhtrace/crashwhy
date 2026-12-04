@@ -1,0 +1,59 @@
+{
+ "case": "case46",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 14.7,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 5",
+  "list ogg_decoder_aspect.c:170,195",
+  "p *aspect",
+  "x/12i $pc-40"
+ ],
+ "turns": 7,
+ "cost_usd": 0.0540547,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 8303,
+  "cache_read_input_tokens": 66787,
+  "output_tokens": 1414,
+  "output_tokens_details": {
+   "thinking_tokens": 152
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8303,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 814,
+    "cache_read_input_tokens": 15741,
+    "cache_creation_input_tokens": 1728,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1728
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in a cleanup loop in `FLAC__ogg_decoder_aspect_finish`. The loop frees a per-link pointer for each link up to `number_of_links_indexed`. The aspect state shows `number_of_links_indexed = 8` but `number_of_links_allocated = 3`, so the loop reads past the end of the 3-entry `linkdetails` array. It then calls `free()` on heap garbage, and glibc aborts with \"free(): invalid pointer\". I couldn't read the source (`ogg_decoder_aspect.c` isn't on this machine), so I didn't see the code that increments the counter. I'm inferring where the overrun happens from the state and the disassembly.\n\nRoot cause: the `linkdetails` array holds 3 entries (`number_of_links_allocated = 3`), but the counter `number_of_links_indexed` reached 8. The code that records a new chained-Ogg link increments the index without first growing the array, or without checking it against the allocated count. Writes went past the end of the heap block, and the later `free()` calls in `FLAC__ogg_decoder_aspect_finish` (`ogg_decoder_aspect.c:187`) used the corrupted data. The input is a chained Ogg stream with many links (`decode_chained_stream = 1`, `current_linknumber = 7`), and the fuzzer was exercising seeking on it.\n\nRoot cause: the chained-Ogg link-indexing code stores more links (`number_of_links_indexed = 8`) than were allocated (`number_of_links_allocated = 3`), so it writes past the end of `linkdetails`, and `FLAC__ogg_decoder_aspect_finish` then frees the corrupt entries.\nFix here: `ogg_decoder_aspect.c`, in the code that appends to `linkdetails` (the realloc and grow path that updates `number_of_links_indexed` and `number_of_links_allocated`). Grow the array, and check that the realloc succeeded, before every append, so `indexed` never exceeds `allocated`. Also bound the loop in `FLAC__ogg_decoder_aspect_finish` at line 187 by the allocated count.",
+ "error": null
+}

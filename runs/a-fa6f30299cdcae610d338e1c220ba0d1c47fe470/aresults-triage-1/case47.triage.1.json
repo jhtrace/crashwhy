@@ -1,0 +1,67 @@
+{
+ "case": "case47",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 31.2,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 5",
+  "info locals",
+  "x/48gx 0x329698e0-16",
+  "x/40gx 0x3296a040-16",
+  "p *(png_struct_def*)0x329698e0",
+  "x/64bx 0x32969340",
+  "info line *0x42c8f3",
+  "disassemble /s 0x42c700,0x42c8f4"
+ ],
+ "turns": 11,
+ "cost_usd": 0.1239641,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 19665,
+  "cache_read_input_tokens": 105221,
+  "output_tokens": 3475,
+  "output_tokens_details": {
+   "thinking_tokens": 1473
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 19665,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1549,
+    "cache_read_input_tokens": 19151,
+    "cache_creation_input_tokens": 9679,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 9679
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow in the row buffer. glibc only caught it when the buffer was freed. The cause is a size mismatch, and I couldn't pin down which libpng function applies the transform.\n\n**What the core dump shows**\n- The program aborted in `free()` with \"invalid next size (fast)\". The call came from `LLVMFuzzerTestOneInput` at `libpng_read_fuzzer.cc:145`, where it frees `row_ptr`, the buffer for one image row (0x3296a060).\n- The input's IHDR says 32x32, 16-bit, color type 0 (grayscale). The row buffer should therefore need 32 \u00d7 2 = 64 bytes.\n- The fuzzer calls `png_read_info`, then `png_get_rowbytes`, then `png_malloc` with that value (disassembly at 0x42c868\u20130x42c880). The chunk header is 0x51, which is a 64-byte request, matching the grayscale size.\n- The buffer contents don't match that size. They hold `03 03 03 ff 05 05 05 ff \u2026`, which is 8-bit RGBA: gray expanded to RGB, 16-bit reduced to 8-bit, and a 0xff alpha filler added. That is 32 \u00d7 4 = 128 bytes per row, twice the allocation.\n- The extra bytes ran past the end of the chunk. They overwrote the heap metadata after it, and `free()` caught that.\n\n**Why it happens**\nlibpng applied pixel transforms (gray to RGB, 16-bit to 8-bit, alpha filler) that widen each row. The row size was read before `png_read_update_info` had recalculated it. `png_get_rowbytes` therefore returned the size of the raw grayscale row, not the transformed one.\n\nI didn't find where the transforms get enabled. The fuzzer's own code between `png_read_info` and `png_get_rowbytes` makes no `png_set_*` calls, so they come from elsewhere in the libpng build. The libpng symbols have no debug info, so I couldn't confirm this beyond the disassembly.\n\nRoot cause: The row buffer was sized from `png_get_rowbytes` for the untransformed 16-bit grayscale row (64 bytes). libpng then wrote transformed 8-bit RGBA rows (128 bytes) into it, overflowing the heap chunk and corrupting the next chunk's size field.\n\nFix here: Call `png_read_update_info(png_ptr, info_ptr)` after all `png_set_*` transforms and before `png_get_rowbytes` and the `png_malloc` of `row_ptr` (`libpng_read_fuzzer.cc`, around lines 139\u2013141). Also check that libpng's `png_read_update_info` or `png_read_transform_info` updates `rowbytes` for gray-to-RGB, 16-bit strip and filler transforms.",
+ "error": null
+}

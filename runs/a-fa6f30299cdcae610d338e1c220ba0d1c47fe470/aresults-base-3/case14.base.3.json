@@ -1,0 +1,92 @@
+{
+ "case": "case14",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 57.1,
+ "tool_calls": 24,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case14/sysroot",
+  "core-file /tmp/acases/case14/core",
+  "frame 6",
+  "info locals",
+  "frame 5",
+  "info symbol 0x4b47bd",
+  "disassemble gb_cleanup",
+  "disassemble /s LLVMFuzzerTestOneInput",
+  "disassemble FuzzCheckForBogusWildcard",
+  "info registers rdi rbx",
+  "disassemble check_for_bogus_wildcard",
+  "disassemble check_bad_address",
+  "x/12gx 0x10893c0",
+  "disassemble gb_get_null_terminated",
+  "p pointer_idx",
+  "x/s 0x328dcaf0",
+  "x/4gx 0x328dcaf0-16",
+  "x/4gx 0x1089590",
+  "x/24gx 0x328dea60"
+ ],
+ "turns": 25,
+ "cost_usd": 0.31590000000000007,
+ "usage": {
+  "input_tokens": 34,
+  "cache_creation_input_tokens": 52365,
+  "cache_read_input_tokens": 474320,
+  "output_tokens": 5894,
+  "output_tokens_details": {
+   "thinking_tokens": 2271
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 52365,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1436,
+    "cache_read_input_tokens": 60831,
+    "cache_creation_input_tokens": 700,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 700
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow of the `name` buffer. glibc aborts on the corrupted heap when `gb_cleanup` frees it.\n\n**What I found**\n- The core is a SIGABRT inside `free()`. The call chain is `gb_cleanup` (`fuzz_header.h:36`), called from `LLVMFuzzerTestOneInput` (`fuzz_rfc1035.c:268`). The abort is glibc detecting a smashed heap chunk, not a fault in dnsmasq code.\n- The input's first byte selects mode 7, so the harness ran `FuzzCheckForBogusWildcard`. That function does the following:\n  - It takes a NUL-terminated string from the input with `gb_get_null_terminated` and uses it as `name`.\n  - It copies the rest of the input (2972 bytes here) into a second malloc'd buffer that serves as the \"packet\".\n  - It calls `check_for_bogus_wildcard(packet, len, name, now)`.\n- `check_for_bogus_wildcard` calls `check_bad_address`, which walks the answer records. It expands each compressed DNS name from the packet into `name`. The loop writes each label's bytes, a `.` between labels and a trailing NUL, with no length check against the size of `name`. The only bound is on the expanded name itself, which is capped at 1024 characters (`cmp $0x401`). That is dnsmasq's `MAXDNAME` limit, which assumes a 1025-byte buffer.\n- The freed chunk is `pointer_arr[58]` at `0x328dea70`. Its header says 0x60 bytes, so 88 usable bytes. Its contents are the input's `0x20` space bytes with `.` separators, and they run far past the end of the chunk into the next one. The next chunk is the packet buffer at `0x328dead0`, and its header is overwritten. The `0xff`/space pattern in the dump matches the crashing input.\n\n**Whose bug this is**\n- In real dnsmasq, `name` is `daemon->namebuff`, which is `MAXDNAME` (1025) bytes. The library code relies on that and takes no length argument for `name`.\n- The harness breaks that contract. It hands over a buffer sized to the input string, here 88 bytes, so any packet whose expanded name is longer than that overflows it.\n- I only had disassembly and no source. I read the `check_bad_address` name-expansion loop from the machine code, so I haven't seen it as C.\n\nRoot cause: `FuzzCheckForBogusWildcard` passes `check_for_bogus_wildcard` an input-sized `name` buffer (88 bytes here). `check_bad_address` expands DNS names from the packet into it, up to 1024 characters, and the library never checks `name`'s size. The overflow smashes the adjacent heap chunk, and `free()` aborts in `gb_cleanup`.\n\nFix here: in `FuzzCheckForBogusWildcard` (`/src/fuzz_rfc1035.c`, near line 258), allocate `name` as a zeroed `MAXDNAME`-sized (1025-byte) buffer, like `daemon->namebuff`, instead of using the `gb_get_null_terminated` string. For defence in depth, also pass a buffer size into `check_bad_address`/`check_for_bogus_wildcard` in `rfc1035.c` and check it in the name-expansion loop.",
+ "error": null
+}

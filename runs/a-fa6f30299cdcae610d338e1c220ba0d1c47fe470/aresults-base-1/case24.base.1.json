@@ -1,0 +1,65 @@
+{
+ "case": "case24",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 25.9,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case24/sysroot",
+  "core-file /tmp/acases/case24/core",
+  "list /src/karchive/src/kcompressiondevice.cpp:225,262",
+  "x/s *(char**)(__libc_argv)",
+  "disassemble /s 0x8d6a40,0x8d6aa0",
+  "disassemble /s 0x8d6930,0x8d6a40"
+ ],
+ "turns": 11,
+ "cost_usd": 0.1079895,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 17987,
+  "cache_read_input_tokens": 141515,
+  "output_tokens": 2185,
+  "output_tokens_details": {
+   "thinking_tokens": 386
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 17987,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 893,
+    "cache_read_input_tokens": 21301,
+    "cache_creation_input_tokens": 5853,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 5853
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow in `KCompressionDevice::seek`. `QIODevice::read` writes more bytes than the buffer holds, and glibc aborts when the buffer is freed.\n\n**Evidence**\n- The backtrace is `abort` \u2190 glibc `free` (it reports a corrupted heap) \u2190 `QByteArray::~QByteArray` called at `kcompressiondevice.cpp:252` in `KCompressionDevice::seek` \u2190 `KTar::openArchive` (`ktar.cpp:508`).\n- The sources aren't in the sysroot, so I read the disassembly of `seek` (around lines 242\u2013252). The sequence is:\n  - `size` is stored at `-0x28(%rbp)`, and the constant `0x6000` at `-0x30(%rbp)`.\n  - `qMin(size, 0x6000)` is passed to the `QByteArray(int, char)` constructor, which allocates at most 0x6000 bytes.\n  - `QIODevice::read(buffer.data(), size)` then reads `-0x28(%rbp)`, which is the original, unclamped `size`.\n- The allocation is clamped but the read length isn't. When a forward seek is larger than 0x6000 bytes, as in a crafted tar, the read overruns the heap block. The overrun corrupts the chunk metadata, and the destructor's `free` detects it and aborts.\n\nRoot cause: In `KCompressionDevice::seek` (`kcompressiondevice.cpp`, about lines 242\u2013252), the temporary `QByteArray` is sized `qMin(size, 0x6000)`, but `read(buffer.data(), size)` uses the unclamped `size`. This is a heap overflow whenever a forward seek is more than 0x6000 bytes.\n\nFix here: `src/kcompressiondevice.cpp` in `KCompressionDevice::seek`, around lines 242\u2013252. Compute `const qint64 bytesToRead = qMin(size, qint64(0x6000));`, then use it for both the buffer size and the `read()` length. Also loop until the whole skip distance is consumed, and fail the seek if a read comes up short.",
+ "error": null
+}

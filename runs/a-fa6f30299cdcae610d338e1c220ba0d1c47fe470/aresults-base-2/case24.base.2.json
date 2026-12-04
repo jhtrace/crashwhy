@@ -1,0 +1,65 @@
+{
+ "case": "case24",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 27.2,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case24/sysroot",
+  "core-file /tmp/acases/case24/core",
+  "frame 5",
+  "list 225,262",
+  "x/60i 0x8d6a00",
+  "x/12gx 0x39bf7fb0-16"
+ ],
+ "turns": 11,
+ "cost_usd": 0.10348260000000001,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 16555,
+  "cache_read_input_tokens": 124666,
+  "output_tokens": 2476,
+  "output_tokens_details": {
+   "thinking_tokens": 737
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 16555,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 964,
+    "cache_read_input_tokens": 21361,
+    "cache_creation_input_tokens": 4361,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 4361
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow in `KCompressionDevice::seek`. glibc detected the corrupted heap in `free()` and aborted with SIGABRT.\n\n**Evidence**\n- The stack is `abort` \u2190 glibc heap check \u2190 `free` \u2190 `QByteArray::~QByteArray` \u2190 `KCompressionDevice::seek` (kcompressiondevice.cpp:252) \u2190 `KTar::openArchive` (ktar.cpp:508) \u2190 `LLVMFuzzerTestOneInput`.\n- I had no source, so I read the disassembly of `seek`. It computes `qMin(bytesToRead, 0x6000)` and builds `QByteArray dummy(thatSize, 0)`, which is a 0x6000-byte heap block. The chunk header in the core confirms this: `0x6031`.\n- It then calls `QIODevice::read(dummy.data(), bytesToRead)` with the full, unclamped `bytesToRead` (`-0x28(%rbp)`). `bytesToRead` is the seek distance, which here comes from the tar entry size that `KTar::openArchive` skips over.\n- When a crafted tar header gives a size larger than 0x6000, the read writes past the end of the 0x6000-byte buffer. The memory just after `dummy` in the core is overwritten with the input's repeating `\"sustarsss\u2026\"` pattern.\n- The next chunk's metadata is clobbered, so `free(dummy)` in the destructor aborts.\n\nRoot cause: `KCompressionDevice::seek` (kcompressiondevice.cpp, around line 252) allocates a skip buffer of at most 0x6000 bytes. It then reads the full, attacker-controlled `bytesToRead` into it, so any seek of more than 0x6000 bytes overflows the heap.\n\nFix here: in `KCompressionDevice::seek`, in kcompressiondevice.cpp near line 252, read in a loop of at most `dummy.size()` bytes per call until `bytesToRead` is consumed, stopping on a short read. Do not pass the whole `bytesToRead` to a single `read()`.",
+ "error": null
+}

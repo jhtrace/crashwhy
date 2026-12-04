@@ -1,0 +1,75 @@
+{
+ "case": "case15",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 45.4,
+ "tool_calls": 14,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 9",
+  "list fuzz_sudoers.c:30,65",
+  "x/80xg 0x2a875ee0-0x20",
+  "x/24xg 0x2a876df0-0x40",
+  "x/12xg 0x2a87c110-0x10",
+  "disassemble /s 0x4b4a67-80,0x4b4a70",
+  "x/s 0x2a87c110",
+  "x/8s 0x2a876e60",
+  "info symbol 0x00007fda1b6e5b78",
+  "info functions chroot|runcwd|runchroot|free_cmndspec|cmndspec",
+  "info functions chroot",
+  "info functions free_"
+ ],
+ "turns": 15,
+ "cost_usd": 0.12390260000000002,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 14865,
+  "cache_read_input_tokens": 133366,
+  "output_tokens": 5107,
+  "output_tokens_details": {
+   "thinking_tokens": 2657
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 14865,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1344,
+    "cache_read_input_tokens": 23006,
+    "cache_creation_input_tokens": 1027,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1027
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption that glibc caught in `fclose()`. The corruption happened earlier, in the sudoers parser, and I could not pin down the exact bad write.\n\n**What the core shows**\n- The process died with SIGABRT. glibc 2.23 printed `*** Error in fuzz_sudoers: corrupted size vs. prev_size: 0x2a876df0 ***`.\n- The stack is `abort`, then `free`, `_IO_setb`, `_IO_file_close_it`, `fclose`, then `LLVMFuzzerTestOneInput` at `regress/fuzz/fuzz_sudoers.c:59`. That is the `fclose(sudoersin)` after the harness has called `sudoersparse()` and `init_parser(NULL, 0, 1)`.\n- `fclose` is only where glibc noticed. When it freed the FILE and stdio buffer, it merged them with neighbouring heap chunks and found chunk headers that didn't match.\n- The bad region at `0x2a876df0` is a run of 0x20-byte chunks.\n  - These match sudoers parser `struct member` allocations: a next pointer, a string pointer, and a text fragment, `0x73746c6e6962`, which is \"binlts\".\n  - Some of these chunks are already in glibc's free-list state (their fd/bk point into `main_arena`).\n  - Their neighbours have mismatched sizes. The chunk at `0x2a876df0` has size 0x20, but the next chunk's `prev_size` is 0x60.\n  - So parser nodes were written or freed after the chunk had already been released or merged. That is a use-after-free or double free of member nodes, not an overflow from the input buffer. The input buffer, the fmemopen data at `0x2a87c110`, looks intact.\n- The input is a malformed sudoers file: \"These should be syntax errors\", with `CHROOT=`, `CWD=` and `runchroot=` options and garbage `0xd5` bytes. It makes `sudoersparse()` take its syntax-error recovery path.\n- `sudoersparse()` and the parse-tree free routines in `gram.y` are the only modules with debug info that touch these nodes. The core has no source for them, so I could not name the exact line.\n\nRoot cause: Heap corruption in the sudoers parser. On a syntax-error input, `member` nodes (and the `cmndspec`/`privilege` lists that own them) get freed or modified twice, or after being freed. This damages glibc's chunk headers, and `fclose(sudoersin)` at `fuzz_sudoers.c:59` is where glibc detected it.\n\nFix here: Start in `gram.y`, in `free_member`, `free_members`, `free_cmndspecs`, `free_privilege` and `free_userspec` (around lines 1394\u20131570), plus the grammar error-recovery actions. Make sure each node is freed once and never put on a list after it has been freed, including the partially built lists on the `error` path. To find the exact write, rerun the same input under ASan or valgrind.",
+ "error": null
+}

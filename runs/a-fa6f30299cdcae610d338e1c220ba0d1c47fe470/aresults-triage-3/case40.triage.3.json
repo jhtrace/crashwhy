@@ -1,0 +1,85 @@
+{
+ "case": "case40",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 39.9,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 8",
+  "list cmscgats.c:2415,2445",
+  "list cmscgats.c:1085,1115",
+  "bt 12",
+  "frame 7",
+  "info locals",
+  "x/6gx p",
+  "x/24gx 0x3d90b180-0x20",
+  "x/40i 0x4b6300",
+  "x/6gx 0x3d90b170+0x5010",
+  "x/16gx 0x3d90b0f0",
+  "x/4gx 0x3d910170",
+  "x/s 0x3d90a0e0",
+  "x/12gx 0x3d910120",
+  "x/8gx 0x3d90b170+0x4f00",
+  "x/6gx 0x3d910180",
+  "x/8gx 0x3d90b180"
+ ],
+ "turns": 20,
+ "cost_usd": 0.12385180000000001,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 15156,
+  "cache_read_input_tokens": 174438,
+  "output_tokens": 4574,
+  "output_tokens_details": {
+   "thinking_tokens": 1748
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15156,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1405,
+    "cache_read_input_tokens": 23305,
+    "cache_creation_input_tokens": 1019,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1019
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption that the fuzzer's input caused. It is detected in `cmsIT8Free`, but the overflow happened earlier, while the IT8 file was being parsed. I couldn't read the source, because `cmscgats.c` isn't on the machine. The identification of the overflowing table below comes from heap contents and call sites, not from reading the code.\n\n**What the core shows**\n- glibc aborted with \"double free or corruption (!prev)\". The call chain is `LLVMFuzzerTestOneInput` \u2192 `cmsIT8LoadFromMem` (cmscgats.c:2439, error cleanup) \u2192 `cmsIT8Free` (cmscgats.c:1110) \u2192 `_cmsFree(0x3d90b180)`.\n- That block is a 0x5000-byte (20 KB) allocation from the IT8 memory sink. It is zero-filled at its start.\n- Its tail is full of an ascending run of pointers, each equal to the previous one plus 8. The run starts around `0x3d910070` and continues past the end of the block.\n- The run overwrites the next chunk's size field at `0x3d910188`, which now holds the pointer `0x3d911260`. Its low bit is 0, so glibc sees \"previous chunk not in use\", and `free` aborts.\n- The block just before it is full of `'a'` bytes, which come from the fuzzer input.\n- The table is a pointer array that is written by index. It looks like the IT8 per-table sample/patch data array (`Tab[].Data`), whose size comes from the declared `NUMBER_OF_FIELDS` and `NUMBER_OF_SETS`. That is my inference. I did not confirm it in the source.\n\nWrites into that array are not bounds-checked against the size it was allocated with. A crafted file can change the field or set counts after the array is allocated, or set data at an index beyond them. The array then gets more pointers than it has room for.\n\nRoot cause: In the IT8 parser (`cmscgats.c`), the per-table data array (`Tab[].Data`, written by `AllocateDataSet`/`SetData`) is overrun with sample pointers past its 0x5000-byte allocation. A malformed file's field and set counts, or an index, don't match the allocated size. This corrupts the next heap chunk's header, and the abort happens later in `cmsIT8Free`.\n\nFix here: `cmscgats.c`, in the code that allocates and fills the data table (`AllocateDataSet`, `SetData`, and the `NUMBER_OF_FIELDS`/`NUMBER_OF_SETS` handling). Check the sample and patch indices against the allocated `nSamples` and `nPatches`, and reject the file if they don't fit. Don't let those counts change after the array is allocated.",
+ "error": null
+}

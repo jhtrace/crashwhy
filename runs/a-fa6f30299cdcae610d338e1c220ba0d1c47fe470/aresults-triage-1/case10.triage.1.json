@@ -1,0 +1,87 @@
+{
+ "case": "case10",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 45.9,
+ "tool_calls": 20,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 9",
+  "info locals",
+  "list grfmt_png.cpp:400,450",
+  "x/20gx 0x5631dac53500",
+  "x/8gx 0x5631dac1bb50",
+  "frame 8",
+  "info locals",
+  "p *(cv::UMatData*)0x5631dac26960",
+  "frame 5",
+  "x/12gx 0x5631dac26950",
+  "x/14i 0x00005631a7e9b03b-50",
+  "info registers rbx r12 r13 r14 r15 rbp",
+  "x/8gx 0x5631dac53508",
+  "x/12i 0x5631a7e97460",
+  "bt 8",
+  "frame 9",
+  "p *(png_info*)info_ptr",
+  "p *this"
+ ],
+ "turns": 21,
+ "cost_usd": 0.1790752,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 26453,
+  "cache_read_input_tokens": 177532,
+  "output_tokens": 5547,
+  "output_tokens_details": {
+   "thinking_tokens": 2566
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 26453,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1189,
+    "cache_read_input_tokens": 28641,
+    "cache_creation_input_tokens": 6977,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 6977
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Status: I found the crash site. The Mat's heap block is corrupted, and it looks like the APNG frame offset is the cause. Summary below.\n\n**What happened**\n- `core_fuzzer` aborted with glibc's \"free(): invalid pointer\". The abort came from `cv::Mat::~Mat` \u2192 `Mat::release` \u2192 `Mat::deallocate` (matrix.cpp:739). That destructor ran at the end of `Mat::copyTo`, called from `PngDecoder::readData` (grfmt_png.cpp:445), which `imdecode` called.\n- The Mat being freed is the 150\u00d7150, 4-channel buffer `frameCur`/`mat_cur`. It is 90000 bytes, from `0x5631dac3d580` to `0x5631dac53510`.\n- The `UMatData` heap chunk sits right after that buffer, at `0x5631dac53520`. It is all zeros, and so is the chunk header at `0x5631dac53518`. A healthy `UMatData` (the one for `dst`) holds real pointers and sizes. So something wrote zeros past the end of the 90000-byte buffer and wiped the next chunk's header and contents. glibc then rejected the free.\n- The input is an APNG (animated PNG). `PngDecoder` holds `m_frame_count=40`, `m_is_fcTL_loaded=true`, and `w0=h0=150`. Its `x0` is **512** and `y0` is 0, on a canvas that is only 150 pixels wide (600 bytes per row).\n- Each frame (`frameRaw`, `frameNext`, `frameCur`) is 150\u00d7150 RGBA. A frame that starts at x=512 lands entirely outside the 150-pixel-wide canvas. Copying or compositing its rows at `x0*4` bytes into each row writes past the end of the buffer, and past the last row it runs into the next heap chunk.\n\nI couldn't read the source in this environment, because the `/src` tree isn't present. So the exact copy loop is inferred from the decoder state and the heap contents, not read directly.\n\nRoot cause: In the APNG path of `PngDecoder`, the `fcTL` frame offset and size (`x0=512`, `y0`, `w0`, `h0`) are never checked against the 150\u00d7150 canvas. The frame is then blitted at `x0*4` bytes into each row, which writes past the end of the 90000-byte frame buffer. That zeroes the following `UMatData` chunk's header, so `Mat::deallocate` aborts on free.\n\nFix here: `modules/imgcodecs/src/grfmt_png.cpp`, in the `fcTL` chunk handling and the frame compositing code that reads `x0`/`y0`/`w0`/`h0`. Reject any frame where `x0 + w0 > m_width` or `y0 + h0 > m_height` (check with 64-bit or overflow-safe arithmetic). Also make sure the frame buffers and row pointers are never used with a frame larger than the canvas.",
+ "error": null
+}

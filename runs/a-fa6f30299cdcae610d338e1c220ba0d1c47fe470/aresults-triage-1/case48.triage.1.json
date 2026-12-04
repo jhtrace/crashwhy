@@ -1,0 +1,85 @@
+{
+ "case": "case48",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 60.9,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 3",
+  "info locals",
+  "info sharedlibrary",
+  "frame 3",
+  "info locals",
+  "info registers",
+  "x/12i $pc-30",
+  "info proc mappings",
+  "info files",
+  "frame 0",
+  "info registers rip rsp rdi rsi rdx rcx r8 r9",
+  "x/14i 0x46dbf2-40",
+  "info registers rax rbx rbp r10 r11 r12 r13 r14 r15",
+  "disassemble /r put_bilin_2d_hv_c,+0x180",
+  "x/wx $rsp+0xc",
+  "x/gx $rsp+0x20",
+  "x/6gx $rsp+0x20b8"
+ ],
+ "turns": 20,
+ "cost_usd": 0.259024,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 41087,
+  "cache_read_input_tokens": 240920,
+  "output_tokens": 7054,
+  "output_tokens_details": {
+   "thinking_tokens": 3994
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 41087,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2520,
+    "cache_read_input_tokens": 49097,
+    "cache_creation_input_tokens": 1155,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1155
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "Status: I've read the crash state in gdb. The crash is inside ffmpeg's VP9 decoder, not opus. I've traced it to the point where a loop counter goes wrong.\n\n**What crashed**\n- The SIGSEGV is in `put_bilin_2d_hv_c` (`do_bilin_2d_c`, `libavcodec/vp9dsp_template.c:2189`). It is the second, vertical pass of the bilinear filter. The call path is `ff_vp9_decode_block` \u2192 `inter_recon` \u2192 `inter_pred_16bpp` \u2192 `mc_chroma_unscaled` \u2192 `put_bilin_16hv_c`.\n- The fault address is `0x7ffe1936d020`. That is 0x20 bytes past the end of the stack mapping, which ends at `0x7ffe1936d000`.\n- The faulting read is `[r12+rbp*2+0x80]`. `r12` walks the function's local `tmp[]` buffer, which has a 64-element stride (0x80 bytes per row). `r12` is 0x5400 bytes past the start of `tmp`, which is 168 rows. A 16-row block should never get past row 17.\n- The pass-2 row counter `r13` is `0xffffff58`, which is -168. It started at 0 and was decremented 168 times.\n- The caller's saved stack slot (`[rsp+0x20]`) also holds 0.\n\n**Why**\n- The block height passed down to the filter is 0, and the caller does not check it.\n- The pass-2 loop is a do-while, `do { \u2026 } while (--h)`. With h = 0 it decrements to -1 and keeps going for about 4 billion rows. It reads far past the 65-row `tmp` array and runs off the top of the stack.\n- Pass 1 ran only h+1 = 1 row, so nothing was overwritten. This is a runaway read, not memory corruption.\n\n**Limits of this analysis**\n- Frame 3's locals are optimized out, and the source files aren't on this machine. I didn't confirm exactly where the zero height comes from. Check the `bh` computation for the chroma planes in `inter_pred_16bpp` (`vp9_mc_template.c` around line 418, and `vp9recon.c` around line 365).\n- The 16-bit-per-pixel (16bpp) path (`bytesperpixel=2`) and an odd `ref_u`/`ref_v` pointer (`0x3472aec6`) suggest a malformed VP9 stream. That is a guess, not something I verified.\n- The stack contains no opus frames, so I can't tie this crash to the opus library.\n\nRoot cause: A block height of 0 reaches `put_bilin_16hv_c`. Its second pass is a do-while loop, so the row counter wraps below zero and the loop reads far past the stack-local `tmp[]` array until it runs off the end of the stack. The crash is in ffmpeg's VP9 decoder (`vp9dsp_template.c:2189`), not in opus. I could not confirm where the zero height is computed.\n\nFix here: Make the chroma block height in `mc_chroma_unscaled` / `inter_pred_16bpp` (`vp9recon.c:365`, `vp9_mc_template.c:418`) never reach the filter as 0, for example by rejecting or clamping it where it is computed. Also make the `do_bilin_2d_c` loops in `vp9dsp_template.c` (~line 2189) safe for h == 0 by using `for (i = 0; i < h; i++)` instead of `do \u2026 while (--h)`. If you expected this to be an opus crash, this core and binary are the wrong pair.",
+ "error": null
+}

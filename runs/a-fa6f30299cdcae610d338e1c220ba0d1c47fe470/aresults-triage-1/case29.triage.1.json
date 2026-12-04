@@ -1,0 +1,63 @@
+{
+ "case": "case29",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 18.8,
+ "tool_calls": 8,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 6",
+  "info locals",
+  "p *bridge",
+  "x/8i $pc-30",
+  "x/6gx 0x20030990",
+  "x/8gx 0x2002f1e8-16"
+ ],
+ "turns": 9,
+ "cost_usd": 0.0611136,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 8526,
+  "cache_read_input_tokens": 84016,
+  "output_tokens": 1858,
+  "output_tokens_details": {
+   "thinking_tokens": 461
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8526,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1077,
+    "cache_read_input_tokens": 17106,
+    "cache_creation_input_tokens": 585,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 585
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm checking what the bridge's address pointers point at. So far, `config__bridge_cleanup` frees `addresses[0].address`, and that pointer doesn't look like a heap allocation.\n\nThe `addresses` array holds two entries. They are `0x2002f1e8` and `0x2002f200`, 24 bytes apart. Both sit inside one large 0x3f0-byte heap chunk, at offsets 8 and 32 from its start. The chunk's contents are config text: `...1\\0notifications\\0false`. That is the config-line read buffer, not separately allocated strings. The \"invalid pointer\" abort comes from `free()` being handed a pointer into the middle of that buffer. The header word before it reads 0. This isn't an overrun, and I didn't find any earlier heap damage.\n\nI had no source (`conf.c` wasn't available), so I'm inferring the parsing code from the data. The bridge `address` or `addresses` parsing in `conf.c` appears to store pointers to tokens inside the line buffer. It doesn't `mosquitto_strdup` them. The `bridge->name` pointer and the other string fields are NULL, so the config was only partly parsed. That is typical of a fuzz input with a malformed bridge section.\n\nRoot cause: In the config parser, the bridge `address` entries (`bridge->addresses[i].address`) are set to pointers inside the temporary config-line buffer, not to their own heap copies. `config__bridge_cleanup` (conf.c:442) then calls `mosquitto__free` on those interior pointers, and glibc aborts with \"free(): invalid pointer\".\n\nFix here: In the `address`/`addresses` handling in `conf.c`'s config parsing (the `config__read_file_core` bridge branch), store `mosquitto__strdup(token)` for each address and check for NULL. If the code deliberately keeps non-owned pointers, change `config__bridge_cleanup` at conf.c:442 so it doesn't free them. Making the parser copy the strings is the better fix.",
+ "error": null
+}

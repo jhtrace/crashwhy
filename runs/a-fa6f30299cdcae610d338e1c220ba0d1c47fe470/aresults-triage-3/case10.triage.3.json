@@ -1,0 +1,95 @@
+{
+ "case": "case10",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 51.1,
+ "tool_calls": 24,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 9",
+  "info locals",
+  "list grfmt_png.cpp:380,450",
+  "frame 9",
+  "p img",
+  "x/12gx 0x5631dac1bb50",
+  "x/12gx 0x5631dac53500",
+  "bt 12",
+  "frame 5",
+  "info locals",
+  "x/6i $pc-20",
+  "p *this",
+  "x/12gx 0x5631dac53520",
+  "x/8gx 0x5631dac3d570",
+  "frame 9",
+  "p *(struct {unsigned w,h; unsigned long long a,b,c; unsigned char x[24];}*)0x5631dac26f70",
+  "x/40gx 0x5631dac3d580+90000-0x100",
+  "frame 5",
+  "info symbol 0x5631a978e490",
+  "x/30i $pc-110",
+  "frame 8",
+  "x/14i $pc-60"
+ ],
+ "turns": 25,
+ "cost_usd": 0.173583,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 23306,
+  "cache_read_input_tokens": 204750,
+  "output_tokens": 5984,
+  "output_tokens_details": {
+   "thinking_tokens": 2704
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 23306,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 934,
+    "cache_read_input_tokens": 30519,
+    "cache_creation_input_tokens": 1955,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1955
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I couldn't pin the corruption to one line, because the OpenCV sources aren't on this machine. The evidence points to one thing, though: a `UMatData` whose memory had already been zeroed or freed was released a second time.\n\n**What the dump shows**\n- The process aborted with `free(): invalid pointer`. The stack is `PngDecoder::readData` (`grfmt_png.cpp:445`), then `Mat::copyTo` (`copy.cpp:369`), then the destructor of a temporary `Mat` (`rbp-0x2c0`), then `Mat::release` and `Mat::deallocate` (`matrix.cpp:739`).\n- That temporary is a 150\u00d7150 `CV_8UC4` Mat of 90000 bytes, which is the decoder's `mat_cur`. It still points at the data buffer at `0x5631dac3d580` and still has its `StdMatAllocator`.\n- `deallocate` calls the allocator's `deallocate(u_)` with `u_ = 0x5631dac53520`. That `UMatData` memory, and the heap chunk header just before it at `0x5631dac53510`, are all zeros. A live `UMatData` would have a vtable pointer, refcount and data pointers there.\n- The zeroed header was read as a bad chunk, so `free` aborted. The reference count had to read 1 for the code to reach `deallocate`, so the memory was wiped or freed after that check. That means the `UMatData` was already released, or its heap block was overwritten, before this destructor ran.\n- The other three threads are idle, spinning in `__libcpp_thread_yield`.\n\n**What I couldn't confirm**\n- I couldn't find the exact earlier statement that released or overwrote the `UMatData`.\n- The PNG header fields (bit depth and channel count) weren't readable, so I couldn't test whether the row buffer overruns the 600-byte-per-row Mat.\n\nRoot cause: In the PNG decode path, the decoder's 150\u00d7150 `CV_8UC4` Mat shares a `UMatData` with its `copyTo` temporary. That `UMatData` had already been released or zeroed before the temporary's destructor ran. The second release made `Mat::deallocate` call `free()` on a block with a zeroed chunk header.\n\nFix here: `PngDecoder::readData` in `modules/imgcodecs/src/grfmt_png.cpp` around line 445. Make `mat_cur` and the `copyTo` result have exactly one owner, for example by decoding straight into `img` or using `std::move`. Also check that the row pointers and `png_read_image` writes can't exceed `mat_cur`'s rows \u00d7 step of 150 \u00d7 600 bytes. Check that bound against the PNG's real bit depth and channel count. Run it under ASan to find the first bad write or double free.",
+ "error": null
+}

@@ -1,0 +1,75 @@
+{
+ "case": "case20",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 22.8,
+ "tool_calls": 14,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "bt 8",
+  "frame 1",
+  "x/30i 0x4e7463-90",
+  "info line *0x4e7463",
+  "info frame",
+  "x/40gx $sp",
+  "info symbol 0x4dbd95",
+  "info symbol 0x4dabe6",
+  "info symbol 0x4d8f8e",
+  "info symbol 0x4d7f61",
+  "info symbol 0x4d5bd6",
+  "x/12i ak_verification_failed"
+ ],
+ "turns": 15,
+ "cost_usd": 0.0808802,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 11186,
+  "cache_read_input_tokens": 102042,
+  "output_tokens": 2590,
+  "output_tokens_details": {
+   "thinking_tokens": 413
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 11186,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 972,
+    "cache_read_input_tokens": 18638,
+    "cache_creation_input_tokens": 1714,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1714
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The parser crashed on a verification failure (`SIGILL` from `ak_verification_failed`) while deeply nested inside itself. The core file has no source, so I couldn't read the failing line. My conclusion about unbounded recursion comes from the stack contents and the disassembly.\n\n- **Where it died:** `ak_verification_failed` (`AK/Assertions.cpp:71`) was reached at `PosixParser.cpp:1328` in `parse_compound_list`. That is the return point right after the `parse_term()` call.\n- **Why the backtrace stops:** gdb reports a corrupt stack because the frames are repeated copies of one cycle. Raw stack memory from `$sp` shows the same five return addresses over and over (`0x4dbd95`, `0x4dabe6`, `0x4d8f8e`, `0x4d7f61`, `0x4d5bd6`). The sixth, `0x4e7463`, is the `parse_compound_list` return point itself.\n- **The cycle:** the addresses resolve to `parse_brace_group`, `parse_compound_command`, `parse_command`, `parse_pipe_sequence` and `parse_and_or`. Together with `parse_compound_list` and `parse_term`, that is the loop for a `{ \u2026 }` group.\n- **What the input looks like:** the fuzz input is almost certainly many nested `{` groups, for example `{ { { { \u2026`. Each level adds a full set of parser frames, and nothing limits the nesting depth.\n- **What I didn't confirm:** I didn't check how much stack was left at the crash, so I can't tell whether the failed check was a depth or stack-limit check or something else.\n\nRoot cause: The POSIX shell parser in `Userland/Shell/PosixParser.cpp` has no nesting-depth limit. Nested `{ }` groups make `parse_compound_list`, `parse_and_or`, `parse_pipe_sequence`, `parse_command`, `parse_compound_command` and `parse_brace_group` recurse without bound until a verification fails (`ak_verification_failed`, `SIGILL`).\n\nFix here: `Userland/Shell/PosixParser.cpp`, in the recursive entry points (`parse_compound_list` at about line 1328, and `parse_brace_group`/`parse_compound_command`). Add a nesting-depth counter and, past a sane limit, fail with a syntax error instead of recursing or hitting a `VERIFY`.",
+ "error": null
+}

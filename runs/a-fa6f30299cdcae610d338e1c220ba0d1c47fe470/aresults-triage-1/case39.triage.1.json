@@ -1,0 +1,65 @@
+{
+ "case": "case39",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 24.0,
+ "tool_calls": 9,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "bt -full 14",
+  "x/12gx 0x31807e04-16",
+  "p *(xmlEntity*)0x31823af0",
+  "p *(xmlNode*)0x318243e0",
+  "p ((xmlParserCtxt*)0x31803b40)->dict",
+  "p *((xmlParserCtxt*)0x31803b40)->myDoc",
+  "p ((xmlParserCtxt*)0x31803b40)->dictNames"
+ ],
+ "turns": 10,
+ "cost_usd": 0.07542979999999999,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 10060,
+  "cache_read_input_tokens": 86318,
+  "output_tokens": 2653,
+  "output_tokens_details": {
+   "thinking_tokens": 969
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 10060,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1344,
+    "cache_read_input_tokens": 18069,
+    "cache_creation_input_tokens": 1156,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1156
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I've traced the crash far enough to name a cause. The remaining uncertainty is which code path created the document.\n\nThe abort is glibc's `munmap_chunk(): invalid pointer`. It comes from `xmlFreeDoc`, called from `xmlParseDocument` at parser.c:10841. That call is in the error cleanup after the parse failed. It frees the DTD, then the entity table, then the entity `a`, then its children via `xmlFreeNodeList` (tree.c:3733).\n\n- **The bad pointer:** The node being freed is an element named `\"comment\"`. Its `name` is at 0x31807dfc, in the middle of a dictionary string pool block. It was never malloc'd on its own. glibc read the bytes just before it, which are the text `\"comment\"`, as a chunk header (0x746e656d6d6f63).\n- **Why it was freed anyway:** The parser context uses a dictionary (`ctxt->dict = 0x318052b0`, `dictNames = 1`), so node names were interned in that dictionary. But `ctxt->myDoc->dict` is NULL. That document has version `\"SAX compatibility mode document\"` and was created without the dictionary being attached.\n- **What the free path does:** `xmlFreeNodeList` and `xmlFreeEntity` read `dict = doc->dict`. Because it is NULL, they treat the names as heap strings and call `xmlFree` on them.\n\n**Root cause:** The parser built a document, `myDoc`, without setting `doc->dict = ctxt->dict`, even though `ctxt->dictNames` was on. The entity's children therefore carry dictionary-owned names. When the error path called `xmlFreeDoc`, it freed those names as if they were malloc'd, which glibc caught as an invalid pointer.\n\n**Fix here:** Fix the code that creates the compat-mode document, most likely the `xmlNewDoc` fallback in the SAX2 entity and internal-subset handlers in SAX2.c, such as `xmlSAX2EntityDecl`. It should set `doc->dict = ctxt->dict` and call `xmlDictReference` whenever `ctxt->dictNames` is set, as `xmlSAX2StartDocument` does. As a second check, make sure `xmlParseDocument`'s error path (parser.c:10841) doesn't free a document whose dictionary was never attached.",
+ "error": null
+}

@@ -1,0 +1,71 @@
+{
+ "case": "case17",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 33.4,
+ "tool_calls": 13,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case17/sysroot",
+  "core-file /tmp/acases/case17/core",
+  "frame 3",
+  "info source",
+  "print *r",
+  "print *(EVP_PKEY*)0xd672d00",
+  "disassemble /s 0x51270c-40,0x51270c+8",
+  "info line *0x4bb9af",
+  "disassemble /s 0x4bb8e0,0x4bb9b4"
+ ],
+ "turns": 14,
+ "cost_usd": 0.1179846,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 17666,
+  "cache_read_input_tokens": 138406,
+  "output_tokens": 3344,
+  "output_tokens_details": {
+   "thinking_tokens": 1118
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 17666,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1380,
+    "cache_read_input_tokens": 20737,
+    "cache_creation_input_tokens": 6095,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 6095
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a double free of a `DH` object on an error path in `tls_process_ske_dhe()`. It is not a memory-corruption bug in the fuzz harness or in the input parser.\n\n**Evidence from the core**\n- The program died with SIGABRT. The stack is `OPENSSL_die` \u2190 `DH_free` (`dh_lib.c:132`) \u2190 `evp_pkey_free_it` \u2190 `EVP_PKEY_free` \u2190 `tls_process_ske_dhe` (`statem_clnt.c:2180`) \u2190 `tls_process_key_exchange` \u2190 `read_state_machine`. The input is a 465-byte ServerKeyExchange from `/tmp/poc`.\n- `DH_free` aborts because the DH's `references` field is `-1`. That means it was already freed once and this is a second free.\n- The EVP_PKEY being freed (`0xd672d00`) holds the same DH, `dh = 0xd6708b0`, so the DH was attached to the key with `EVP_PKEY_assign_DH`. That call transfers ownership of the DH to the key.\n- The error-cleanup block calls `DH_free(dh)` at line 2179 and then `EVP_PKEY_free(peer_tmp)` at line 2180. The first call drops the refcount to 0. The second call, through the key, takes it to -1 and triggers `OPENSSL_die`.\n- The error path that was taken is the one that calls `ossl_statem_fatal` with `ERR_R_BN_LIB` at line 2119. It comes after the DH was assigned to the key. The DH's parameters are partly set (`p` is set, `q` and `g` are NULL), so a later step failed on this malformed input.\n\nI only had disassembly for `statem_clnt.c` because the source files aren't on disk. The line mapping comes from the debug info, so it is reliable. The exact check at line 2119 that fails is inferred from the reason code, not read from source.\n\nRoot cause: In `tls_process_ske_dhe()`, `EVP_PKEY_assign_DH(peer_tmp, dh)` hands ownership of `dh` to `peer_tmp`. The local `dh` is not set to NULL afterwards. A later failure (a BN error on malformed DH parameters) goes to the common cleanup, which frees the DH twice: `DH_free(dh)` at `statem_clnt.c:2179`, then `EVP_PKEY_free(peer_tmp)` at `statem_clnt.c:2180`.\n\nFix here: `ssl/statem/statem_clnt.c`, in `tls_process_ske_dhe()`. Set `dh = NULL` right after a successful `EVP_PKEY_assign_DH()`, so the cleanup at lines 2179\u20132180 does not free it again. Alternatively, drop the `DH_free(dh)` when the DH has been assigned.",
+ "error": null
+}

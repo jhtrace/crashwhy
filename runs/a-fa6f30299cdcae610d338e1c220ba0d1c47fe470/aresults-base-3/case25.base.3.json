@@ -1,0 +1,89 @@
+{
+ "case": "case25",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 57.3,
+ "tool_calls": 22,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case25/sysroot",
+  "core-file /tmp/acases/case25/core",
+  "frame 19",
+  "info source",
+  "x/s 0x562ed1f571d0+300",
+  "x/40gx 0x562ed1f571d0-16",
+  "x/12gx 0x562ed1f571d0+98336-32",
+  "x/4gx 0x562ed1f571c0+0x20010-8",
+  "x/s 0x562ed1f571d0+98336-1000",
+  "x/s *(char**)&__abort_msg + 8",
+  "info symbol 0x00007fd50ba7e2da",
+  "find /b 0x7ffd3abb0000, 0x7ffd3abc0000, \"malloc(\"",
+  "info proc mappings",
+  "frame 21",
+  "info locals",
+  "info functions escapeUtf8Char|calcEscapedStringSize|escapeString",
+  "info functions oatpp::data::share|oatpp::utils::String|Serializer::serializeString|Utils::",
+  "info functions oatpp::json"
+ ],
+ "turns": 23,
+ "cost_usd": 0.21483399999999997,
+ "usage": {
+  "input_tokens": 32,
+  "cache_creation_input_tokens": 30560,
+  "cache_read_input_tokens": 337300,
+  "output_tokens": 5880,
+  "output_tokens_details": {
+   "thinking_tokens": 2603
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 30560,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1112,
+    "cache_read_input_tokens": 35706,
+    "cache_creation_input_tokens": 4020,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 4020
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The process aborted inside glibc's `malloc`, because the heap was already corrupted. I couldn't pin down the exact overflowing line. The source isn't on this machine, and the first corrupted write left no trace on the crash stack.\n\n**Evidence**\n- Backtrace: `LLVMFuzzerTestOneInput` calls `ObjectMapper::writeToString`. That calls `BufferOutputStream::toString`, then the `oatpp::String` constructor, then `operator new(98344)`, then `malloc`, then `abort`.\n- The `new` itself is ordinary. Glibc 2.31 aborted on its own heap integrity check.\n- Heap layout:\n  - The output buffer chunk is 0x20010 bytes and holds 98336 bytes of JSON.\n  - The top chunk right after it has size `0xe19`, so it ends at `\u202677fe8`, which isn't page-aligned.\n  - A healthy top chunk ends on a page boundary. Glibc's `sysmalloc` asserts on exactly this when `malloc` has to grow the heap, which this 98 KB request does. So the top-chunk size was overwritten by an earlier heap overflow.\n- The serialized JSON is also wrong:\n  - The serializer settings have `includeNullFields = true` and `escapeFlags = 3`.\n  - After `\"a\":{` the key is `'\\x9d`, which isn't valid UTF-8. A later key is `\\xff k\u2026`.\n  - These are followed by tens of thousands of `\\u0000` escapes.\n- Together this points to the JSON string escaper. Input with invalid UTF-8 or NUL bytes gets written to a buffer sized by a separate pass. The two passes disagree for such bytes, so the write runs past the end of the buffer.\n\nThe functions involved are `oatpp::json::Utils::calcEscapedStringSize` and `Utils::escapeUtf8Char`, both in `src/oatpp/json/Utils.cpp`. They are called from `Utils::escapeString` and `Serializer::serializeString` in `Serializer.cpp`. I didn't disassemble them, so the exact mismatch is inferred, not confirmed.\n\nRoot cause: the JSON string escaper (`oatpp::json::Utils::escapeString`, which uses `calcEscapedStringSize` and `escapeUtf8Char`) writes more bytes than it sized the buffer for when it meets invalid UTF-8 or NUL bytes. That overflows a heap buffer and overwrites the top chunk's size field. The next `malloc`, for the final `String` copy, detects it and aborts.\n\nFix here: `src/oatpp/json/Utils.cpp`. Make `calcEscapedStringSize` and `escapeUtf8Char` agree on the output length for every byte sequence, including invalid UTF-8 and `\\u0000` escapes. Bound the writes in `escapeString` to the computed size. Then re-run this input under ASan to confirm.",
+ "error": null
+}

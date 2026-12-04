@@ -1,0 +1,107 @@
+{
+ "case": "case04",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 81.5,
+ "tool_calls": 31,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case04/sysroot",
+  "core-file /tmp/acases/case04/core",
+  "frame 6",
+  "info source",
+  "x/12i $pc-30",
+  "x/30i gb_cleanup",
+  "x/20i rrfilter",
+  "frame 5",
+  "p/x $rbx",
+  "info symbol 0x1088598",
+  "x/gx 0x1088598",
+  "x/8gx 0x3daa98a0-16",
+  "x/16gx 0x3daa98a0+0x30",
+  "disassemble /s LLVMFuzzerTestOneInput",
+  "x/48gx 0x3daa98f0",
+  "x/4gx 0x3daa9890-0x60",
+  "info address hash_questions",
+  "x/45i gb_get_null_terminated",
+  "x/16gx &pointer_arr",
+  "x/12gx *(long*)&pointer_arr - 16",
+  "x/12gx (char*)&pointer_arr+400",
+  "x/s 0x3daa9820",
+  "x/24i fuzz_blockdata_cleanup",
+  "p strlen((char*)0x3daa98a0)",
+  "x/24i get_null_terminated",
+  "x/40i 0x4b29fb",
+  "disassemble hash_questions"
+ ],
+ "turns": 32,
+ "cost_usd": 0.3554775,
+ "usage": {
+  "input_tokens": 46,
+  "cache_creation_input_tokens": 54156,
+  "cache_read_input_tokens": 562415,
+  "output_tokens": 8252,
+  "output_tokens_details": {
+   "thinking_tokens": 4339
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 54156,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 979,
+    "cache_read_input_tokens": 43617,
+    "cache_creation_input_tokens": 19706,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 19706
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow. `free()` aborted in `gb_cleanup` because the heap metadata had already been overwritten earlier in the run.\n\n- **Where it aborted:** `raise`, `abort`, glibc heap check, `free`, then `gb_cleanup` (`fuzz_header.h:36`), called from `LLVMFuzzerTestOneInput` (`fuzz_util.c:63`).\n- **What was corrupted:** the chunk being freed (`pointer_arr[59]`, `0x3daa98a0`) is a 0x60-byte chunk, which fits the 76-byte (0x4c) buffer that `gb_get_null_terminated` returns. Its own header (`0x61`) is intact. The next chunk's header, at `0x3daa98f0`, and the memory after it were overwritten with `0x20` and `0x2e` bytes (spaces and dots). The pattern repeats every 33 bytes, which looks like a decoded DNS name made of 32-byte labels. The run of spaces continues past `0x3daa9a60`, so it extends well beyond that one chunk.\n- **Who wrote it:** at `fuzz_util.c:53` the harness calls `hash_questions(data, size, r14)`, where `r14` is that 76-byte string buffer. `hash_questions` passes it straight to `extract_name(header, plen, &p, name, 1, 4)`. `extract_name` takes no length argument. It expands the compressed question name, up to about 1025 bytes (`MAXDNAME`), into the buffer. The fuzz input had many labels of length 0x20, so the decoded name ran far past 76 bytes into the neighbouring heap chunks.\n\nI did not step through the writing code under a live process. The core only has the aftermath. The call chain and the heap contents point to this cause.\n\nRoot cause: `hash_questions()` writes the decoded query name into its `name` argument through `extract_name()` with no length limit. The harness gave it a 76-byte heap buffer instead of a `MAXDNAME`-sized one (about 1025 bytes). A long name overflowed the buffer and corrupted the next heap chunk's header, so `free()` aborted in `gb_cleanup`.\n\nFix here: `fuzz_util.c` around line 53. Pass `hash_questions` a buffer of at least `MAXDNAME` (1025) bytes, such as `daemon->namebuff` or a fresh `malloc(MAXDNAME)`, instead of the 76-byte string from `gb_get_null_terminated`. Longer term, give `hash_questions` and `extract_name` an explicit name-buffer size and bound the write. That would stop any caller with a short buffer from overflowing it.",
+ "error": null
+}

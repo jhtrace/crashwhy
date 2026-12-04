@@ -1,0 +1,59 @@
+{
+ "case": "case06",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 14.6,
+ "tool_calls": 6,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "info sharedlibrary",
+  "x/3i $pc",
+  "info registers rax rbx rcx rdx rsi rdi r8 r9"
+ ],
+ "turns": 7,
+ "cost_usd": 0.053632700000000005,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 7983,
+  "cache_read_input_tokens": 67967,
+  "output_tokens": 1488,
+  "output_tokens_details": {
+   "thinking_tokens": 162
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 7983,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 848,
+    "cache_read_input_tokens": 16547,
+    "cache_creation_input_tokens": 601,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 601
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in FFmpeg's VP9 decoder, not in the opus library. I found no opus code anywhere in this core.\n\n- **Where it crashed:** SIGSEGV in `ff_vp9_put32_avx` (`vp9mc.asm:651`). It was called from `mc_chroma_unscaled` (`vp9recon.c:375`), `inter_pred_8bpp`, `inter_recon`, and `ff_vp9_decode_block`, during `vp9_decode_frame`.\n- **Opus:** `info sharedlibrary` lists only libc, libm, libpthread, libdl, librt, libgcc_s and ld.so. The program is the statically linked `ffmpeg_AV_CODEC_ID_VP9_fuzzer`. The stack has no opus frames.\n- **Faulting address:** `0xe684020`, which is the source-pointer register (`rdx`) in the 32-pixel-wide chroma copy. The decoder read reference-frame pixels from an address outside the mapped reference buffer.\n- **Likely mechanism:** the fuzzer's VP9 input gave a motion vector that reaches past the reference frame. It looks like the block's edge-emulation check didn't catch this case, so the unscaled chroma motion compensation read out of bounds. This part is inferred from the registers and frame. Locals in `mc_chroma_unscaled` are optimized out, so I couldn't confirm the exact edge-check arithmetic.\n\nRoot cause: A malformed VP9 stream makes FFmpeg's `mc_chroma_unscaled` (`libavcodec/vp9recon.c:375`) read reference pixels outside the frame buffer, because the edge-emulation bounds check doesn't cover that motion vector or block size. This is an FFmpeg VP9 bug and has nothing to do with opus.\n\nFix here: `libavcodec/vp9recon.c`, in `mc_chroma_unscaled` and the edge-emulation condition around it. Fix the bounds check (including the chroma rounding and the subsampled block width and height) so that `emulated_edge_mc` is used whenever the block reaches past the reference frame. If the harness is meant to test opus, it is feeding the input to the wrong codec, so check the fuzzer target as well.",
+ "error": null
+}

@@ -1,0 +1,71 @@
+{
+ "case": "case43",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 30.6,
+ "tool_calls": 13,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case43/sysroot",
+  "core-file /tmp/acases/case43/core",
+  "frame 5",
+  "info source",
+  "x/12i $pc-30",
+  "info registers rbx r12 rbp",
+  "find / -name round_trip_fuzzer.c",
+  "x/s *(char**)($rsp+0)",
+  "disassemble /s LLVMFuzzerTestOneInput"
+ ],
+ "turns": 14,
+ "cost_usd": 0.19488300000000003,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 38136,
+  "cache_read_input_tokens": 138190,
+  "output_tokens": 2848,
+  "output_tokens_details": {
+   "thinking_tokens": 711
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 38136,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1297,
+    "cache_read_input_tokens": 19876,
+    "cache_creation_input_tokens": 27427,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 27427
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is an abort in glibc's `free()`. The fuzzer harness frees a pointer that `malloc` never returned. The lz4 library code isn't involved.\n\n**What the core shows**\n- The stack is `raise` \u2192 `abort` \u2192 glibc malloc error handling \u2192 `free` \u2192 `LLVMFuzzerTestOneInput` at `round_trip_fuzzer.c:111`. The return address `0x4b38c9` sits right after `call free@plt` on `free(%r12)`.\n- At the crash, the saved `r12` is `0x4ab5f8f`. That value is not 16-byte aligned, so it can't be a `malloc` result.\n- Earlier in the same function (`+111..+165`), the harness calls `rbx = malloc(compressBound + 0xffff)` and then sets `r12 = rbx + 0xffff`.\n- `r12` is the compressed-data pointer. It sits 64 KB into the allocation, past the dictionary-sized prefix. Every `LZ4_compress_default` and `LZ4_decompress_*_usingDict` call uses it correctly.\n- The original base is `0x4ab5f8f \u2212 0xffff = 0x4aa5f90`, which is aligned. The harness also keeps that base in `-0x48(%rbp)` and uses it as a dictionary argument.\n- The cleanup then calls `free(r12)`, the offset pointer, instead of the base. glibc catches it with an invalid-pointer abort.\n- Every round-trip check before it passed. None of the error branches (`fprintf` + `abort`) ran. So lz4 compressed and decompressed correctly, and the failure is only in the cleanup.\n\n**Caveat:** gdb warned that the core may not match the executable. The source file isn't on disk, so I worked from the disassembly and line table. The register and pointer arithmetic is consistent.\n\nRoot cause: The harness `LLVMFuzzerTestOneInput` allocates `malloc(compressBound + 0xffff)` and then uses `compressed = base + 0xffff`. At `round_trip_fuzzer.c:111` it calls `free()` on the offset `compressed` pointer. That pointer is unaligned (`0x4ab5f8f`) and not a heap chunk start, so glibc aborts.\n\nFix here: `ossfuzz/round_trip_fuzzer.c:111`. Free the original allocation, which the code already saves as the base pointer, and not `compressed`. Keep the base pointer in its own variable and call `free(base)`. The other cleanup frees (`free(decoded)` and the others) are fine.",
+ "error": null
+}

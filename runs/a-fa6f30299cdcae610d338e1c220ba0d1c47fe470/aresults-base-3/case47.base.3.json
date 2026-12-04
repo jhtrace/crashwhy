@@ -1,0 +1,87 @@
+{
+ "case": "case47",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 47.1,
+ "tool_calls": 21,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case47/sysroot",
+  "core-file /tmp/acases/case47/core",
+  "frame 5",
+  "info locals",
+  "x/s *(char**)($rsp-0)",
+  "x/48gx 0x32969fe0",
+  "frame 4",
+  "info registers rdi rsi rbx rbp r12 r13 r14 r15",
+  "x/24gx 0x3296a150",
+  "p *(png_struct_def*)0x329698e0",
+  "x/60bx 0x329692c0",
+  "p *png_handler.png_ptr",
+  "frame 5",
+  "p/x png_handler.png_ptr->rowbytes",
+  "p/x png_handler.png_ptr->transformations",
+  "p *png_handler.info_ptr",
+  "p png_handler.png_ptr->row_info"
+ ],
+ "turns": 22,
+ "cost_usd": 0.1415919,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 17327,
+  "cache_read_input_tokens": 210219,
+  "output_tokens": 5121,
+  "output_tokens_details": {
+   "thinking_tokens": 2072
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 17327,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1275,
+    "cache_read_input_tokens": 24436,
+    "cache_creation_input_tokens": 2057,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2057
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow in the PNG row buffer. glibc aborted it when the buffer was freed. I could not see the libpng or fuzzer source, so which libpng call is at fault is inferred from struct state.\n\n**What the dump shows**\n- The abort is `free()` \u2192 glibc heap-corruption abort \u2192 `abort()`. It comes from `LLVMFuzzerTestOneInput` at `libpng_read_fuzzer.cc:145`, which is the cleanup of `png_handler`.\n- The input is a 47-byte PNG. Its IHDR is 32\u00d78224, 16-bit, color type 0 (grayscale), non-interlaced.\n- `png_ptr->transformations` is `0x700d000`. That includes expand, gray-to-RGB and filler, so each row should be converted to RGB(A).\n- `info_ptr->rowbytes` is 64 and `png_ptr->rowbytes` is 0x40. Both are the size of an untransformed 16-bit gray row (32 \u00d7 2 bytes). `info_ptr` still reports `channels=1`, `pixel_depth=16` and `color_type=0`, as if no transform were applied.\n- The fuzzer allocated `row_ptr` from that stale rowbytes, so it got a 64-byte heap chunk (header `0x51`) at `0x3296a060`.\n- libpng then wrote converted RGBA pixels (`ff050505\u2026`) into it. The writes ran from `0x3296a060` to about `0x3296a190`, roughly 300 bytes.\n- That overwrote the next chunk's header, and `free(row_ptr)` detected it and aborted.\n\n**Why it happens**\nThe row buffer was sized from stale, pre-transform row info, but the read transforms widen the rows. So `png_read_update_info` / `png_read_transform_info` did not refresh `info_ptr` for these transforms. The other possibility is that the transforms were enabled after the info was last updated. The fix is probably in the library, not the fuzzer harness. If the transforms were set after the update call, the harness's call order is the bug.\n\nRoot cause: With gray-to-RGB, expand and filler enabled on a 16-bit grayscale image, `info_ptr->rowbytes`, `channels` and `pixel_depth` were never recomputed for the transformed row. The caller sized `row_ptr` at 64 bytes, but libpng wrote about 300 bytes of transformed pixels into it. The overflow corrupted the adjacent heap chunk, and `free()` aborted.\n\nFix here: In libpng's `png_read_transform_info` (called from `png_read_update_info` in pngrtran.c), recompute `info_ptr->rowbytes`, `channels` and `pixel_depth` after all the enabled transforms, in particular gray-to-RGB, expand and filler. Also check that `png_read_update_info` runs after the last `png_set_*` call. As a safeguard, `png_read_row` should not write more than the validated `png_ptr->rowbytes`.",
+ "error": null
+}

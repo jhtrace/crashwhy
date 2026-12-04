@@ -1,0 +1,85 @@
+{
+ "case": "case04",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 69.4,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "Bash",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 6",
+  "list fuzz_util.c:1,70",
+  "x/40gx 0x3daa9890",
+  "disassemble /s LLVMFuzzerTestOneInput",
+  "x/s 0x3daa98a0",
+  "info symbol 0x5043e0",
+  "disassemble /s is_name_synthetic",
+  "disassemble /s gb_get_null_terminated",
+  "x/6gx 0x10883b0",
+  "disassemble /s parse_hex",
+  "find /g 0x10883c0, 0x10885c0, 0x3daa98a0",
+  "x/60gx 0x3daa99d0",
+  "disassemble /s init_daemon",
+  "info line init_daemon",
+  "info symbol 0x4b2900",
+  "grep -nE \"call|^[0-9]+\\s\" /home/runner/.claude/projects/-tmp-tmpdv6yx9nx/7ae46c05-edcd-4b75-9818-e14c83c0ecfc/tool-results/mcp-windbg-run_gdb_command-1796357628512-tndgvx.txt | grep -vE \"sanitizer|^\\S+\\s+in \" | tail -60",
+  "python print(\"\\n\".join(l for l in gdb.execute(\"disassemble init_daemon\", to_string=True).splitlines() if \"call\" in l and \"sanitizer\" not in l))"
+ ],
+ "turns": 20,
+ "cost_usd": 0.378909,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 62702,
+  "cache_read_input_tokens": 529950,
+  "output_tokens": 7505,
+  "output_tokens_details": {
+   "thinking_tokens": 4445
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 62702,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2124,
+    "cache_read_input_tokens": 68440,
+    "cache_creation_input_tokens": 3430,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3430
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap overflow that `free()` caught later. The abort at `gb_cleanup` (`fuzz_header.h:36`, called from `fuzz_util.c:63`) is only where it was noticed.\n\n**What the dump shows**\n- glibc aborted with `free(): invalid next size (fast): 0x3daa98a0`.\n- That block is the last entry in the harness's `pointer_arr`, at slot 59 of 60. The chunk header says it is 0x60 bytes, about 88 usable bytes.\n- Its contents are 32 spaces, then a `.`, repeated, and the pattern runs on for hundreds of bytes (checked past 0x3daa9ba0). That is how a DNS name looks after it is decoded from the packet: labels joined with dots.\n- The pattern overwrote the next chunk's size field with `0x2020\u2026`, which is what `free()` rejected.\n\n**Where the buffer comes from**\n- At `fuzz_util.c:21-22` the harness calls `gb_get_null_terminated` twice. Each call returns a heap string sized to exactly the input's strlen+1.\n- The second string (`r14`) is passed as the `name` argument at `fuzz_util.c:53`: `hash_questions(data, size, r14)`.\n- That call runs only when the input is larger than 12 bytes (the `cmp rbx,0xc` check).\n- I identified `r14` as the corrupted block from the code and the dotted-label contents. I did not confirm it from the saved registers, because they were not preserved in the dump.\n\n**Why it overflows**\n- The dnsmasq-style `hash_questions(header, plen, char *name)` decodes each question name from the packet into `name`, as dotted labels.\n- That call assumes the caller's `name` buffer holds a full domain name (`MAXDNAME`, 1025 bytes).\n- The harness passes a buffer of only a few dozen bytes, so a packet with long labels writes far past it.\n- I did not read the library's `hash_questions` or `extract_name` source. The buffer-size contract comes from how dnsmasq normally works plus the label pattern in the dump.\n\nRoot cause: `hash_questions` decodes the packet's question name into the caller's `name` buffer. The harness passes a string allocated to the input's own strlen+1, not a `MAXDNAME` buffer, so a long name overflows the heap chunk and corrupts the next chunk header. `free()` aborted on that header in `gb_cleanup`.\n\nFix here: In `fuzz_util.c:53`, give `hash_questions` its own `char name[MAXDNAME]` (1025 bytes) instead of the `gb_get_null_terminated` string `r14`. If you want the library to be safe against short buffers as well, change `hash_questions` and `extract_name` to take a buffer length and stop writing at it.",
+ "error": null
+}

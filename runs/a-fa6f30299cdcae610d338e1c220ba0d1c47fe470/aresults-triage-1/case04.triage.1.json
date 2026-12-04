@@ -1,0 +1,75 @@
+{
+ "case": "case04",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 42.4,
+ "tool_calls": 14,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 6",
+  "list fuzz_util.c:30,70",
+  "info locals",
+  "x/48gx 0x3daa9860",
+  "disassemble /s LLVMFuzzerTestOneInput",
+  "disassemble /s gb_get_null_terminated",
+  "x/s 0x3daa98a0",
+  "x/12gx 0x10883c0",
+  "print pointer_idx",
+  "x/60gx 0x10883c0",
+  "disassemble get_null_terminated",
+  "x/s 0x3daa9840"
+ ],
+ "turns": 15,
+ "cost_usd": 0.1456556,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 20529,
+  "cache_read_input_tokens": 166796,
+  "output_tokens": 4682,
+  "output_tokens_details": {
+   "thinking_tokens": 2455
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 20529,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1621,
+    "cache_read_input_tokens": 27095,
+    "cache_creation_input_tokens": 2599,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2599
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm checking what wrote past the buffer. I've pieced together enough to answer.\n\n**What the dump shows**\n- glibc aborted in `free()` with \"invalid next size\". It was called from `gb_cleanup` (`fuzz_header.h:36`) and freed `0x3daa98a0`, the last entry in the harness's `pointer_arr`.\n- `gb_get_null_terminated` \u2192 `get_null_terminated` allocates exactly `malloc(0x4c)`, which is 76 bytes. It copies in 75 bytes and adds a NUL. The chunk header at `0x3daa9898` says 0x61, so the usable size is 88 bytes.\n- The memory from `0x3daa98a0` onward holds a long run of text. It is 32 spaces, then `.`, then 32 spaces, then `.`, and so on, and it continues past `0x3daa99d0`. That is well past the 88-byte chunk. The next chunk's size field at `0x3daa9908` is overwritten with `0x2020\u2026`, which is what glibc complained about.\n- That pattern is a decoded DNS name made of 32-character labels. This is the output of dnsmasq's `extract_name`.\n- The only call in `LLVMFuzzerTestOneInput` that takes this buffer and writes a name into it is `hash_questions(header, plen, name)` at `fuzz_util.c:53`. The call passes `r14`, which is the second 76-byte `gb_get_null_terminated` string. `hash_questions` decodes each question name into the buffer it is given, and dnsmasq expects that buffer to hold `MAXDNAME` bytes (1025).\n\nI didn't have the source files, and I didn't check the callee's disassembly. The link to `hash_questions` comes from the call site and the shape of the data. I haven't confirmed it by stepping through `hash_questions`.\n\nRoot cause: the fuzz harness passes `hash_questions()` a 76-byte heap buffer, the `gb_get_null_terminated` string. That function writes the decoded question names into it, and dnsmasq requires a `MAXDNAME` (1025-byte) buffer. A crafted packet with long labels overruns the buffer and corrupts the next chunk's header. glibc detects this later, when `gb_cleanup` frees the buffer.\n\nFix here: in `fuzz_util.c:53`, pass `hash_questions` a `char name[MAXDNAME]` buffer, not the 76-byte `r14` string. If it's cheap, also make `hash_questions` take a length and bound its writes to it.",
+ "error": null
+}

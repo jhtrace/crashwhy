@@ -1,0 +1,79 @@
+{
+ "case": "case41",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 31.1,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case41/sysroot",
+  "core-file /tmp/acases/case41/core",
+  "frame 6",
+  "info source",
+  "print *iter",
+  "x/12i 0x000055ea1e8f2724-40",
+  "ptype IterCellsPolygonCompact",
+  "x/8gx 0x55ea340ae8a0-16",
+  "print *iter->_polygon",
+  "info symbol 0x00007f0d9279f26e",
+  "frame 9",
+  "info locals",
+  "x/40gx 0x55ea340ae8a0-0x80"
+ ],
+ "turns": 18,
+ "cost_usd": 0.10058000000000002,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 13493,
+  "cache_read_input_tokens": 158340,
+  "output_tokens": 3073,
+  "output_tokens_details": {
+   "thinking_tokens": 511
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 13493,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1152,
+    "cache_read_input_tokens": 20852,
+    "cache_creation_input_tokens": 1808,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1808
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow in H3's experimental polygon fill, and it shows up as a SIGABRT from `free()`. The source files aren't in the sysroot, so I worked from the core and the disassembly.\n\n**What happened**\n- The abort comes from `free()` inside `iterDestroyPolygonCompact`. It is called from `iterStepPolygonCompact`, from `iterStepPolygon`, from `polygonToCellsExperimental` at `polyfill.c:713`. The call is `free(iter->_bboxes)` at `polyfill.c:598`.\n- glibc's heap check failed because the chunk header just before `_bboxes` (0x55ea340ae8a0) was overwritten. It holds `0x080c1fffffffffff`, which is an H3 cell index, not a chunk size.\n- In `run()` in the fuzzer (frame 9), `sz = 3`. `out` is 0x55ea340ae880, a 3-cell, 24-byte allocation (chunk size field `0x21`).\n- Starting at `out`, the heap holds at least 13 valid res-0 cell indexes (`0x08075fff\u2026` through `0x080f3fff\u2026`). Those writes ran past the end of `out`. They overwrote the next chunk's header and the start of the `_bboxes` allocation.\n- The parameters are `res=0` and `flags=2`, which I take to be the overlapping containment mode. The polygon has 1 vertex and 6 holes, and the fuzzer generated it.\n\n**Cause**\n`maxPolygonToCellsSizeExperimental` returned 3 for this input, but the fill produced 13 or more cells. The fuzzer sizes `out` from that estimate, and `polygonToCellsExperimental` has no bounds check on writes into `out`. The estimate is too low for the overlapping flag at coarse resolution with a degenerate polygon. The iterator writes past the end, and the corruption is only caught later, when `free` runs.\n\nRoot cause: `maxPolygonToCellsSizeExperimental` underestimates the cell count for `flags=2` (overlapping containment) at res 0 with a degenerate polygon (1 vertex plus holes). It returned 3, but `polygonToCellsExperimental` wrote 13 or more cells into the 3-cell `out` buffer. That corrupted the heap, and the abort happened in `free(iter->_bboxes)` at `polyfill.c:598`.\n\nFix here: in `maxPolygonToCellsSizeExperimental` (`src/h3lib/lib/polyfill.c`), make the size estimate a true upper bound for the overlapping flags at low resolutions, and for polygons with few vertices or with holes. Also add a bounds check in the `polygonToCellsExperimental` write path so it returns an error instead of writing past `out`.",
+ "error": null
+}

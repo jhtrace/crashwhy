@@ -1,0 +1,89 @@
+{
+ "case": "case36",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 53.7,
+ "tool_calls": 21,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "x/6i $pc-12",
+  "info registers",
+  "x/40gx $sp",
+  "x/8i 0x467430",
+  "info source",
+  "x/24gx 0x7ffe402d1f00",
+  "list pcre2_match.c:6285,6300",
+  "x/12gx $rbp",
+  "x/60i 0x467300",
+  "x/12gx 0x171bd980",
+  "x/50i 0x467445-0x0+0x20",
+  "info proc mappings",
+  "info frame",
+  "disassemble /s 0x4672a0,0x467300",
+  "info line *0x467449",
+  "disassemble /s 0x467538,0x467700",
+  "disassemble 0x466c60,0x467300",
+  "p/x *(unsigned short*)($r13+0x78)",
+  "x/gx $rbp-0x1d8"
+ ],
+ "turns": 22,
+ "cost_usd": 0.2886636,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 49811,
+  "cache_read_input_tokens": 309536,
+  "output_tokens": 5841,
+  "output_tokens_details": {
+   "thinking_tokens": 2738
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 49811,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1124,
+    "cache_read_input_tokens": 58222,
+    "cache_creation_input_tokens": 754,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 754
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`pcre2_match_8` crashed because a `memset` at the start of the function overran its fixed 10 KB stack buffer. That wiped the function's own saved variables and return address with 0xff.\n\n- **The crash:** the faulting instruction is `mov ebx,[r15+0x5c]` at `pcre2_match.c:6298`, which reads `re->flags`. `r15` is -1, so the fault address is -1 + 0x5c = 0x5b. The program was reading the compiled-pattern pointer `re` from its stack slot `[rbp-0x38]`.\n- **A wiped stack:** that slot and everything above it up to the end of the stack read as 0xff. That includes the saved `rbp` and the return address. All the arguments in the backtrace show -1, and frames #1 onward are garbage.\n- **The writer:** at the top of `pcre2_match_8` (+1454 to +1463) the code does `memset(stack_frames + 0x88, 0xff, re->top_bracket * 16)`. The stack frame buffer is a fixed 0x2800 bytes (10240), at `rbp-0x29e0`, and the code never checks that the `memset` length fits in it.\n- **The sizes:** the pattern's `top_bracket` is 0x3c5, or 965 capture groups. That gives a frame size of 0x88 + 965\u00d716 = 15,576 bytes, which exceeds 10,240. The code computes how many frames fit as `0x2800 - (0x2800 % framesize)`. For an oversized frame that works out to zero frames. The `memset` of the first frame still runs unconditionally.\n- **The overrun:** the write runs about 5 KB past the buffer. It overwrites the callee-saved registers, the saved `rbp`, the return address, the saved `re`/`match_data` locals, and the caller's stack.\n\nI couldn't read the C source, since it isn't on this machine, so this comes from the disassembly. I haven't seen the source that corresponds to the `memset` call.\n\nRoot cause: `pcre2_match_8` initialises the first match frame on its 10 KB stack buffer with `memset(..., 0xff, re->top_bracket * 16)` without checking that `0x88 + 16*top_bracket` fits. A pattern with 965 capture groups overflows the buffer, overwrites the saved `re` slot (`[rbp-0x38]`) and the return address with 0xff bytes, and the next read of `re->flags` at line 6298 faults.\n\nFix here: `src/pcre2_match.c`, in `pcre2_match()` near the start-of-match setup, before the `memset` of the first frame's ovector (the `START_FRAMES_SIZE` / `frame_size` computation). If `frame_size` is larger than the on-stack buffer, allocate the frames on the heap (`mb->match_frames`) before initialising the first frame. It should also not run the `memset` on the stack buffer when `heapframes_size / frame_size` is 0.",
+ "error": null
+}

@@ -1,0 +1,77 @@
+{
+ "case": "case44",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 49.2,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case44/sysroot",
+  "core-file /tmp/acases/case44/core",
+  "frame 10",
+  "list 520,720",
+  "info locals",
+  "x/12i 0x535b1d-40",
+  "frame 11",
+  "x/24gx 0x706f260-0x40",
+  "info locals",
+  "x/40gx 0x706f2d0",
+  "x/12gx primitive_info",
+  "disassemble /s ConvertPrimitiveToPath"
+ ],
+ "turns": 17,
+ "cost_usd": 0.1745989,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 26761,
+  "cache_read_input_tokens": 183969,
+  "output_tokens": 4911,
+  "output_tokens_details": {
+   "thinking_tokens": 2499
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 26761,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2167,
+    "cache_read_input_tokens": 23207,
+    "cache_creation_input_tokens": 12720,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 12720
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow in `ConvertPrimitiveToPath` (`magick/render.c`, about lines 842\u2013955). glibc's `malloc` then found the corrupted heap and called `abort()`.\n\n**What the core shows**\n- The abort comes from `malloc` (frame 9). It was called from `ConvertPathToPolygon` (`render.c:601`), from `DrawPolygonPrimitive`, from `DrawImage`, from `ReadMVGImage`.\n- The `malloc` abort is only the symptom. The corruption happened earlier, in `ConvertPrimitiveToPath`.\n- The `PathInfo` array at `0x706f260` is a 0x140-byte chunk, which holds 13 entries of 24 bytes.\n- The chunk after it has a trashed header: its size field reads 0. The bytes beyond the array hold `PathInfo` entries and stray ASCII text. That text is not part of the 38-byte input, so it is stale heap data.\n- The input is `path w(H1 1m0 1m3 1m3'3 \u2026`. The relative `m` moves create many one-point subpaths.\n\n**Why it overflows**\n- The allocation is sized by counting primitive elements: `3 + 2*N`. In the disassembly this is `r14 = 3`, plus 2 per element, then `MagickMallocArray(r14, 0x18)`.\n- The fill loop can write 3 `PathInfo` entries for a single-point subpath that is not closed (`coordinates < 2`, not closed). Those entries are:\n  - the move\n  - the extra line\n  - a trailing move back to the start point\n- So the worst case is about `3*N` entries, which is more than `2*N + 3` once there are more than two such subpaths.\n- Each extra single-point subpath writes one more 24-byte entry past the end of the buffer. That overwrites the next chunk's header, and the next `malloc` aborts.\n\nRoot cause: `ConvertPrimitiveToPath` allocates `2*N + 3` `PathInfo` entries for N primitive elements. It can emit up to 3 entries per element, for example for consecutive single-point subpaths from relative `m` moves in an MVG path. That writes past the end of the heap buffer and corrupts the next chunk's header.\n\nFix here: `magick/render.c`, `ConvertPrimitiveToPath` (the allocation near line 881). Size the array for the worst case, at least `3*N + 1`, or count the entries exactly. The alternative is to grow the array, with an overflow-checked size, before each write.",
+ "error": null
+}

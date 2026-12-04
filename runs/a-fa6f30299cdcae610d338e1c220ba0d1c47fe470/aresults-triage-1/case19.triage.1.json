@@ -1,0 +1,71 @@
+{
+ "case": "case19",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 27.7,
+ "tool_calls": 12,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 5",
+  "info locals",
+  "x/12i $pc-40",
+  "x/8gx 0x318163c0",
+  "x/6gx 0x31815a40",
+  "x/4gx 0x318164c0",
+  "x/12i 0x4ca9f0",
+  "p *(struct cil_db*)0x317f2360",
+  "x/36gx 0x318163d0",
+  "info line *0x4ccac9"
+ ],
+ "turns": 13,
+ "cost_usd": 0.0853279,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 11396,
+  "cache_read_input_tokens": 103119,
+  "output_tokens": 2940,
+  "output_tokens_details": {
+   "thinking_tokens": 979
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 11396,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 907,
+    "cache_read_input_tokens": 19093,
+    "cache_creation_input_tokens": 1468,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1468
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow in an array of permission pointers. glibc caught it when the cleanup loop freed that array. I didn't have `cil_binary.c`, so I worked from the disassembly and heap contents and haven't confirmed the sizes against the source.\n\n- **Where it aborted:** `cil_binary_create_allocated_pdb` (`cil_binary.c:5044-5045`) is in its cleanup loop. The loop runs `free(perm_value_to_cil[i])` for classes starting at `i=1`. At `i=1` the free hit `0x318163d0`, and glibc aborted with \"double free or corruption (!prev)\".\n- **What the block is:** `0x318163d0` is `perm_value_to_cil[1]`. It is a 0x110-byte chunk, which holds about 33 pointer slots (index 0 to 32). That matches a per-class table sized for 32 permissions (`PERMS_PER_CLASS`) plus one.\n- **What went wrong:** the table's contents run well past its end. The slots are filled with `cil_perm` pointers (`0x3181\u2026`, `0x3180\u2026`) through at least `0x318164e0`, which is 3 or more slots beyond the end. The overrun overwrote the next chunk's size field with a pointer (`0x318102d0`), which is why `free()` rejected the block.\n- **Likely trigger:** the fuzzer input declares a class that has more than 32 permissions, counting the ones inherited from its `common`. Their values go past the table's capacity. In `db`, `num_classes` is 9 and `policy_version` is 33.\n\nRoot cause: the `perm_value_to_cil[class]` tables are fixed at `PERMS_PER_CLASS+1` (33) slots. A class (including permissions inherited from its `common`) with more than 32 permissions makes the code that fills them in write past the end, which corrupts the heap. The cleanup `free()` at `cil_binary.c:5045` is only where this got noticed.\n\nFix here: `cil_binary.c`, in `cil_binary_create_allocated_pdb` (allocation of `perm_value_to_cil[i]`) and the code that stores into it (`__cil_perm_to_policydb` / `cil_perm_to_policydb`). Either reject a class with more than 32 total permissions with an error before filling the table, or size each table from the class's real permission count (class plus common).",
+ "error": null
+}

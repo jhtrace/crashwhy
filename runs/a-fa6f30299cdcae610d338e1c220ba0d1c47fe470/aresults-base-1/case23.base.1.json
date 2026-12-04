@@ -1,0 +1,99 @@
+{
+ "case": "case23",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 66.8,
+ "tool_calls": 28,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_list_source",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case23/sysroot",
+  "core-file /tmp/acases/case23/core",
+  "disassemble /s iv_aligned_free",
+  "x/12i 0x0813c717-30",
+  "frame 7",
+  "x/60i 0x813c717-200",
+  "x/s 0xf3000000",
+  "info line *0x813c717",
+  "x/8wx 0x9d2ea80+0x1840",
+  "ptype/o struct _DecStruct",
+  "x/8wx 0x9d71780-16",
+  "x/12wx 0x9d71780+0x0",
+  "x/6i 0xf30d3797-12",
+  "x/12wx 0x9d2ea80+6208",
+  "x/16wx 0x9d71740",
+  "x/8wx 0x9d70b60",
+  "x/s *(char**)(0xf3000000)",
+  "x/12wx 0x9d724f0",
+  "x/20wx 0x9d71880",
+  "print sizeof(dec_slice_struct_t)",
+  "print *(dec_slice_struct_t*)0x9d71780@1",
+  "print ((struct _DecStruct*)0x9d2ea80)->u2_frm_wd_in_mbs"
+ ],
+ "turns": 29,
+ "cost_usd": 0.2683657,
+ "usage": {
+  "input_tokens": 32,
+  "cache_creation_input_tokens": 39154,
+  "cache_read_input_tokens": 385057,
+  "output_tokens": 7318,
+  "output_tokens_details": {
+   "thinking_tokens": 3451
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 39154,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1490,
+    "cache_read_input_tokens": 46646,
+    "cache_creation_input_tokens": 1675,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1675
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The decoder wrote one slice entry past the end of its slice-buffer allocation. That overwrote the next heap chunk's size field, so glibc aborted in `free()` during teardown. The write itself isn't in the core. I inferred its location from the pointer values, and I couldn't read the source because `/src` isn't on this machine.\n\n**What the core shows**\n- The abort is in `free()`, reached from `iv_aligned_free` \u2192 `ih264d_free_dynamic_bufs` (`ih264d_utils.c:2278`) \u2192 `ih264d_delete` \u2190 `Codec::deleteCodec`. This is the cleanup after the input was decoded.\n- The pointer being freed is `ps_dec->ps_dec_slice_buf` (offset 0x1854), `0x9d71780`. Its chunk header is intact: size `0xd88`, so the chunk ends at `0x9d72500`.\n- The next chunk's size field, at `0x9d72504`, holds `0x3`. That is below glibc's minimum chunk size. `free()` checks the next chunk's size before releasing, so it aborts with an \"invalid next size\" error. The free lists around this chunk are consistent, so the corruption is local to the overrun.\n- `ps_parse_cur_slice`, `ps_decode_cur_slice` and `ps_computebs_cur_slice` in `ps_dec` all hold `0x9d72504`. That is `ps_dec_slice_buf + 0xd84`, the first byte past the usable end of the slice array. `dec_slice_struct_t` is 20 bytes, so that is slice index 173, one past the end of a 173-entry array. Writing the first slice-struct field through those pointers produces the `3` in the neighbour's header.\n\n**Cause and fix**\n- The slice index or pointer is advanced for each slice in the input. Nothing checks it against the slice count the buffer was sized for.\n- A crafted stream with more slices than that count walks the pointers off the end of the array.\n- I'd check the code that allocates `ps_dec_slice_buf` and the code that advances the `ps_parse_cur_slice`, `ps_decode_cur_slice` and `ps_computebs_cur_slice` pointers. That is probably in `ih264d_parse_slice.c` and the thread and slice-setup code in `ih264d_api.c`.\n\nRoot cause: Heap buffer overflow of `ps_dec_slice_buf`. The decoder advances its current-slice pointers one entry past the end of the array (index 173 of 173) and writes there. That corrupts the next heap chunk's size field, which `free()` catches in `ih264d_free_dynamic_bufs`.\n\nFix here: Add a bounds check against the allocated slice count where the decoder advances to the next slice entry. Reject the slice with an error when the limit is reached. The allocation is `ps_dec_slice_buf` in `ih264d_api.c` / `ih264d_utils.c`. I haven't confirmed the exact line.",
+ "error": null
+}

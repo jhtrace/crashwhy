@@ -1,0 +1,73 @@
+{
+ "case": "case07",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 54.0,
+ "tool_calls": 13,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 6",
+  "x/24gx 0x2e119000",
+  "x/12i $pc-40",
+  "p *cm",
+  "x/12gx 0x2e119820",
+  "info frame",
+  "p/x (long)&((VP9_COMMON*)0)->fc",
+  "list vp9_alloccommon.c:150,175",
+  "x/8gx 0x2e118f00",
+  "x/4gx 0x2e119a10",
+  "x/80gx 0x2e119a00"
+ ],
+ "turns": 14,
+ "cost_usd": 0.2085818,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 31060,
+  "cache_read_input_tokens": 215118,
+  "output_tokens": 6279,
+  "output_tokens_details": {
+   "thinking_tokens": 4104
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 31060,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2002,
+    "cache_read_input_tokens": 38449,
+    "cache_creation_input_tokens": 1776,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1776
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm finishing up. The abort is a heap-corruption report from `free()`, so I checked what overwrote the heap, and I think I've found it.\n\n**What the core shows**\n- glibc aborted inside `vpx_free(cm->fc)` at `vp9_remove_common` (`vp9_alloccommon.c:171`), during `vpx_codec_destroy`. The message was \"corrupted size vs. prev_size\".\n- The chunk after `fc` has size 0x1d1, which puts the next chunk header at `0x2e119a10`. That header is zeros instead of a valid size, and the real chunk boundary is at `0x2e119a88`. So a run of zero bytes was written over heap metadata. `free()` only notices at teardown.\n- In `*cm`, `above_context_alloc_cols = 69`, but `mi_cols = 85`. The frame width is 675, so 85 columns, while `last_width` is 547, which is 69 columns. The above-context buffers were sized for the old 547-wide frame, but the decoder was working at the new 675-wide size.\n- The decoder had just failed with \"Truncated packet or corrupt tile length\". `above_context` and `above_seg_context` are NULL because they were already freed at teardown.\n- Decoding uses those buffers and zeroes them with a `memset` sized by `mi_cols`. That memset is a plausible source of the zero run, but I didn't catch the write itself in the core.\n\n**Caveat:** I didn't see the offending write directly. The conclusion rests on the mismatch between `above_context_alloc_cols` and `mi_cols`, plus the zero-filled header. I also couldn't read the source, because `/src/libvpx` isn't on this machine. The exact lines to change need checking against your tree.\n\nRoot cause: After a frame-size change (547 to 675 wide), the above-context buffers stayed sized for 69 columns while `mi_cols` was 85. The tile-decode zero-fill (sized by `mi_cols`) then ran past the end of the allocation and overwrote the next heap chunk's header, which glibc caught later in `free(cm->fc)`.\n\nFix here: In `vp9/decoder/vp9_decodeframe.c`, change `resize_context_buffers` and `vp9_alloc_context_buffers` (`vp9/common/vp9_alloccommon.c`). Reallocate `above_context` and `above_seg_context` whenever the new aligned `mi_cols` exceeds `cm->above_context_alloc_cols`. Don't base that decision on `cm->mi_cols`, which can already hold the new size. Also check `above_context_alloc_cols` against the aligned column count before the tile `memset` in `decode_tiles`. That way a frame header that failed partway through can't leave the buffers undersized.",
+ "error": null
+}

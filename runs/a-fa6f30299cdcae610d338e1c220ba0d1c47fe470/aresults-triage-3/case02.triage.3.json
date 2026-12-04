@@ -1,0 +1,85 @@
+{
+ "case": "case02",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 49.3,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "Bash",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 5",
+  "list hashmgr.cxx:95,150",
+  "p *this",
+  "info locals",
+  "x/2gx 0xba75fd0",
+  "x/12i $pc-40",
+  "info functions HashMgr::",
+  "disassemble /s 'HashMgr::parse_aliasf'",
+  "disassemble 'HashMgr::parse_aliasf'",
+  "grep -nE \"call|ret\" /home/runner/.claude/projects/-tmp-tmpdv6yx9nx/973f1324-5f1e-4b63-a001-d68fcbda231f/tool-results/mcp-windbg-run_gdb_command-1796357529170-z9rnb0.txt | grep -E \"delete|free|aliasf|<HashMgr|ret\" | head -60",
+  "python print(\"\\n\".join(l for l in gdb.execute(\"disassemble 'HashMgr::parse_aliasf'\", to_string=True).splitlines() if \"call\" in l))",
+  "python print(\"\\n\".join(l for l in gdb.execute(\"disassemble 0x5342c0,0x534460\", to_string=True).splitlines() if \"sanitizer\" not in l))",
+  "python print(\"\\n\".join(l.split(\">:\",1)[-1] if \">:\" in l else l for l in gdb.execute(\"disassemble 0x534499,0x5344f0\", to_string=True).splitlines() if \"sanitizer\" not in l and \"inc    BYTE\" not in l))",
+  "python print(\"\\n\".join(l.split(\">:\",1)[-1] for l in gdb.execute(\"disassemble 'HashMgr::~HashMgr'\", to_string=True).splitlines() if \"sanitizer\" not in l and \"inc    BYTE\" not in l))",
+  "python print(\"\\n\".join(l.split(\">:\",1)[-1] for l in gdb.execute(\"disassemble 'HashMgr::free_table'\", to_string=True).splitlines() if \"sanitizer\" not in l and \"inc    BYTE\" not in l))",
+  "x/4hx 0xba76010",
+  "x/2hx 0xba75ff0"
+ ],
+ "turns": 20,
+ "cost_usd": 0.24457109999999999,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 38552,
+  "cache_read_input_tokens": 334431,
+  "output_tokens": 5686,
+  "output_tokens_details": {
+   "thinking_tokens": 2288
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 38552,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1108,
+    "cache_read_input_tokens": 46477,
+    "cache_creation_input_tokens": 1243,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1243
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a double free of an `AF` alias flag array. The core has no source, so I read the disassembly. I could not see the alias contents, because the first words of the freed block were overwritten by the allocator. The 65511 flag in the input is inferred from the code path, not read from the core.\n\n**What the core shows**\n- glibc aborted with \"free(): double free detected in tcache 2\". The call is `operator delete[]` from `HashMgr::~HashMgr` (`hashmgr.cxx:131`), reached from `~Hunspell` and `LLVMFuzzerTestOneInput`.\n- The destructor first runs `free_table()`. It then walks the `aliasf` vector and calls `delete[]` on each entry.\n- At the crash `aliasf` holds one entry, `0xba76010`, and `aliasflen[0]` is 2. The block's first word is a tcache `next` pointer, so something had already freed it.\n- The only earlier free of this kind is in `free_table()`. For each hash entry it calls `free_flag(astr, alen)`, which in the disassembly does `delete[] astr`. It does so when `aliasf` is empty or the flag array contains `0xffe7` (65511, `ONLYUPCASEFLAG`).\n- Here `aliasf` is non-empty, so the only way `free_table()` frees `astr` is the `ONLYUPCASEFLAG` test passing. The input's `AF` alias must therefore contain flag 65511. With alias flags, `astr` points at the shared `aliasf[n]` array, so `free_table()` frees it. The destructor's `aliasf` loop then frees it again.\n\n**Why it happens**\n`free_flag` uses \"this array contains `ONLYUPCASEFLAG`\" as a stand-in for \"this array was allocated privately for this entry\". That only holds for the private copy that `add_hidden_capitalized_word` builds. An alias array can also contain that flag number when the input's own flag happens to be 65511. When `aliasf` is in use, the test then misreads the shared alias array as privately owned.\n\nRoot cause: `HashMgr::free_flag` (called from `HashMgr::free_table`) frees a hash entry's flag array whenever it contains `ONLYUPCASEFLAG`, even when the array is a shared `aliasf[]` entry. `~HashMgr` then frees every `aliasf` entry again, so an `AF` alias containing flag 65511 gets freed twice.\n\nFix here: `HashMgr::free_flag` in `hashmgr.cxx`, around line 106. Free `astr` only when `aliasf` is empty. When aliases are in use, only free arrays the entry owns: either mark entries from `add_hidden_capitalized_word` as owned, or free only arrays that are not any `aliasf[i]`. Also reject or mask flag 65511 in `AF` and flag parsing, so input can't produce it.",
+ "error": null
+}

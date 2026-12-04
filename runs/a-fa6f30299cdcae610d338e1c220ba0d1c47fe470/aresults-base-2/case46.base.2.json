@@ -1,0 +1,77 @@
+{
+ "case": "case46",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 48.7,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case46/sysroot",
+  "core-file /tmp/acases/case46/core",
+  "frame 5",
+  "list ogg_decoder_aspect.c:60,100",
+  "p *aspect",
+  "x/12i $pc-40",
+  "frame 6",
+  "x/8gx 0x561e355bf0c0-16",
+  "frame 5",
+  "info registers r14 rbx rdi",
+  "x/30gx 0x561e355bf0c0",
+  "x/20gx 0x561e3558b1b0"
+ ],
+ "turns": 17,
+ "cost_usd": 0.12843,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 15023,
+  "cache_read_input_tokens": 183400,
+  "output_tokens": 4995,
+  "output_tokens_details": {
+   "thinking_tokens": 2439
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15023,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2104,
+    "cache_read_input_tokens": 22995,
+    "cache_creation_input_tokens": 1195,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1195
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is an abort inside `free()`, called from the cleanup loop in `FLAC__ogg_decoder_aspect_finish`. I could not see the source (only the binary and core were available), so the root cause below is inferred from memory and registers.\n\n**What the core shows**\n- The abort comes from `FLAC__stream_decoder_finish` (`stream_decoder.c:653`) calling `FLAC__ogg_decoder_aspect_finish` (`ogg_decoder_aspect.c:187`) from the fuzzer's `seek.cc:204`. The libc frames above that are glibc's `free()` error path, so this is heap corruption detected on free.\n- The loop at line 187 runs from 1 to `number_of_links_indexed` inclusive. On each pass it calls `free(linkdetails[i-1].<pointer field at +0x28>)`, with 0x38 bytes per entry.\n- In the aspect, `number_of_links_indexed = 8` but `number_of_links_allocated = 3`. The two counters are inconsistent: more links were recorded than the array's bookkeeping says it holds.\n- The crash happened when `i = 2`, which frees `linkdetails[1]`'s pointer, `0x561e3558b1f0`. The free of `linkdetails[0]`'s pointer, `0x...b1c0`, had just succeeded.\n- At `0x...b1f0` the chunk header (`0x...b1e8`) holds size 0, so the pointer doesn't point at a malloc'd block. `free()` aborts on it.\n- The other entries' pointer fields are also unreliable. `linkdetails[2]` has NULL, and the entries hold stale or uninitialised values rather than owned allocations.\n- The loop also frees entries up to and including index `number_of_links_indexed`, which looks like an off-by-one. That is a second reason it can read past the valid entries.\n\nThe input is a chained Ogg stream. The state is `decode_chained_stream = 1`, `current_linknumber = 7`, and seeking had just run (the fuzzer is `fuzzer_seek`).\n\nRoot cause: In the Ogg link-index code, the link-details array (`linkdetails`) bookkeeping got out of sync during seeking in a chained stream. `number_of_links_indexed` reached 8 while `number_of_links_allocated` was 3. New entries were not zero-initialised or properly owned, so `FLAC__ogg_decoder_aspect_finish` tried to `free()` pointers that were never allocated.\n\nFix here: Fix `ogg_decoder_aspect.c` in two places.\n1. The code that adds or grows link entries must grow the array before indexing and keep `number_of_links_allocated` in sync. It must also zero-initialise new entries.\n2. The cleanup loop at line 187 in `FLAC__ogg_decoder_aspect_finish` should iterate `i < number_of_links_indexed` and bound by what was actually allocated.",
+ "error": null
+}

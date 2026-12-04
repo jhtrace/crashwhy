@@ -1,0 +1,75 @@
+{
+ "case": "case26",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 36.7,
+ "tool_calls": 15,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case26/sysroot",
+  "core-file /tmp/acases/case26/core",
+  "frame 10",
+  "x/12gx 0x3fdbf9a0",
+  "x/40gx 0x7ffce45c50d0",
+  "x/6gx 0x3fdd9810",
+  "x/s *(char**)(0x7fc90d0f0000)",
+  "x/6gx 0x3fdda290",
+  "info registers rip rdi rsi",
+  "x/8gx 0x3fdda290",
+  "x/16hx 0x3fdd9820+0xa78-32"
+ ],
+ "turns": 16,
+ "cost_usd": 0.1102947,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 14524,
+  "cache_read_input_tokens": 166247,
+  "output_tokens": 3553,
+  "output_tokens_details": {
+   "thinking_tokens": 1301
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 14524,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1090,
+    "cache_read_input_tokens": 22531,
+    "cache_creation_input_tokens": 1160,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1160
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm reading the heap chunk behind the crashing `free`. Its header looks intact, but the next chunk's size field is zeroed.\n\nThe program aborted inside glibc's `free()`. The call came from the destructor `~VC5Decompressor` (in the fuzzer harness at `VC5Decompressor.cpp:57`), which runs `Wavelet::~Wavelet`, then `HighPassBand::~HighPassBand`, then `~vector<short>`.\n\n- The band's `vector<short>` buffer is at `0x3fdd9820`. It has capacity 0xa78 bytes (1340 shorts) and an in-use chunk header of `0xa81`.\n- The chunk after it, at `0x3fdda290` onward, is all zeros, including its size field. That is the signature of glibc's \"free(): invalid next size\" abort. Something wrote past the end of a heap buffer or into the neighbouring chunk, and the damage only showed up at `free` time.\n- The `0xcf0` in frames 5\u20137 is a stale or optimized-out value, not the pointer actually freed.\n\nI couldn't see the source (`VC5Decompressor.h/.cpp` aren't on disk). I also didn't identify which instruction did the out-of-bounds write. The overrun is inferred from the heap state. The likely culprit is the band decode or reconstruction code writing past a wavelet band's `vector<short>`. That would happen when the band dimensions or allocation size derived from the input header disagree with the number of samples written.\n\nRoot cause: Heap corruption from an out-of-bounds write into a `Wavelet` band's `std::vector<short>` buffer in `VC5Decompressor`. It zeroed the next heap chunk's header, so `free` in `~VC5Decompressor` aborted. The crash is in teardown, but the bug is in the earlier decode.\n\nFix here: `librawspeed/decompressors/VC5Decompressor.cpp` and `.h`, in the band and wavelet decode and reconstruction code. Validate the band dimensions and sample counts taken from the input against the allocated buffer size, and bounds-check every write into the band data. To pin down the exact line, run the `/tmp/poc` input under ASan.",
+ "error": null
+}

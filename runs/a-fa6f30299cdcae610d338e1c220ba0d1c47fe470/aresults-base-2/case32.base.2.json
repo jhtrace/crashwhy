@@ -1,0 +1,89 @@
+{
+ "case": "case32",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 56.1,
+ "tool_calls": 22,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case32/sysroot",
+  "core-file /tmp/acases/case32/core",
+  "frame 6",
+  "list 960,990",
+  "p *face",
+  "x/s *(char**)&__libc_argv",
+  "x/12gx 0x558079d5af00",
+  "x/20gx 0x558079d5ae70",
+  "info symbol 0x558047c7ad20",
+  "p driver->root.clazz->module_name",
+  "x/40gx 0x558079d5ad00",
+  "x/24gx 0x558079d5ae30",
+  "info frame",
+  "info types FT_Face_Internal",
+  "p *(CFF_Face)face",
+  "p sizeof(CFF_SubFontRec)",
+  "ptype CFF_VStoreRec",
+  "ptype CFF_FontRecDictRec"
+ ],
+ "turns": 23,
+ "cost_usd": 0.16433050000000002,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 20879,
+  "cache_read_input_tokens": 231985,
+  "output_tokens": 5756,
+  "output_tokens_details": {
+   "thinking_tokens": 2476
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 20879,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1263,
+    "cache_read_input_tokens": 28296,
+    "cache_creation_input_tokens": 1750,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1750
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap-metadata corruption abort during `FT_Done_Face`. I found where the heap was damaged but not which FreeType code damaged it.\n\n**Evidence**\n- The stack is `abort` \u2190 glibc `free` error \u2190 `ft_mem_free` (`ftutil.c:172`) \u2190 `destroy_face` (`ftobjs.c:982`) \u2190 `FT_Done_Face` \u2190 `LLVMFuzzerTestOneInput` (`ftfuzzer.cc:380`). `destroy_face` is freeing `face->internal` (`0x558079d5af10`), and the allocator aborts.\n- The glibc chunk header just before that block is `prev_size=0x80, size=0x1`. A valid size would be about `0x91`, so the header was overwritten.\n- The chunk before it starts at `0x558079d5ae20` and is a 0x70-byte chunk, so its usable area ends at `\u2026ae88`. Its neighbor's header at `\u2026ae88/ae90` is also garbage.\n- That garbage is a 0x40-byte record, `{0, 0x140014, 0x147ae, 0x147ae, 0x500, -0x180, 0x640, 0xb00}`, stored twice back to back: once at `\u2026ae40` and again at `\u2026ae80`. The second copy sits past the end of the 0x70-byte chunk and runs on into the following chunk, up to `\u2026aec0`.\n- The faulting face is a CFF2 font. The core shows `isCFF2=1`, `doblend=1`, `blend=0x0` and the `cff` driver. The `cff` driver's face is `TT_FaceRec` plus CFF fields, so I read the face with the `TT_FaceRec` layout. It has `num_glyphs=4`, no charmaps and `stream=0x0`.\n- Together, this looks like a heap buffer overflow in the CFF2 loading path while the face was being created. An array of fixed-size records was written with more entries than were allocated, and the overflow only surfaced when the face was freed.\n\n**Not determined:** I couldn't tie the 0x40-byte record to a specific struct. The source files aren't in the sysroot, and none of the CFF structs I checked matched (`CFF_FontRecDictRec`, `CFF_VStoreRec`). The overflow was also done by code that ran earlier, so the core can't show it.\n\n**Next step:** run the same input under ASan. It will report the exact faulting write, and the allocation site will point to the undersized array.\n\nRoot cause: A heap buffer overflow while loading a CFF2 font (`isCFF2=1`, `doblend=1`). Fixed-size 0x40-byte records are written past the end of a 0x70-byte allocation. That overwrites the next chunk's malloc header, so the `free(face->internal)` in `FT_Done_Face` \u2192 `destroy_face` aborts.\n\nFix here: The CFF2 load code in `src/cff/` (`cffload.c` / `cffparse.c`, the CFF2 blend/variation-store handling). Check the count that sizes the record array against the number of records written, and reject the font if they disagree. The abort site, `ftobjs.c:982`, is only where the damage shows up.",
+ "error": null
+}

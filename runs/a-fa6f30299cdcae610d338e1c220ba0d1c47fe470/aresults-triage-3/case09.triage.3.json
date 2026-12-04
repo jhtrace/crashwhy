@@ -1,0 +1,83 @@
+{
+ "case": "case09",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 78.2,
+ "tool_calls": 18,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 5",
+  "info locals",
+  "print *blob",
+  "x/12gx 0x123fa310",
+  "list pgp_free_blob",
+  "info line card-openpgp.c:1144",
+  "info functions pgp_",
+  "disassemble /s pgp_set_blob",
+  "bt -full 12",
+  "disassemble /s pgp_update_pubkey_blob",
+  "disassemble /s pgp_update_binary",
+  "disassemble /s pgp_read_blob",
+  "python\nimport gdb,re\nfor n in [\"pgp_store_creationtime\",\"pgp_calculate_and_store_fingerprint\",\"pgp_put_data_plain\",\"pgp_update_new_algo_attr\",\"pgp_get_card_features\",\"pgp_parse_and_set_pubkey_output\",\"pgp_gen_key\",\"pgp_store_key\",\"pgp_update_card_algorithms\",\"pgp_enumerate_blob\",\"pgp_get_blob\",\"pgp_new_blob\"]:\n    try:\n        d=gdb.execute(\"disassemble \"+n,to_string=True)\n    except Exception as e:\n        print(n,\"ERR\");continue\n    c=[l.split(\"<\")[-1].strip() for l in d.splitlines() if \"call\" in l and re.search(r\"memcpy|memmove|memset|strcpy|strncpy|snprintf|sprintf\",l)]\n    print(n,c)\nend",
+  "disassemble /s pgp_new_blob",
+  "python\nimport gdb\nd=gdb.execute(\"disassemble /s pgp_calculate_and_store_fingerprint\",to_string=True)\nout=[]\nfor l in d.splitlines():\n    if not l.startswith(\"   0x\") or \"call\" in l or \"cmp\" in l or \"lea\" in l:\n        out.append(l)\nprint(\"\\n\".join(out))",
+  "disassemble 0x5abe60,0x5ac000"
+ ],
+ "turns": 19,
+ "cost_usd": 0.458621,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 78523,
+  "cache_read_input_tokens": 512290,
+  "output_tokens": 9324,
+  "output_tokens_details": {
+   "thinking_tokens": 5529
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 78523,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2294,
+    "cache_read_input_tokens": 81907,
+    "cache_creation_input_tokens": 5784,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 5784
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption from a missing bounds check when the OpenPGP driver stores a key fingerprint. The abort itself happens later, on the free of an overrun block.\n\n**What the core shows**\n- The program died with SIGABRT inside glibc: `free(): invalid next size (fast)`.\n- The call path is `LLVMFuzzerTestOneInput` (fuzz_pkcs15init.c:364) \u2192 `sc_disconnect_card` (card.c:417) \u2192 `pgp_finish` (card-openpgp.c:951) \u2192 `pgp_free_blobs` \u2192 `pgp_free_blob` (card-openpgp.c:1144).\n- That free hit the `data` buffer of a blob with `len = 23`. The heap chunk has only 24 usable bytes (size field 0x21).\n- The next chunk's size field at 0x123fa338 holds `0xdbfec129`, which is bytes of the buffer's own content. So someone wrote at least 28 bytes into a 23-byte buffer. The bytes from offset 8 on look like a SHA-1 digest, which points at the fingerprint code.\n- I checked the other writers of blob data (`pgp_set_blob`, `pgp_read_blob`, `pgp_new_blob`, `pgp_update_pubkey_blob`). They size their buffers to the length they copy, so they are not the cause.\n\n**The bug**\n`pgp_calculate_and_store_fingerprint` (card-openpgp.c, around lines 2772\u20132788) updates the fingerprint blob 0x00C5. I read this from the disassembly, since the source isn't on this machine, and the call chain is `pgp_set_blob` after the `memcpy` at +4603.\n1. It does `newdata = malloc(fpseq_blob->len)`.\n2. It does `memcpy(newdata, fpseq_blob->data, fpseq_blob->len)`.\n3. It sets `p = newdata + 20 * (key_id - 1)` and copies the 20-byte fingerprint to `p`.\n4. It calls `pgp_set_blob(fpseq_blob, newdata, fpseq_blob->len)`.\n\nNothing checks that `20 * (key_id - 1) + 20 <= fpseq_blob->len`. In this run the fuzzer-supplied card data made blob 0xC5 only 23 bytes long, where a real card has 60 bytes (3 \u00d7 20). The fingerprint copy therefore ran past the end of the heap block and overwrote the next chunk's header.\n\nOne loose end: the digest sits at offset 8 of the damaged chunk, which I couldn't fully reconcile with the offset the code computes. The chunk I inspected may be a recycled allocation. The missing bounds check is still the only unchecked write I found that can produce this overrun.\n\nRoot cause: `pgp_calculate_and_store_fingerprint` writes a 20-byte fingerprint at `newdata + 20*(key_id-1)` into a buffer of `fpseq_blob->len` bytes (23 here) without checking the length, so the write overran the heap block and corrupted the next chunk. `pgp_free_blob` then aborted when it freed the damaged block.\n\nFix here: card-openpgp.c, `pgp_calculate_and_store_fingerprint`, just before the fingerprint `memcpy` (around lines 2777\u20132788). Return `SC_ERROR_OBJECT_NOT_VALID` or `SC_ERROR_INVALID_DATA` unless `fpseq_blob->data` exists and `fpseq_blob->len >= 20 * key_id`. Also validate `key_id` (1\u20133), or allocate at least 60 bytes and zero-fill, before the copy.",
+ "error": null
+}

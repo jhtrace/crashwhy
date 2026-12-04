@@ -1,0 +1,65 @@
+{
+ "case": "case17",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 19.5,
+ "tool_calls": 9,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 3",
+  "frame 6",
+  "p *r",
+  "frame 6",
+  "x/30i 0x4bb950",
+  "frame 3",
+  "p *(DH*)0xd6708b0"
+ ],
+ "turns": 10,
+ "cost_usd": 0.0648653,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 8997,
+  "cache_read_input_tokens": 83793,
+  "output_tokens": 2047,
+  "output_tokens_details": {
+   "thinking_tokens": 211
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 8997,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1021,
+    "cache_read_input_tokens": 17405,
+    "cache_creation_input_tokens": 758,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 758
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a double free of a DH object. Its `references` count is -1, which makes `DH_free` call `OPENSSL_die`.\n\n**What happened**\n- `client` aborted with SIGABRT. The abort came from `OPENSSL_die` (cryptlib.c:421), called by `DH_free` (dh_lib.c:132). `DH_free` was called by `EVP_PKEY_free`, which `tls_process_ske_dhe` (statem_clnt.c) called.\n- `tls_process_ske_dhe` was on its error path. That path is the `ossl_statem_fatal` call with line 0x847, which is 2119.\n- The cleanup code, as disassembled, does the following in order:\n  1. It calls `BN_free` on `p`, `g` and `pub`.\n  2. It calls `DH_free(dh)` on the local DH, loaded from `[rbp-0x50]`.\n  3. It calls `EVP_PKEY_free(peer_tmp)` on the peer key, loaded from `[rbp-0x38]`.\n- The DH at 0xd6708b0 has `references = -1`. It still holds `p = 0x7f454a52fb78` and `pub_key = 0xd68c630`, so it was already freed once. Its `p` also points into libc's address range, so it is not a valid heap BN.\n- The likely sequence is that the DH was handed to the peer key with `EVP_PKEY_assign_DH`, which transfers ownership. The local `DH_free` then dropped the last reference. `EVP_PKEY_free` then freed the same DH again.\n- I couldn't check this against the source because the `.c` files aren't on this machine. It rests on the disassembly and the DH struct.\n\n**Fix**\n- Make ownership exclusive. After a successful `EVP_PKEY_assign_DH(peer_tmp, dh)` (or an equivalent `EVP_PKEY_set1_DH` followed by a free), set `dh = NULL`.\n- Also set `p`, `g` and `pub` to NULL once they've been handed to `DH_set0_pqg` or `DH_set0_key`. Without that, the error path frees them again.\n- `DH_free(NULL)` and `BN_free(NULL)` are safe, so the cleanup code needs no other change.\n\nRoot cause: In `tls_process_ske_dhe`, the error path frees the same DH twice. It calls `DH_free(dh)` and then `EVP_PKEY_free(peer_tmp)`, and `peer_tmp` already owns that DH (or the BNs inside it). The refcount goes to -1 and `DH_free` aborts through `OPENSSL_die`.\n\nFix here: `ssl/statem/statem_clnt.c`, `tls_process_ske_dhe`, around the `ossl_statem_fatal` error exit at line ~2119 and the cleanup at ~2170\u20132180. NULL out `dh`, `p`, `g` and `pub` as soon as ownership moves to `peer_tmp` or to the DH, so the cleanup frees each object only once.",
+ "error": null
+}

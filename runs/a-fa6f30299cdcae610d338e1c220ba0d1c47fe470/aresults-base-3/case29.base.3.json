@@ -1,0 +1,76 @@
+{
+ "case": "case29",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 30.9,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case29/sysroot",
+  "core-file /tmp/acases/case29/core",
+  "print *bridge",
+  "frame 6",
+  "print *bridge",
+  "x/8i $pc-20",
+  "x/6gx 0x20030990",
+  "info registers rbx r15",
+  "x/12gx 0x2002f1d0",
+  "x/s 0x2002f1e8",
+  "x/s 0x2002f200"
+ ],
+ "turns": 17,
+ "cost_usd": 0.09736429999999999,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 12850,
+  "cache_read_input_tokens": 161503,
+  "output_tokens": 2977,
+  "output_tokens_details": {
+   "thinking_tokens": 497
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 12850,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1178,
+    "cache_read_input_tokens": 21047,
+    "cache_creation_input_tokens": 969,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 969
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is an abort inside `free()`. It happens in `config__bridge_cleanup`, which frees pointers that were never allocated.\n\n- **Where it aborts:** the backtrace is `abort` \u2190 glibc free-error handling \u2190 `mosquitto__free` (`lib/memory_mosq.c:80`) \u2190 `config__bridge_cleanup` (`conf.c:442`) \u2190 `config__cleanup` (`conf.c:414`) \u2190 `mosquitto_fuzz_main` (`mosquitto.c:359`). It occurs during teardown after the fuzzer's config file was parsed.\n- **What is being freed:** the cleanup loop frees `bridge->addresses[i].address` for each of the `address_count = 2` entries. It aborts on the first one, `i = 0`, with `rbx = 0` and `mem = 0x2002f1e8`.\n- **Why that pointer is bad:**\n  - `addresses[0].address` is `0x2002f1e8` and `addresses[1].address` is `0x2002f200`. They are only 0x18 bytes apart, and `0x2002f1e8` is not 16-byte aligned, so neither came from `malloc`.\n  - Both point into the middle of a larger 0x3f0-byte heap chunk, which looks like the config-file line buffer.\n  - `0x2002f200` reads as the string `\"false\"`, and nearby memory holds `\"notifications\"`. So the \"addresses\" are not host strings. They are tokens from other config text, or stale data.\n  - The bridge is also half-configured: `name = 0x0` and `topic_count = 0`, with `address_count = 2`.\n- **Source:** `conf.c` isn't in the sysroot, so I couldn't read the parsing code. I'm inferring from the memory contents that the address parser stores pointers into its line buffer instead of copying them.\n\nRoot cause: The bridge `address`/`addresses` parsing in `conf.c` stores `address_count` entries whose `.address` pointers are not owned heap strings (they point into the line buffer, unaligned). `config__bridge_cleanup` then calls `mosquitto__free()` on them, and glibc aborts on the invalid free. A `connection` block with a malformed or partial `address` line, and no name, reaches this state.\n\nFix here: `conf.c`, in the bridge `address`/`addresses` option handler. Store each address with `mosquitto__strdup()` and check the result, and increment `address_count` only after the copy succeeds. Keep `config__bridge_cleanup` (`conf.c:~442`) as the only place that frees them. Also make the error paths, such as a missing bridge name, reset the count and pointers so cleanup never frees entries that were not allocated.",
+ "error": null
+}

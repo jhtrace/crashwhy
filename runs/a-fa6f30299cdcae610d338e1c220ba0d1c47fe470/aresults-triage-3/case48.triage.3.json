@@ -1,0 +1,91 @@
+{
+ "case": "case48",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 102.7,
+ "tool_calls": 22,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 3",
+  "info locals",
+  "frame 0",
+  "x/6i $pc-12",
+  "info registers",
+  "x/12i 0x46dbc0",
+  "info proc mappings",
+  "x/14i 0x46dbea",
+  "x/8gx $rsp",
+  "x/2wx $rsp+0xc",
+  "frame 2",
+  "x/2wx $rsp+0x20f8",
+  "x/30i 0x46dc20",
+  "x/20i 0x46da70",
+  "x/40i 0x46daa7",
+  "x/14i 0x46db70",
+  "x/6gx $rsp+0x20b8",
+  "x/2gx $rsp+0x20",
+  "frame 4",
+  "x/30i 0x4e58d0"
+ ],
+ "turns": 23,
+ "cost_usd": 0.25887460000000007,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 27199,
+  "cache_read_input_tokens": 271326,
+  "output_tokens": 12289,
+  "output_tokens_details": {
+   "thinking_tokens": 8983
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 27199,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 3008,
+    "cache_read_input_tokens": 32582,
+    "cache_creation_input_tokens": 3785,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3785
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a stack buffer overrun in the VP9 bilinear motion-compensation code. I couldn't pin down which bad input value triggered it. The program is ffmpeg's VP9 decoder (`ffmpeg_AV_CODEC_ID_VP9_fuzzer`), not opus, so the fix belongs in the ffmpeg VP9 code.\n\n**What the dump shows**\n- The crash is a SIGSEGV in `put_bilin_16hv_c` (`do_bilin_2d_c`, `vp9dsp_template.c:2189`), the 2D horizontal+vertical bilinear filter, called from `mc_chroma_unscaled` (`vp9recon.c:365`).\n- The function filters into a stack buffer `tmp[64*65]` of 16-bit values. Its frame is about 0x20b8 bytes, and the buffer starts at `rsp+0x30`.\n- The faulting instruction is the second pass, which reads `tmp[i]` and `tmp[i+64]`. The read pointer (`r12`) is 0x5400 bytes past the start of `tmp`. That is 168 rows of 128 bytes, against the 65 rows the buffer holds.\n- The next row read, at 0x7ffe1936d020, falls past the top of the stack mapping, hence the fault.\n- The row counter `r13d` is 0xffffff58, which is -168. The loop is a do-while that stops when the counter reaches 0 (`dec r13d; jne`). The counter went negative, so it stepped past zero and kept going.\n- The row count passed in is therefore wrong. It is either 0 or negative, or it differs from the height that the first pass used.\n- I couldn't confirm the bad value. The registers and locals are optimized out. One stack slot that should hold the saved row count holds the pointer-like value 0x347231d0. That doesn't match the loop behaviour, so I'm not certain which argument was bad.\n\n**Caller**\n- The call at `inter_pred_16bpp+3200` passes `bh`, `mx` and `my` from `vp9_mc_template.c:418`.\n- The inputs are tiny 16-bit-sample reference data (`01 02 01 02\u2026`), which suggests a crafted fuzzer stream.\n\nRoot cause: the second pass of `put_bilin_2d_hv_c` / `do_bilin_2d_c` (`libavcodec/vp9dsp_template.c`, around lines 2189\u20132205) ran 168 rows over a 65-row stack buffer. Its do-while row counter (`h`) was never bounded, so it ran past zero and read beyond the end of the stack. The `h` passed in from `mc_chroma_unscaled` (`vp9recon.c:365`) / `inter_pred_16bpp` (`vp9_mc_template.c:418`) was invalid.\n\nFix here: in `libavcodec/vp9dsp_template.c` (`do_bilin_2d_c`, ~line 2189), make the row loop a bounded `for (y = 0; y < h; y++)` and assert or clamp `h` to 64 or less. Also check the `bh`/`mx`/`my` values that `mc_chroma_unscaled` (`vp9recon.c:365`) and `inter_pred_16bpp` (`vp9_mc_template.c:418`) pass in, so a bad block size can't reach the filter. To confirm the bad value, rebuild with the source and `-O0` and break in `put_bilin_16hv_c`.",
+ "error": null
+}

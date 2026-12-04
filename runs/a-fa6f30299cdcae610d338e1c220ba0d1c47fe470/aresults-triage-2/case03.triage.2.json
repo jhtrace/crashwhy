@@ -1,0 +1,61 @@
+{
+ "case": "case03",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 19.6,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "bt 20",
+  "info source",
+  "frame 7",
+  "ptype thread_context",
+  "p *thread_context"
+ ],
+ "turns": 8,
+ "cost_usd": 0.0657883,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 9499,
+  "cache_read_input_tokens": 70883,
+  "output_tokens": 2068,
+  "output_tokens_details": {
+   "thinking_tokens": 591
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 9499,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1383,
+    "cache_read_input_tokens": 17736,
+    "cache_creation_input_tokens": 929,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 929
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash comes from an integer overflow on a 32-bit build. It corrupted the heap.\n\n- **Where it aborted:** `free_thread_context` \u2192 `my_free` at `blosc2.c:1598` hit glibc's \"double free or corruption (!prev)\" check. The call chain is `blosc2_getitem` (`blosc2.c:2576`) \u2190 `get_coffset` (`frame.c:1716`) \u2190 `frame_get_lazychunk`.\n- **What the thread context shows:**\n  - `tmp_blocksize` is 0x40000020 (about 1 GiB). That is far too large, so it came from the untrusted chunk header.\n  - `tmp_nbytes` is only 176. The spacing between the `tmp`, `tmp2`, `tmp3` and `tmp4` pointers is 0x4000002c. Four times that wraps to 0xb0, which is 176, in 32-bit `size_t`.\n  - So `tmp` was allocated as 176 bytes, but `tmp2`, `tmp3` and `tmp4` point about 1 GiB away from it. They are not even mapped.\n- **Why the heap was damaged:** the code writes through those pointers and past the 176-byte block. That overwrote the neighbouring heap chunk headers. glibc only noticed when the next `free` ran.\n\nI couldn't read the source, because `/src` isn't present. So I haven't seen the exact line that does the multiplication. The numbers above show it is `4 * (blocksize + extra)` in `init_thread_context`/`create_thread_context`, as called from `blosc2_getitem`.\n\nRoot cause: the blocksize in the chunk header is not validated against the chunk's real size or a sane maximum. On a 32-bit build, `tmp_nbytes = 4 * ebsize` wraps to 176. The tmp buffer is then far too small, and writes through `tmp2`, `tmp3` and `tmp4` corrupt the heap. glibc aborts when the context is freed.\n\nFix here: `blosc/blosc2.c`, in the thread-context allocation (`init_thread_context`/`create_thread_context`, used by `blosc2_getitem`, with the crash at `destroy_thread_context` line 1598). Reject a blocksize above `BLOSC_MAX_BLOCKSIZE`, or one larger than the chunk's `nbytes`. Do this when the header is read, and check the `4 * ebsize` multiplication for `size_t` overflow before calling `my_malloc`.",
+ "error": null
+}

@@ -1,0 +1,77 @@
+{
+ "case": "case11",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 33.6,
+ "tool_calls": 15,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 6",
+  "info locals",
+  "frame 5",
+  "x/12i $pc-30",
+  "x/8gx 0x555da7464450",
+  "x/40gx 0x555da7464460+0x100",
+  "x/24gx 0x555da7464c00",
+  "info symbol 0x555d6f806c50",
+  "x/48gx 0x555da7464ae0",
+  "ptype struct pdf_run_processor",
+  "print/x *(struct pdf_run_processor*)0x555da7464460",
+  "print sizeof(struct pdf_run_processor)",
+  "print &((struct pdf_run_processor*)0)->nest_mark"
+ ],
+ "turns": 16,
+ "cost_usd": 0.1148497,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 15380,
+  "cache_read_input_tokens": 173557,
+  "output_tokens": 3593,
+  "output_tokens_details": {
+   "thinking_tokens": 1237
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15380,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1497,
+    "cache_read_input_tokens": 24012,
+    "cache_creation_input_tokens": 534,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 534
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption inside the PDF content-stream processor. glibc aborted in `free()` of the `pdf_run_processor` block, so the overwrite happened earlier, in code that ran before the free.\n\n- **Where it aborted:** the abort is in `fz_free` (`memory.c:173`), called from `pdf_run_page_contents_with_usage_imp` (`pdf-run.c:215`). The block being freed, `0x555da7464460`, is the `pdf_run_processor`. glibc reported \"free(): invalid next size (normal)\", so the chunk after it has a trashed header.\n- **What the dump shows:** `sizeof(pdf_run_processor)` is 2040 bytes, and `nest_mark[256]` is its last member at offset 0x3f8. All 256 entries are `0xffffffff`, and the heap past the end of the struct is also solid `0xff` for at least 0x170 bytes. That is the same value that follows `nest_mark` in the struct, so something kept writing `-1` ints off the end of that array.\n- **Likely writer:** the processor's `gtop` is also `-1` (it was popped below zero), and `nest_depth` is 0 now. This fits code that does `nest_mark[nest_depth++] = gtop` with no `nest_depth < 256` check. A crafted page with deeply nested constructs would push `nest_depth` past 256 and write `-1` into the neighbouring heap chunk. I couldn't read `pdf-run.c` because the source isn't on this machine, so I haven't confirmed this against the code. I also haven't confirmed that the gstate underflow and the nest overflow are the same bug.\n\nRoot cause: `pdf_run_processor.nest_mark[256]` (mupdf `source/pdf/pdf-run.c`) is written past its end, most likely via an unchecked `nest_depth++`, and it writes `-1` values (the processor's `gtop` is also `-1`). The writes overran the struct into the next heap chunk's header, and the later `fz_free` of the processor aborted.\n\nFix here: in `pdf-run.c`, wherever `nest_mark[nest_depth++]` is set, reject or ignore the operation when `nest_depth >= nelem(nest_mark)` and the matching pop is unbalanced. Also stop `gtop` from going below 0 on an unmatched `Q`. Check the other `nest_mark` and `nest_depth` users for the same missing bounds check.",
+ "error": null
+}

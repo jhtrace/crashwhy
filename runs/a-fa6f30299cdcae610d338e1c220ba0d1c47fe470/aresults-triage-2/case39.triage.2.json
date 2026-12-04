@@ -1,0 +1,69 @@
+{
+ "case": "case39",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 28.8,
+ "tool_calls": 11,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "bt 25",
+  "frame 6",
+  "x/12gx 0x31807df0",
+  "p *(xmlEntity*)0x31823af0",
+  "p *(xmlDoc*)0x31820960",
+  "p *(xmlNode*)0x31820710",
+  "p *(xmlNode*)0x31824560",
+  "p *(xmlNode*)0x318243e0",
+  "x/6i 0x54fa90"
+ ],
+ "turns": 12,
+ "cost_usd": 0.0880166,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 11649,
+  "cache_read_input_tokens": 107286,
+  "output_tokens": 3066,
+  "output_tokens_details": {
+   "thinking_tokens": 882
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 11649,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1457,
+    "cache_read_input_tokens": 19645,
+    "cache_creation_input_tokens": 1170,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1170
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is an invalid `free()` of an element name that points into the parser's string dictionary. That happens while the document is being freed on the parse-error path.\n\n**What the core shows**\n- The input is a fuzz case with `encoding=\"Cp437\"` and a malformed DOCTYPE containing `<!ENTITY a '\u2026'>`.\n- `xmlParseDocument` (parser.c:10841) hit an error and called `xmlFreeDoc`. That freed the DTD, then its entity table, then entity `a`, which ended in `xmlFreeNodeList`.\n- `xmlFreeNodeList` aborted with glibc's `munmap_chunk(): invalid pointer`.\n- The entity's child list holds an element node (0x318243e0) named `comment`. Its `name` is 0x31807dfc, which points into the middle of a larger string buffer (`\u2026serve-space\\0comment\\0`). That is a pooled dictionary string, not its own malloc block. The \"corrupt size field\" in the triage, 0x746e656d6d6f63, is just the ASCII text \"comment\" read as a chunk header.\n- The doc being freed is the \"SAX compatibility mode document\" with `dict = 0x0`. `xmlFreeNodeList` only skips freeing `name` when `doc->dict` owns the string. The doc has no dict, so it called `xmlFree` on an interior dictionary pointer.\n- The entity's first child (0x31820710) also looks like it was already freed. Its `_private` and `type` fields hold heap pointers. This suggests the entity's children were freed or left half-built earlier, during entity content parsing or an error path.\n\n**Conclusion**\nThe entity's children were built with names taken from `ctxt->dict`. The owning `xmlDoc` has `dict == NULL`, so the free path treats those names as individually allocated. This is a mismatch in who owns the strings, between the parser's dict, the doc and the entity nodes.\n\nRoot cause: In libxml2's parser, the entity's child nodes (built by `xmlParseDocument` and the entity-content parse) take their names from the parser's dictionary. The `xmlDoc` they hang from has `doc->dict == NULL`. This doc was created via the SAX-compatibility path after the `encoding=\"Cp437\"` handling and the DOCTYPE error. When the error path runs `xmlFreeDoc` \u2192 `xmlFreeEntity` \u2192 `xmlFreeNodeList` (tree.c:3733), it calls `xmlFree` on the dict-owned name \"comment\". That aborts with an invalid pointer. The entity's child list is also left in a partly freed state.\n\nFix here: Fix the string-ownership mismatch in tree.c and parser.c. In `xmlFreeNodeList` (tree.c:3733) and `xmlFreeEntity` (entities.c:130), don't `xmlFree` a name unless it is known not to be dict-owned. In the parser, make sure the doc gets `ctxt->dict` (with a reference taken) before entity nodes are created from it. Also clear `entity->children` and `last` whenever the entity's content tree is freed on an error path, so the error path in `xmlParseDocument` (parser.c:10841) doesn't free them a second time.",
+ "error": null
+}

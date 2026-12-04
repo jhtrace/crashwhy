@@ -1,0 +1,110 @@
+{
+ "case": "case28",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 87.9,
+ "tool_calls": 32,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case28/sysroot",
+  "core-file /tmp/acases/case28/core",
+  "bt 25",
+  "frame 8",
+  "x/12wx pPic",
+  "frame 9",
+  "frame 6",
+  "info registers",
+  "x/s *(char**)(&__libc_argv)",
+  "x/14i 0x811412a",
+  "x/12wx $esp",
+  "x/8wx 0x98dc8a8",
+  "x/60wx 0x98dc780",
+  "ptype WelsDec::SPicture",
+  "x/12wx 0x98dc980",
+  "x/20i 0xec3dac41-60",
+  "frame 12",
+  "p *pCtx->pPicBuff",
+  "p *pCtx->pPicBuff->ppPic@pCtx->pPicBuff->iCapacity",
+  "x/100wx 0x98dc8b0",
+  "find /b 0xec175000, +0x2000000, 'f','r','e','e','(',')',':'",
+  "info frame",
+  "find /w 0xff800000, 0xff815000, 0x98dc8c0",
+  "x/s *(char**)0xff814c00",
+  "x/16wx 0xff814c00",
+  "x/s 0xec3d42b2",
+  "x/2s 0xec385745",
+  "x/8s 0xec4ccf75",
+  "x/24wx 0xff814ca0"
+ ],
+ "turns": 33,
+ "cost_usd": 0.24791210000000002,
+ "usage": {
+  "input_tokens": 38,
+  "cache_creation_input_tokens": 26551,
+  "cache_read_input_tokens": 415221,
+  "output_tokens": 10011,
+  "output_tokens_details": {
+   "thinking_tokens": 5588
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 26551,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1435,
+    "cache_read_input_tokens": 34807,
+    "cache_creation_input_tokens": 911,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 911
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I couldn't fully pin down the root cause. The evidence points to heap corruption that happened before the crash.\n\n**Crash:** The program died with SIGABRT, raised by glibc 2.23 (32-bit) inside `free()`. The stack is:\n- `WelsDec::WelsRequestMem` (decoder.cpp:515) \u2192\n- `DestroyPicBuff` (decoder.cpp:272) \u2192\n- `FreePicture` (pic_queue.cpp:162) \u2192\n- `CMemoryAlign::WelsFree` \u2192\n- `free()` \u2192 `abort()`.\n\nThis is the decoder reallocating its picture buffers when a new sequence starts (`AllocPicBuffOnNewSeqBegin` \u2192 `SyncPictureResolutionExt`). It was tearing down picture 0 of 3.\n\n**What the core shows:**\n- `FreePicture` was releasing `pPic->pNzc`, at `0x98dc8c0`. The stored original pointer at `ptr-4` is `0x98dc8b8`, and that is what `free()` got.\n- The chunk header at `0x98dc8b0` has a plausible size of `0xe1`.\n- The next chunk's header is damaged. At `0x98dc994` the size field is `0`, and nearby words show stray `0x000000e1` values at `0x98dc988`, `0x98dc98c`, `0x98dc998` and `0x98dc99c`.\n- The stored original pointer in front of `pMbType` (`0x98dc99c`) holds `0xe1` instead of a heap pointer.\n- Other fields of picture 0 look intact. `pMbCorrectlyDecodedFlag` is already NULL, and the `pNzc` and `pMbType` pointers sit in adjacent blocks about `0xe0` bytes apart.\n\nSo glibc's heap consistency check failed on a free of a block whose neighbour's metadata had been overwritten. The overwrite happened earlier than the `free`. I could not read glibc's actual error text from the core. The `\"corrupted double-linked list\"` string I found was only a string table entry, not the printed message. I also had no source files, so I couldn't see the allocation sizes.\n\n**Likely cause:** The picture buffers were allocated for one resolution and then written with another. The pic was 1\u00d73 MBs (`iWidthInPixel` 0x10, `iHeightInPixel` 0x30). The per-MB arrays (`pNzc`, `pMbType`, `pMv`) and the pic header are packed back to back in the heap, so an out-of-bounds write on one clobbers the next block's header. A malformed SPS or a mid-stream resolution change in the fuzz input would explain a mismatch between allocated and written sizes. I haven't confirmed which write overflowed.\n\nRoot cause: Heap metadata was corrupted before the crash. A per-picture array, probably the `pNzc` or `pMbType` MB-info buffer, was written beyond its allocation, damaging the neighbouring chunk header. The abort only surfaced when `FreePicture` freed `pNzc` during `WelsRequestMem`. I haven't confirmed which write overflowed.\n\nFix here: Start in `WelsDec::WelsRequestMem` (decoder.cpp:~515) and `AllocPicBuffOnNewSeqBegin`/`SyncPictureResolutionExt` (decoder_core.cpp:2291, decoder.cpp:954). Check that the picture buffers (`InitPic`/`AllocPicture` in pic_queue.cpp) are sized from the same MB width and height that the decoding code later uses. Also check that the new SPS dimensions are validated before the realloc. To find the exact overflow, rebuild with AddressSanitizer and rerun this input.",
+ "error": null
+}

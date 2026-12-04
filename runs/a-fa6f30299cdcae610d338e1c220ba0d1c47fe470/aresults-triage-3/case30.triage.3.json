@@ -1,0 +1,67 @@
+{
+ "case": "case30",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 24.6,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 8",
+  "frame 7",
+  "p *ctxt",
+  "frame 5",
+  "p *(xmlHashTablePtr)0x66b1ef0",
+  "frame 6",
+  "x/12gx 0x66e0f20",
+  "x/8gx 0x66e1470-16"
+ ],
+ "turns": 11,
+ "cost_usd": 0.0792752,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 10146,
+  "cache_read_input_tokens": 103992,
+  "output_tokens": 2826,
+  "output_tokens_details": {
+   "thinking_tokens": 806
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 10146,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1304,
+    "cache_read_input_tokens": 18710,
+    "cache_creation_input_tokens": 604,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 604
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "**What the core shows**\n\n- The program aborted with SIGABRT. glibc reported `free(): double free detected in tcache 2`.\n- The stack runs `xsltParseStylesheetImport` (imports.c:123) \u2192 `xsltDocDefaultLoaderFunc` (documents.c:102) \u2192 `xmlFreeParserCtxt` (parserInternals.c:1837) \u2192 `xmlHashFree` \u2192 `xmlHashDefaultDeallocator` (hash.c:378). The abort comes from `free()` inside that last call.\n- `xsltDocDefaultLoaderFunc` was loading an imported stylesheet, `article.xsl`.\n- That document has a malformed internal DTD subset. The parser context's last error is \"xmlParseInternalSubset: error detected in Markup declaration\". The context also shows `wellFormed=0`, `disableSAX=1` and `instate=XML_PARSER_EOF`, so the parse failed.\n- The failed parse left `ctxt->attsDefault` (0x66b1ef0, 2 elements) and `ctxt->attsSpecial` populated. These tables hold the default-attribute data from `<!ATTLIST>` declarations.\n- `xmlFreeParserCtxt` then frees the `attsDefault` table. One of its entries, 0x66e1470, is a 0x150-byte chunk that was already free and sitting in tcache. So that entry was freed once before and is freed again here.\n\n**What I could not confirm**\n\n- The libxml2 and libxslt sources and debug info aren't available, so I couldn't see which earlier code freed the entry.\n- The likely candidate is the default-attribute bookkeeping used while parsing `<!ATTLIST>` declarations, such as `xmlAddDefAttrs`.\n- In that case the entry was freed or reallocated on the error path, but the pointer stayed in the hash table.\n\nRoot cause: Parsing `article.xsl`, which has a malformed internal DTD subset, failed partway through its `<!ATTLIST>` handling. The failed parse left a default-attribute entry (0x66e1470) in `ctxt->attsDefault` after it had already been freed. `xmlFreeParserCtxt` then freed it a second time through `xmlHashFree` and `xmlHashDefaultDeallocator` (hash.c:378). That double free is a libxml2 parser-context cleanup bug. libxslt only exposes it by calling `xmlFreeParserCtxt` on a failed parse in `xsltDocDefaultLoaderFunc` (documents.c:102).\n\nFix here: In libxml2, fix the error path of the DTD attribute-default code (`xmlAddDefAttrs` and `xmlParseInternalSubset` in parser.c). It must not leave an entry in `attsDefault` or `attsSpecial` after freeing or reallocating it. Either remove the entry from the table when it is freed, or leave ownership to the hash deallocator alone. A defensive change in libxslt's `xsltDocDefaultLoaderFunc` (documents.c:102) is also possible. Check `ctxt->wellFormed`, and only then call `xmlFreeParserCtxt`. That would only mask the libxml2 bug.",
+ "error": null
+}

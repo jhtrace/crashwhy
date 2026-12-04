@@ -1,0 +1,105 @@
+{
+ "case": "case19",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 70.6,
+ "tool_calls": 30,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case19/sysroot",
+  "core-file /tmp/acases/case19/core",
+  "frame 5",
+  "info source",
+  "x/30i 0x4ccaa0",
+  "info line *0x4ccac9",
+  "info registers r13 r15 rbx",
+  "x/4wx $r13+0xb8",
+  "x/8gx $r15",
+  "x/60i 0x4cc9f0",
+  "ptype/o struct cil_db",
+  "x/4gx 0x31815a50-16",
+  "x/12gx 0x318163d0-16",
+  "x/s *(char**)($rsp)",
+  "find /b 0x31800000, 0x31900000, 0x31, 0x31",
+  "x/s *(char**)&__abort_msg",
+  "find /w 0x7ffd40500000, 0x7ffd40600000, 0x6572662e",
+  "x/12gx 0x318163d0+0x100",
+  "shell ls /src/selinux/libsepol/cil/src/cil_binary.c; ls /tmp/acases/case19",
+  "info functions perm_value|cil_perm|__cil_common|class_to_policydb",
+  "info functions cil_binary|cil_class|cil_common|cil_perm",
+  "info functions ^cil_binary",
+  "info functions ^__cil_(common|class|perm|add_perm)|perm",
+  "info symbol 0x318102d0",
+  "x/6gx 0x318102d0-16",
+  "x/8gx 0x31816520"
+ ],
+ "turns": 31,
+ "cost_usd": 0.2114744,
+ "usage": {
+  "input_tokens": 40,
+  "cache_creation_input_tokens": 23969,
+  "cache_read_input_tokens": 429984,
+  "output_tokens": 7252,
+  "output_tokens_details": {
+   "thinking_tokens": 3277
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 23969,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1320,
+    "cache_read_input_tokens": 32244,
+    "cache_creation_input_tokens": 892,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 892
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow. It is not a bug in `free()` itself. I couldn't see the source, so I couldn't identify where the array is allocated or filled. The array's size is inferred from the heap layout.\n\n**What the core shows**\n- The abort is `free()` \u2192 `abort()` (SIGABRT). It is called from `cil_binary_create_allocated_pdb` at `cil/src/cil_binary.c:5044-5045`, in the cleanup path, via `cil_build_policydb` and then `cil_binary_create`.\n- The cleanup loop is `for (i = 1; i <= db->num_classes; i++) free(array[i]);`. The offset 0xbc is `cil_db.num_classes`, which is 9.\n- The abort comes on the first iteration, at `free(array[1])`. That pointer is 0x318163d0, a per-class table of pointers. Its chunk header says size 0x110, so it has room for 32 pointers.\n- The table holds more than 32 entries. Valid pointers continue past the end of the chunk, up to about 0x31816518. That is roughly 41 slots in a table sized for 32.\n- The slot at 0x318164d8 holds a data pointer, 0x318102d0, where the next chunk's size field should be. So the overflow overwrote the next chunk's header.\n- `free()` sanity-checks the next chunk's size, found it corrupt, and aborted.\n- The same overflow could be hiding behind other cleanup frees.\n\n**Likely cause**\n- The per-class table is sized too small. This is a guess from the layout, not something I confirmed in the code.\n- The 32-slot size is probably the class's own permission count, or a fixed 32. The code then fills it by permission value, which also includes permissions inherited from a `common`. A class with about 40 permissions overflows it.\n- The 4600-byte fuzz input presumably defines such a class.\n\nRoot cause: In `cil_binary_create_allocated_pdb` (`cil/src/cil_binary.c`), the per-class permission lookup table (`perm_value_to_cil[class]`) is allocated with room for 32 entries. It is filled with about 41 entries, which probably include the class's inherited `common` permissions. The writes run off the end of the chunk and overwrite the next chunk's header. The cleanup `free(perm_value_to_cil[i])` at line 5045 then aborts on the corrupted heap.\n\nFix here: Find the allocation and fill code for `perm_value_to_cil[class->value]` in `cil/src/cil_binary.c`. It is called from `cil_binary_create_allocated_pdb` and probably sits in the class and common-to-policydb helpers. Size the table from the full permission count: the class's own permissions plus its common's `num_perms`, plus 1 because indexes start at 1. Also check that each permission value is below the allocated size before storing it.",
+ "error": null
+}

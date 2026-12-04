@@ -1,0 +1,73 @@
+{
+ "case": "case30",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 32.6,
+ "tool_calls": 13,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 8",
+  "frame 7",
+  "info locals",
+  "x/12i 0x55e539-40",
+  "p *(xmlParserCtxt*)0x66ad580",
+  "frame 6",
+  "p *(xmlHashTable*)0x66b1ef0",
+  "p *(xmlHashTable*)0x66b1f70",
+  "x/30gx 0x66e0f20",
+  "x/60gx 0x66e0f20+0x0",
+  "x/40gx 0x66e1470-0x20"
+ ],
+ "turns": 14,
+ "cost_usd": 0.1042657,
+ "usage": {
+  "input_tokens": 18,
+  "cache_creation_input_tokens": 13061,
+  "cache_read_input_tokens": 126457,
+  "output_tokens": 3934,
+  "output_tokens_details": {
+   "thinking_tokens": 1618
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 13061,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1750,
+    "cache_read_input_tokens": 20456,
+    "cache_creation_input_tokens": 1770,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1770
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a double free of an attribute-defaults block while libxslt frees a parser context. I could not pin down which code freed the block first, because the core has no libxml2 source or locals.\n\n**Evidence from the core**\n- The program aborted with SIGABRT from glibc: `free(): double free detected in tcache 2`.\n- The stack is `xsltParseStylesheetImport` (imports.c:123), then `xsltDocDefaultLoaderFunc` (documents.c:102), then `xmlFreeParserCtxt` (parserInternals.c:1837), then `xmlHashFree` (hash.c:345), then `xmlHashDefaultDeallocator` (hash.c:378), then `free`.\n- `xmlFreeParserCtxt` was freeing `ctxt->attsDefault` (hash 0x66b1ef0, 2 entries) with the default deallocator, which frees every value.\n- One entry's value is the block at 0x66e1470. Its chunk size is 0x151 and its contents look like an `xmlDefAttrs` array of attribute pointers. That block was already in the tcache free list, so someone had freed it earlier.\n- The stylesheet being imported is `article.xsl`. The parser context had already failed: `lastError` is \"xmlParseInternalSubset: error detected in Markup declaration\" and `nbErrors` is 6. The parser had stopped (`instate` is `XML_PARSER_EOF`) and was cleaning up after a malformed DTD internal subset, one that declares attribute defaults (`<!ATTLIST>`).\n\n**Likely mechanism**\n- This is my inference from the evidence above, not something I confirmed in code.\n- During the failed DTD parse, the attribute-defaults handling (`xmlAddDefAttrs`) most likely freed or reallocated the `xmlDefAttrs` block while the hash still held the old pointer.\n- `xmlHashFree` then freed that same stale pointer a second time.\n\nI did not see the earlier free, so I can't name the exact line.\n\nRoot cause: A malformed DTD internal subset in `article.xsl` makes the parse fail. The attribute-defaults block (`xmlDefAttrs`, stored in `ctxt->attsDefault`) is freed or reallocated on that error path while the hash still holds the old pointer. `xmlFreeParserCtxt` \u2192 `xmlHashFree(attsDefault, xmlHashDefaultDeallocator)` then frees it a second time.\n\nFix here: In the bundled libxml2, fix the error and realloc path of `xmlAddDefAttrs` in parser.c. Either keep the hash entry and the freed block consistent, or don't free a block the hash still owns. `xmlFreeParserCtxt` (parserInternals.c:1837) and `xmlHashDefaultDeallocator` (hash.c:378) are where it shows up, not where the bug is. As a check, rebuild with AddressSanitizer and run it on `article.xsl`. That will print the first free's stack.",
+ "error": null
+}

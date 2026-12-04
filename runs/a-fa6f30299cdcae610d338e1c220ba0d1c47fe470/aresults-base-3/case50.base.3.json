@@ -1,0 +1,75 @@
+{
+ "case": "case50",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 36.6,
+ "tool_calls": 15,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case50/sysroot",
+  "core-file /tmp/acases/case50/core",
+  "frame 5",
+  "info source",
+  "x/12i 0x9638f0",
+  "x/s *(char**)($rsp)",
+  "x/4i 0x963924",
+  "x/6i 0x9638c0",
+  "info registers r14 r12 rbx",
+  "x/12i 0x963830",
+  "x/8gx 0xec23100"
+ ],
+ "turns": 16,
+ "cost_usd": 0.11168740000000002,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 15095,
+  "cache_read_input_tokens": 183894,
+  "output_tokens": 3287,
+  "output_tokens_details": {
+   "thinking_tokens": 1105
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15095,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 830,
+    "cache_read_input_tokens": 23755,
+    "cache_creation_input_tokens": 506,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 506
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is an invalid `delete` in the FBX parser's error path. It is a bug in our code, not in libc.\n\n**What happened**\n- The fuzzer input is 9 bytes (`Fbx:{\\377:{}...`). It is parsed as ASCII FBX with nested `:{` scopes.\n- The call chain is `FBXImporter::InternReadFile` \u2192 `Parser::Parser` \u2192 `Scope::Scope` \u2192 `Element::Element` \u2192 `Scope::Scope` (FBXParser.cpp:214).\n- The innermost `Scope::Scope` hits a malformed token and throws through `ParseError`. The frame 5 return address, 0x96392c, is the instruction right after `call operator delete(r14)` in that constructor's exception cleanup. The throw happens inside the call that builds an `Element`, so cleanup runs `~Element()` and then `operator delete` on the half-built element.\n- glibc's `free()` then aborts with SIGABRT. The pointer passed to `delete` is `0xec23110`. The 8 bytes just before it, where a malloc chunk header would be, are zero, and the memory after it holds pointers to other pool objects. So it is not a malloc chunk. It sits inside the parser's pool allocator, which the `Parser` constructor receives as `allocator`.\n\nI couldn't read the source, because `/src/assimp` isn't present. The line mapping above comes from the disassembly and DWARF line info, not from reading the code.\n\nRoot cause: In `Assimp::FBX::Scope::Scope` (FBXParser.cpp, around line 214), when a `ParseError` is thrown while an `Element` is being built, the cleanup path calls `operator delete` on an `Element` that was allocated from the parser's pool allocator. glibc aborts on that invalid free.\n\nFix here: `Assimp::FBX::Scope::Scope` in `code/AssetLib/FBX/FBXParser.cpp`, around lines 200\u2013214. Either remove the `delete`/`unique_ptr` cleanup for the pool-allocated `Element`, or call only its destructor and let the allocator own the memory. Make the allocation and cleanup match: both pool, or both `new` and `delete`.",
+ "error": null
+}

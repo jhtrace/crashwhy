@@ -1,0 +1,102 @@
+{
+ "case": "case23",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 60.6,
+ "tool_calls": 28,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "Grep",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 7",
+  "x/48wx 0x09d71780-0x40",
+  "frame 6",
+  "x/12i 0x0813c717-30",
+  "x/24wx 0x9d71780-0x2c0",
+  "frame 7",
+  "info line *0x813c717",
+  "print &((dec_struct_t*)0)->pv_scratch_sps_pps",
+  "info symbol 0x813c717",
+  "ptype/o dec_struct_t",
+  "x/40wx 0x9d72500-0x40",
+  "print sizeof(dec_slice_struct_t)",
+  "print ps_dec->ps_dec_slice_buf",
+  "ptype dec_slice_struct_t",
+  "print {ps_dec->u2_cur_slice_num, ps_dec->u2_cur_slice_num_bs, ps_dec->u2_frm_wd_in_mbs, ps_dec->u2_frm_ht_in_mbs, ps_dec->u1_separate_parse}",
+  "info line ih264d_allocate_dynamic_bufs",
+  "print ps_dec->u2_cur_slice_num",
+  "disassemble /s ih264d_allocate_dynamic_bufs",
+  "print/x (unsigned)sizeof(dec_slice_struct_t) * 3456/20",
+  "print ps_dec->ps_dec_slice_buf[173]",
+  "print ps_dec->ps_cur_sps->u2_frm_wd_in_mbs * ps_dec->ps_cur_sps->u2_frm_ht_in_mbs",
+  "shell grep -n -i -B3 -A3 \"slice_buf\\|0x1854\\|, 0x14\\|imul\" /home/runner/.claude/projects/-tmp-tmpdv6yx9nx/7ffa785c-546b-46fb-b61d-6d64960000f6/tool-results/mcp-windbg-run_gdb_command-1796358874531-w6waxp.txt | head -80",
+  "info scope ih264d_allocate_dynamic_bufs",
+  "x/60i ih264d_allocate_dynamic_bufs+0x300",
+  "x/50i 0x813c0b3"
+ ],
+ "turns": 29,
+ "cost_usd": 0.2749458,
+ "usage": {
+  "input_tokens": 32,
+  "cache_creation_input_tokens": 40134,
+  "cache_read_input_tokens": 406858,
+  "output_tokens": 7366,
+  "output_tokens_details": {
+   "thinking_tokens": 2919
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 40134,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1941,
+    "cache_read_input_tokens": 46469,
+    "cache_creation_input_tokens": 2833,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2833
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap overflow in libavc's per-slice array. glibc only caught it later, when `free()` ran.\n\n**What the dump shows**\n- The abort comes from `free(): invalid next size` while the decoder is torn down. The path is `Codec::deleteCodec`, `ih264d_delete`, `ih264d_free_dynamic_bufs` (`ih264d_utils.c:2278`), then `iv_aligned_free`.\n- The block being freed is `ps_dec->ps_dec_slice_buf` (`dec_struct_t` offset 0x1854). Its chunk size is 0xd88, which is 3456 usable bytes.\n- The chunk after it has a trashed header, with size field = 3. That is a slice-array entry's contents landing where a heap header should be.\n- `ps_dec->u2_cur_slice_num` is 173. `ps_dec_slice_buf[173]` sits at byte offset 3460, which is past the end of the 3456-byte block. It holds `{u4_first_mb_in_slice=3, slice_type=0, ppv_map_ref_idx_to_poc=0x9d7cd8c, pv_tu_coeff_data_start=0x9d73a00}`. Those are the bytes that overwrote the next chunk's header.\n- In `ih264d_allocate_dynamic_bufs` (`ih264d_utils.c`), `ps_dec_slice_buf` is allocated as one block of N \u00d7 20 bytes for the slice entries plus N \u00d7 0x1c (or 0x10c) for the ref-idx-to-POC map. The map pointer is stored at `ps_dec+0x1858`. N is a per-MB count taken from the SPS that was active at allocation. The block is 3456 bytes, which fits N = 72 with the 0x1c map size. I worked N out from the block size and did not read it from a variable.\n- So the array has about 72 entries, but the decoder reached slice index 173. The slice counter has no check against the allocated count. The current SPS reports only 6 MBs, which is also far below 173.\n\n**Why it happens:** a crafted stream with many slice NALs, here repeated ones with `first_mb=3`, makes `u2_cur_slice_num` grow without limit. Each new slice writes `ps_dec_slice_buf[u2_cur_slice_num]`, and nothing compares the index to the size the array was allocated with.\n\nRoot cause: the decoder indexes `ps_dec_slice_buf` by `u2_cur_slice_num` with no bounds check against the number of entries allocated in `ih264d_allocate_dynamic_bufs`. The slice counter reached 173 against an array of about 72 entries, so the write at index 173 overran the heap block and corrupted the next chunk's header.\n\nFix here: `ih264d_utils.c`, `ih264d_allocate_dynamic_bufs` (the `ps_dec_slice_buf` allocation) and the slice-start path that increments `u2_cur_slice_num`, in `ih264d_parse_decode_slice` / `ih264d_decode_picture_thread` / `ih264d_start_of_pic`. Reject the slice with an error once `u2_cur_slice_num` reaches the allocated entry count. Also make sure the array is reallocated or reset when the SPS or resolution changes, so the allocated count always matches the current picture.",
+ "error": null
+}

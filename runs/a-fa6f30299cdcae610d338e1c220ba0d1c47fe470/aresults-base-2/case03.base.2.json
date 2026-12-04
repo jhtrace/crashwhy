@@ -1,0 +1,69 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 31.6,
+ "tool_calls": 12,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case03/sysroot",
+  "core-file /tmp/acases/case03/core",
+  "frame 7",
+  "info source",
+  "print *thread_context",
+  "x/6i 0x0812c045-12",
+  "info registers",
+  "x/4wx 0x8fadea0-8"
+ ],
+ "turns": 13,
+ "cost_usd": 0.0904109,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 11342,
+  "cache_read_input_tokens": 137829,
+  "output_tokens": 3122,
+  "output_tokens_details": {
+   "thinking_tokens": 843
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 11342,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1346,
+    "cache_read_input_tokens": 20051,
+    "cache_creation_input_tokens": 458,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 458
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap corruption abort in `free()`, and the cause is an integer overflow in the thread-context buffer allocation. I read this from the core dump and could not check the source. `/src/c-blosc2/blosc/blosc2.c` isn't on this machine, so I haven't looked at the allocation code itself.\n\n**What happened**\n- The program is a 32-bit build. The signal is SIGABRT, raised from glibc's `free()` error path (`free` \u2192 `malloc_printerr` \u2192 `abort`).\n- The call chain is `LLVMFuzzerTestOneInput` \u2192 `blosc2_schunk_decompress_chunk` \u2192 `frame_decompress_chunk` \u2192 `frame_get_lazychunk` \u2192 `get_coffset` \u2192 `blosc2_getitem` (`blosc2.c:2576`) \u2192 `free_thread_context` \u2192 `destroy_thread_context` (`blosc2.c:1598`) \u2192 `my_free` (`blosc2.c:192`) \u2192 `free()`.\n- The `thread_context` being destroyed has inconsistent fields:\n  - `tmp_blocksize` is 0x40000020 (about 1 GiB), and `tmp_nbytes` is only 176.\n  - `tmp` is 0x08fadea0. `tmp2`, `tmp3` and `tmp4` are 0x48fadecc, 0x88fadef8 and 0xc8fadf24. These are `tmp` plus multiples of the huge blocksize, so they point far outside the heap.\n- The `tmp` heap chunk is only 0xc8 bytes. Its header looks damaged: the size field is 0xc8 with the prev-in-use bit cleared. The buffer content is filled with 0x20 bytes.\n- The abort comes from `free(thread_context->tmp)` at `blosc2_getitem+128`.\n\n**Why it happens**\n- `blosc2_getitem` is called from `get_coffset` to read one item from a chunk header in the frame. The block size comes from the untrusted fuzz input.\n- The scratch buffer is sized from the block size (about 4 \u00d7 blocksize, plus alignment) in 32-bit `int` arithmetic. A block size of 0x40000020 overflows that arithmetic, so a tiny buffer is allocated.\n- `tmp2`, `tmp3` and `tmp4` are then set to offsets computed from the unchecked block size, so they point outside the allocation. Writes through them corrupt the heap, and the later `free()` aborts.\n\nRoot cause: In `init_thread_context`, `blosc2_getitem` sizes the per-thread scratch buffers from an unvalidated, attacker-controlled blocksize in 32-bit arithmetic. A blocksize of 0x40000020 overflows the size calculation, so a tiny buffer is allocated while `tmp2`, `tmp3` and `tmp4` point far outside it. That corrupts the heap, and `free(tmp)` aborts in `destroy_thread_context`.\n\nFix here: `blosc/blosc2.c`, in `init_thread_context` and `blosc2_getitem` (reached via `get_coffset` in `frame.c:1716`). Validate the blocksize and typesize read from the chunk header. Reject values above `BLOSC_MAX_BUFFERSIZE`, and reject block sizes larger than `nbytes`. Do the buffer-size math in `size_t` with an overflow check, and fail cleanly if the allocation or check fails.",
+ "error": null
+}

@@ -1,0 +1,84 @@
+{
+ "case": "case32",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 75.4,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case32/sysroot",
+  "core-file /tmp/acases/case32/core",
+  "bt 25",
+  "list ftobjs.c:960,990",
+  "frame 6",
+  "p *face->internal",
+  "x/12gx 0x558079d5af00",
+  "p *face",
+  "x/8gx 0x558079d5af80",
+  "x/12gx 0x558079d5ad20",
+  "x/40gx 0x558079d5ae00",
+  "info symbol 0x558047c7c620",
+  "info line cff_size_request",
+  "ptype CFF_SizeRec",
+  "p sizeof(CFF_SizeRec)",
+  "disassemble /s cff_size_request"
+ ],
+ "turns": 20,
+ "cost_usd": 0.210903,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 27363,
+  "cache_read_input_tokens": 207290,
+  "output_tokens": 8067,
+  "output_tokens_details": {
+   "thinking_tokens": 5346
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 27363,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1517,
+    "cache_read_input_tokens": 26632,
+    "cache_creation_input_tokens": 9897,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 9897
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm still triaging. So far the core shows heap corruption that was caught when the face was freed, and I haven't yet found the code that did the writing. Here is where that stands.\n\n**What the core shows**\n- The abort is `free()` detecting a bad heap chunk. The call chain is `FT_Done_Face` (ftfuzzer.cc:380), then `destroy_face` (ftobjs.c:982), then `ft_mem_free` (ftutil.c:172), then glibc `abort`.\n- The pointer being freed is `face->internal` at `0x558079d5af10`. Its chunk header at `0x\u2026af08` holds `0x1`, where glibc expects a size such as `0x81`. The `face->internal` contents are intact, so glibc's chunk size check failed on the header, not on the pointer.\n- The chunk just before it (`0x\u2026ae20`, a freed 0x70-byte chunk) has stray data past its end. A second copy of an `FT_Size_Metrics` block (`0x140014`, `0x147ae`, `0x500`, `-0x180`, `0x640`, `0xb00`) sits at `0x\u2026ae88`, outside that chunk. The heap between `0x\u2026ae90` and `0x\u2026af08` is overwritten.\n- The first copy of that metrics block is in the freed chunk at `0x\u2026ae48`. That fits a size object, 20 ppem, that was freed correctly. The overrun therefore came from a write into that size object, or from a later write that ran past it.\n- The face is a CFF/CFF2 face, driven by the cff module (`cff_service_multi_masters`, `cff_service_metrics_variations`) and the sfnt cmap code (`tt_cmap4_class_rec`).\n- `cff_size_request` (cffobjs.c:269) is the likely culprit. The size and metrics objects were set up after it ran, and it walks the per-subfont array when scaling each subfont's private dictionary.\n\n**Caveat:** the freetype sources aren't on this machine (`src/cff/cffobjs.c` isn't found). I only have the disassembly, so I can't name the exact faulty line.\n\nRoot cause: A heap buffer overflow in the CFF driver's size or subfont handling (`cff_size_request` in `src/cff/cffobjs.c`) overwrote the allocator metadata in front of `face->internal`, so `free()` aborted in `FT_Done_Face` and `destroy_face`.\n\nFix here: `src/cff/cffobjs.c`, in `cff_size_request` and its size or subfont allocation. Bound the subfont/size writes to the allocated size, and validate `num_subfonts` and the size record. Build with ASan to confirm the exact write.",
+ "error": null
+}

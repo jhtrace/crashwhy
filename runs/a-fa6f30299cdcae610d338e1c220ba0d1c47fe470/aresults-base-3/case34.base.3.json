@@ -1,0 +1,69 @@
+{
+ "case": "case34",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 28.8,
+ "tool_calls": 12,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case34/sysroot",
+  "core-file /tmp/acases/case34/core",
+  "frame 1",
+  "x/14i 0x4c2738-45",
+  "info registers r14 r13",
+  "x/4gx $r14+0x350",
+  "x/12bx $r13",
+  "p *(h2o_http2_stream_t*)$r14"
+ ],
+ "turns": 13,
+ "cost_usd": 0.0911079,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 13112,
+  "cache_read_input_tokens": 139799,
+  "output_tokens": 2464,
+  "output_tokens_details": {
+   "thinking_tokens": 459
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 13112,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1112,
+    "cache_read_input_tokens": 20274,
+    "cache_creation_input_tokens": 2004,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2004
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call through a NULL function pointer in `handle_data_frame`, at `lib/http2/connection.c:636`. I read this from the core's registers and disassembly. The h2o source isn't on this machine, so I haven't checked it line by line.\n\n**What the core shows**\n- The program died with SIGSEGV at PC=0. Frame #1 is `handle_data_frame`, which sits at `call *0x360(%r14)`.\n- `r14` is the `h2o_http2_stream_t` for stream 13. `0x360(%r14)` is `stream->req.write_req.cb`, and it is NULL. Its argument `priv` (`write_req.ctx`) is `0x2850fd08`.\n- Stream 13 is a POST in state `RECV_BODY`, with `request_blocked_by_server=1` and `_req_body.streamed_body_size=4`. Its `req._generator` is NULL.\n- `req.num_reprocessed=1`, and the path was rewritten from `/reproxy-test/...` to `/proxy/...`. So the request was internally reprocessed (reproxy or redirect) while its body was still streaming.\n- `req._found_handler=1`, but no handler has installed a write-request callback. The request is waiting for body data with no consumer for it.\n- A DATA frame then arrives on that stream. `handle_data_frame` calls `write_req.cb` without checking it, so it jumps to address 0.\n\n**Why this happens**\nThe HTTP/2 code assumes a stream in `RECV_BODY` always has a body consumer registered. That doesn't hold after `h2o_reprocess_request` (or when the new handler doesn't support streaming bodies). The stream stays in `RECV_BODY` while the callback is NULL. A fuzzer-built sequence of HEADERS and then DATA hits it.\n\nRoot cause: `handle_data_frame` calls `stream->req.write_req.cb` unconditionally for a stream in `RECV_BODY`. After the request is reprocessed to a handler that never set `write_req.cb`, the callback is NULL, so a DATA frame makes it jump to 0.\n\nFix here: `lib/http2/connection.c:636` in `handle_data_frame`. Check that `stream->req.write_req.cb != NULL` before calling it. If it is NULL, buffer the data or reject it with a stream error. Also make the reprocess and handler-selection path either set `write_req.cb` or move the stream out of `RECV_BODY` when the handler doesn't stream request bodies.",
+ "error": null
+}

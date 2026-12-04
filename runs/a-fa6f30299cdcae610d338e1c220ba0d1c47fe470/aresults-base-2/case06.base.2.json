@@ -1,0 +1,65 @@
+{
+ "case": "case06",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 25.3,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case06/sysroot",
+  "core-file /tmp/acases/case06/core",
+  "x/6i $pc-12",
+  "info registers",
+  "info proc mappings",
+  "frame 1"
+ ],
+ "turns": 11,
+ "cost_usd": 0.0885327,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 13708,
+  "cache_read_input_tokens": 101687,
+  "output_tokens": 2350,
+  "output_tokens_details": {
+   "thinking_tokens": 262
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 13708,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1241,
+    "cache_read_input_tokens": 19943,
+    "cache_creation_input_tokens": 2932,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2932
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in FFmpeg's VP9 decoder, not in opus. The core shows no opus frames. I couldn't confirm the exact faulting address or the source line, so the mechanism below is partly inferred.\n\n**What the core shows**\n- The program died with SIGSEGV at `ff_vp9_put32_avx+8` (`libavcodec/x86/vp9mc.asm:651`). The faulting instruction is `vmovups (%rdx),%ymm0`, a 32-byte load from the reference-frame pointer.\n- The call chain is `LLVMFuzzerTestOneInput`, then `avcodec_send_packet`, `vp9_decode_frame`, `decode_sb`, `ff_vp9_decode_block`, `ff_vp9_inter_recon_8bpp`, `inter_pred_8bpp` (`vp9_mc_template.c:418`) and `mc_chroma_unscaled` (`vp9recon.c:375`). That is inter-prediction motion compensation of a chroma block.\n- Register state at the fault:\n  - The source pointer `rdx` is `0xe684020`, in the heap.\n  - The source stride `rcx` is 0x320 (800).\n  - The destination stride `rsi` is 0x80 (128).\n  - The input was `/tmp/poc`, 112302 bytes.\n- GDB's mapping list showed only file-backed regions, so I couldn't check whether `0xe684020` lies inside a mapped heap page.\n- The source files weren't available, so I couldn't see the code around `vp9recon.c:375`.\n\n**Likely mechanism**\nThe malformed stream gives a motion vector, or a reference frame whose dimensions differ from the current frame. That makes the chroma motion-compensation read window fall outside the reference frame buffer. The bounds check that should switch to the edge-emulation buffer didn't trigger, so the `put32` assembly read straight off the end of the allocation.\n\n**Where this code lives**\nThe program is named `ffmpeg_AV_CODEC_ID_VP9_fuzzer` and the crash is in `libavcodec/vp9*`. If your code is supposed to be opus, this input is exercising the wrong target, or the build is linking FFmpeg's VP9 decoder instead.\n\nRoot cause: A crafted VP9 stream makes `mc_chroma_unscaled` (`libavcodec/vp9recon.c:375`, called from `inter_pred_8bpp`) read a 32-byte block past the end of the reference frame buffer. The `ff_vp9_put32_avx` load then faults. The cause is a missing or insufficient edge and bounds check, likely when the reference frame's size differs from the current frame's. This is inferred and not confirmed, and none of it is in opus code.\n\nFix here: Fix the edge-emulation condition in `mc_chroma_unscaled` and `inter_pred_8bpp` (`libavcodec/vp9recon.c` around line 375, and `vp9_mc_template.c` around line 418). The check must cover the full block plus filter taps against the reference frame's real dimensions. Also reject references whose dimensions don't match, or are invalid, in `libavcodec/vp9.c`. If you expected opus here, fix the fuzzer target or build config so it doesn't run the VP9 decoder.",
+ "error": null
+}

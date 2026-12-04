@@ -1,0 +1,99 @@
+{
+ "case": "case42",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 82.1,
+ "tool_calls": 27,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case42/sysroot",
+  "core-file /tmp/acases/case42/core",
+  "frame 6",
+  "list 285,315",
+  "x/14i 0x4c29f8-45",
+  "print *this",
+  "x/4gx 0x29d1e2a0",
+  "x/4gx 0x29d1d350",
+  "info registers rbx r15 rdi",
+  "x/8gx 0x29d1e2a0",
+  "x/12gx 0x29d1e000",
+  "x/4gx 0x29d22170",
+  "x/4gx 0x29d20150",
+  "x/6gx 0x29d3a180",
+  "find /b 0x29d00000, +0x200000, 'f','r','e','e','('",
+  "frame 3",
+  "x/s *(char**)($rsp-0x0)",
+  "frame 2",
+  "x/24gx $sp",
+  "x/s 0x00007fe49fbd644d",
+  "x/4gx 0x29d3e190",
+  "x/4gx 0x29d421a0-0x10",
+  "info symbol 0x4c29f8"
+ ],
+ "turns": 28,
+ "cost_usd": 0.21118939999999997,
+ "usage": {
+  "input_tokens": 34,
+  "cache_creation_input_tokens": 21423,
+  "cache_read_input_tokens": 310394,
+  "output_tokens": 9439,
+  "output_tokens_details": {
+   "thinking_tokens": 5850
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 21423,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1436,
+    "cache_read_input_tokens": 29362,
+    "cache_creation_input_tokens": 1228,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1228
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a glibc heap abort. `free()` called `abort()` with the message \"corrupted size vs. prev_size\". It happened in `Codec::deInitXAACDecoder`, at `xaac_dec_fuzzer.cpp:307`, which is inlined into `LLVMFuzzerTestOneInput` at line 876. I couldn't read the source, because `/src` isn't available, so the analysis comes from the core's disassembly and heap memory. I did not identify the code that wrote past the buffer.\n\n**What the core shows**\n- **The failing free:** it was `free(0x29d22180)`, which is `mOutputBuffer`, entry 6 of `mMemoryVec`. The chunk header sits at `0x29d22170`. Its previous chunk was already free, so glibc tried to merge with the chunk after it, which is `mDrcInBuf`.\n- **The corrupted header:** `mDrcInBuf` is `0x29d3a190`, in a 0x4010-byte chunk, so a 16384-byte buffer. The next chunk header, at `0x29d3e190`/`0x29d3e198`, should hold `mDrcOutBuf`'s size, `0x4011`. It is all zeros. The top chunk begins right after `mDrcOutBuf`'s expected end, so the zeroed size field is the corruption.\n- **Where the overflow starts:** something wrote zeros past the end of `mDrcInBuf`. The buffer's fixed 16384-byte size would match a 2-channel frame (4096 \u00d7 4). The decoder in this core was configured with 6 channels, 32000 Hz, 16-bit PCM and a 4096-sample frame. The output buffer for the same stream is 0x18000 bytes. A 6-channel DRC frame would be about 3 times larger than `mDrcInBuf`. This is an inference from sizes, not something I confirmed in code.\n- **Why it only shows at exit:** the overflow wasn't caught when it happened. It only showed up when `deInitXAACDecoder` freed the buffers.\n\nRoot cause: the MPEG-D DRC input buffer `mDrcInBuf` is a fixed 16384 bytes, but a multichannel stream (6 channels here) writes more than that into it. The overflow zeroes the next heap chunk's header, and glibc aborts when `free()` of the neighbouring `mOutputBuffer` consolidates into it.\n\nFix here: in the fuzzer's DRC setup in `xaac_dec_fuzzer.cpp`, size `mDrcInBuf` and `mDrcOutBuf` from the real frame length \u00d7 channel count \u00d7 bytes per sample, instead of a constant. Also bound the DRC copy and process calls in libxaac to the buffer size, and reject streams whose channel count or frame length exceed it. Building with ASan would show the exact overflowing write.",
+ "error": null
+}

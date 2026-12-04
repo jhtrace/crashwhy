@@ -1,0 +1,91 @@
+{
+ "case": "case48",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 52.7,
+ "tool_calls": 23,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case48/sysroot",
+  "core-file /tmp/acases/case48/core",
+  "x/3i $pc",
+  "info registers",
+  "info proc mappings",
+  "frame 4",
+  "frame 5",
+  "info locals",
+  "print *b",
+  "print/x s->s.h.refidx",
+  "print s->s.frames[0].tf.f->width",
+  "print s->s.refs[s->s.h.refidx[0]].f->width",
+  "print *s->s.refs[s->s.h.refidx[0]].f",
+  "print s->ss_h",
+  "print s->s.frames[0].tf.f->height",
+  "print/x s->s.refs[s->s.h.refidx[0]].f->height",
+  "print s->rows",
+  "print $_siginfo._sifields._sigfault.si_addr",
+  "x/2gx $r12+0x80"
+ ],
+ "turns": 24,
+ "cost_usd": 0.1580402,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 19902,
+  "cache_read_input_tokens": 225802,
+  "output_tokens": 5580,
+  "output_tokens_details": {
+   "thinking_tokens": 2282
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 19902,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1887,
+    "cache_read_input_tokens": 28052,
+    "cache_creation_input_tokens": 1017,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1017
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in FFmpeg's VP9 decoder, not in the opus library. I stopped short of proving which caller supplies the bad height.\n\n**What the core shows**\n- The program died with SIGSEGV at `put_bilin_2d_hv_c+370` (`libavcodec/vp9dsp_template.c:2189`).\n- The call chain is `ff_vp9_decode_block`, then `ff_vp9_inter_recon_16bpp`, then `inter_pred_16bpp`, then `mc_chroma_unscaled`, then `put_bilin_16hv_c`, then `put_bilin_2d_hv_c`.\n- The faulting address is `0x7ffe1936d020`, just past the top of the stack. The load is `0x80(%r12,%rbp,2)`, and `r12` (`0x7ffe1936cfa0`) is about 21 KB above `rsp`.\n- The bilinear filter's temporary buffer holds about 65 rows of 64 samples, which is 128 bytes per row. `r12` has moved roughly 168 rows from the buffer start, so the vertical pass has walked well past the end of the buffer and off the stack.\n- Frames 1 and 2 both show `h=0`. The row loop is a do-while that decrements `h`, so `h=0` on entry would make it run about 2\u00b3\u00b2 rows. That fits what I see, but the arguments are partly optimized out, so I couldn't confirm which caller passed it.\n- The block being reconstructed is a 32x32 inter block with the bilinear filter, at row 16, col 0, with `mv = (1,4)`. The frame is 86x28163 and the reference frame has the same dimensions, so this isn't a reference-size mismatch.\n\n**Where the fix belongs**\n- The bug is in the VP9 decoder (FFmpeg `libavcodec`), not in opus. The fuzzer's name, `ffmpeg_AV_CODEC_ID_VP9_fuzzer`, matches that.\n- The crash comes from how `libavcodec/vp9recon.c` and `vp9_mc_template.c` size the chroma motion-compensation block. A zero height reaches the bilinear function.\n- If you do own an opus fuzz target, this crash isn't from it.\n\nRoot cause: In FFmpeg's VP9 decoder, `put_bilin_2d_hv_c` runs its row loop as a do-while on `h`. A block height of 0, reached through `mc_chroma_unscaled` (likely from the 16-bit chroma path with a subsampled 86x28163 frame), makes the loop run far past its stack temp buffer and fault at the stack top. This is probably a zero height reaching a loop that assumes at least one row.\n\nFix here: `libavcodec/vp9recon.c` and `vp9_mc_template.c` (`mc_chroma_unscaled` / `inter_pred`), to clamp or reject a zero chroma `h` and `bh` before calling `mc[][]`. As a second guard, `libavcodec/vp9dsp_template.c:do_bilin_2d_c` could return early when `h == 0`. The bug is in FFmpeg's VP9 code, not in opus.",
+ "error": null
+}

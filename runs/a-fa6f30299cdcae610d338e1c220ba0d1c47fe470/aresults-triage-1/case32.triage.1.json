@@ -1,0 +1,83 @@
+{
+ "case": "case32",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 55.1,
+ "tool_calls": 18,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 6",
+  "x/12gx 0x558079d583b0",
+  "frame 5",
+  "p *face",
+  "x/12gx 0x558079d5af00",
+  "frame 6",
+  "p *(FT_FaceRec*)0x558079d5b140",
+  "x/40gx 0x558079d5ad00",
+  "x/20gx 0x558079d5ae20",
+  "p *(FT_DriverRec*)0x558079d58600",
+  "x/24gx 0x558079d5ae88",
+  "p/d ((FT_Module_Class*)0x558047c7ab20)->module_size",
+  "p *(FT_Driver_Class*)0x558047c7ab20",
+  "ptype CFF_SizeRec",
+  "p/d *(FT_Driver_ClassRec*)0x558047c7ab20",
+  "ptype struct cff_size_select"
+ ],
+ "turns": 19,
+ "cost_usd": 0.1368874,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 13894,
+  "cache_read_input_tokens": 182534,
+  "output_tokens": 6301,
+  "output_tokens_details": {
+   "thinking_tokens": 3586
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 13894,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2088,
+    "cache_read_input_tokens": 22432,
+    "cache_creation_input_tokens": 627,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 627
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap overflow that corrupted a neighbouring block. The out-of-bounds write comes from the CFF driver's size object, but I haven't pinned the exact line.\n\n**What the core shows**\n- `FT_Done_Face` \u2192 `destroy_face` (`ftobjs.c:982`) \u2192 `ft_mem_free` (`ftutil.c:172`) aborts with glibc's \"free(): invalid pointer\".\n- The pointer being freed is `face->internal` (0x558079d5af10). Its contents look valid: an identity transform matrix. Its malloc chunk header at 0x\u2026af08 reads `0x1`, which means size 0. That is corrupted, so glibc rejects the free.\n- The driver is `cff_driver_class`, and its `size_object_size` is 96 bytes. That makes a 0x70-byte malloc chunk with 0x68 bytes usable.\n- That chunk, at 0x558079d5ae20, holds the CFF size object. It has the usual `FT_SizeRec` (88 bytes) with its metrics at +0x18: ppem 20/20, scale 0x147ae, ascender 0x500, descender -0x180, height 0x640, max advance 0xb00.\n- A second, identical copy of those metrics sits at offset +0x58, right after the `FT_SizeRec`. It runs past the end of the 96-byte allocation and overwrites the next chunk's malloc header. Everything after it is zeroed, up to the clobbered header of the `internal` block.\n- So the size object is written past its allocation. The corruption only showed up later, when `internal` was freed.\n\n**Gaps**\n- I couldn't see source (`ftobjs.c` and the CFF sources aren't on disk), so I didn't see the code that makes the second copy.\n- The block that holds the corrupted header at `af08` is not exactly the one the copy at +0x58 reaches, so the overrun's full extent is inferred.\n\nRoot cause: The CFF driver writes a second `FT_Size_Metrics` at offset 0x58 of its size object, so it needs about 0x98 bytes. `cff_driver_class` allocates only 96 bytes (`size_object_size`), so the write overflows the heap block. It corrupts the next chunk's header, which is `face->internal`'s, and `FT_Done_Face` then aborts when it frees it.\n\nFix here: In the CFF driver (`cffdrivr.c`, the `cff_driver_class` definition, and the CFF size struct in `cffobjs.h`), make `size_object_size` equal `sizeof(CFF_SizeRec)`, including any added metrics fields. Also check the code in `cffobjs.c` (`cff_size_init`/`cff_size_request`) that copies metrics into that struct.",
+ "error": null
+}

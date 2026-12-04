@@ -1,0 +1,77 @@
+{
+ "case": "case12",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 37.3,
+ "tool_calls": 16,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case12/sysroot",
+  "core-file /tmp/acases/case12/core",
+  "frame 6",
+  "list 320,395",
+  "print *exchange_state",
+  "info frame",
+  "x/12i 0x4f8f40",
+  "x/6gx 0xf554ed0-16",
+  "x/14i 0x4f8f00",
+  "x/3gx $rbp-0x288",
+  "print &((LIBSSH2_SESSION*)0)->server_hostkey",
+  "info symbol 0x4c3630"
+ ],
+ "turns": 17,
+ "cost_usd": 0.1177303,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 15776,
+  "cache_read_input_tokens": 189483,
+  "output_tokens": 3563,
+  "output_tokens_details": {
+   "thinking_tokens": 1172
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15776,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1045,
+    "cache_read_input_tokens": 24360,
+    "cache_creation_input_tokens": 583,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 583
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a glibc abort from a double free of `session->server_hostkey`. I didn't have the libssh2 source, only the core and the binary's debug info, so the fix location below comes from the disassembly and gdb, not from reading the code.\n\n- **Abort path:** `abort()` is called from glibc's `free()`. That was reached from `libssh2_default_free` at `session.c:86`, called by `diffie_hellman_sha_algo` at `kex.c:387`.\n- **What was freed:** the disassembly at `kex.c:387` loads `session->server_hostkey`, which is at offset 0xc8. It passes that to `session->free`, which is `libssh2_default_free`. The pointer is `0xf554ed0`.\n- **Double-free evidence:** the second qword of that heap chunk is `0xf552010`. That looks like glibc 2.31's tcache key, so I read it as the chunk already being in the tcache, i.e. already freed.\n- **Trigger:** the initial handshake (`group1_sha1`) is still in `_libssh2_packet_burn` at `kex.c:336`. A server key-exchange packet arrives (`seq=39`, `reexchange=1`) and starts a nested key exchange through `_libssh2_packet_add` \u2192 `_libssh2_kex_exchange` \u2192 `group14_sha1` \u2192 `diffie_hellman_sha_algo`.\n- **State shared between exchanges:** both exchanges use the same `exchange_state` (`0xf56df80`), and the inner call sees leftover state from the outer one (`state=sent1`, stale `e_packet` and `s_packet`).\n- **Why it frees twice:** the freed `server_hostkey` is not set to NULL. The re-exchange then frees it again, and I think it frees a key that was already released.\n\nRoot cause: `diffie_hellman_sha_algo` in `kex.c` (line 387) frees `session->server_hostkey` without setting it to NULL. A KEXINIT that arrives in the middle of an unfinished handshake starts a nested key exchange that frees the same pointer a second time. The nested exchange also reuses the outer exchange's state.\n\nFix here: `src/kex.c`, in `diffie_hellman_sha_algo` around line 387. Wherever `session->server_hostkey` is freed, set `session->server_hostkey = NULL` and `server_hostkey_len = 0` straight after the free. Also stop `_libssh2_packet_add` (`packet.c:1387`) from starting a re-exchange while a key exchange is already in progress.",
+ "error": null
+}

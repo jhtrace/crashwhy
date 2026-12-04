@@ -1,0 +1,71 @@
+{
+ "case": "case03",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 35.2,
+ "tool_calls": 13,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case03/sysroot",
+  "core-file /tmp/acases/case03/core",
+  "info files",
+  "frame 7",
+  "list 1570,1620",
+  "print *thread_context",
+  "x/12i $pc-30",
+  "x/80wx 0x8fade90",
+  "x/12wx 0x8fad300"
+ ],
+ "turns": 14,
+ "cost_usd": 0.16343649999999998,
+ "usage": {
+  "input_tokens": 20,
+  "cache_creation_input_tokens": 27552,
+  "cache_read_input_tokens": 183685,
+  "output_tokens": 3482,
+  "output_tokens_details": {
+   "thinking_tokens": 1117
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 27552,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1791,
+    "cache_read_input_tokens": 35065,
+    "cache_creation_input_tokens": 1654,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1654
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap-buffer overflow, caused by an integer overflow in a 32-bit build. glibc caught the damage when `free()` ran on a scratch buffer, and it called `abort()`.\n\n**What the core dump shows**\n- The process died with SIGABRT inside glibc's `free()` consistency check. The call chain is `blosc2_getitem` (blosc2.c:2576), then `free_thread_context`, then `destroy_thread_context` (blosc2.c:1598), then `my_free` (blosc2.c:192), then glibc `free`, then `abort`.\n- It was reached from the fuzzer through `frame_decompress_chunk`, `frame_get_lazychunk` and `get_coffset` (frame.c:1716). `get_coffset` calls `blosc2_getitem` on chunk data read from the frame.\n- This is a 32-bit (i386) build. The thread context at `0x8fad300` holds an impossible value: `tmp_blocksize = 0x40000020` (about 1 GiB), with `tmp_nbytes = 176`.\n- The scratch pointers are laid out at 4-byte-wrapped offsets: `tmp=0x08fadea0`, `tmp2=0x48fadecc`, `tmp3=0x88fadef8`, `tmp4=0xc8fadf24`. Each is `tmp` plus a multiple of `0x40000000`, plus a small offset. They are not valid addresses.\n- The `tmp` heap chunk is only `0xc8` bytes (192 usable), and it is filled with `0x20` bytes (spaces).\n- The block size is `0x40000020`, and the code allocates about 4 \u00d7 (blocksize + extra). That is `4 \u00d7 0x40000020 = 0x80` after wrapping to 32 bits, so the allocation comes out tiny. The `tmp2`, `tmp3` and `tmp4` offsets still use the huge unwrapped block size, so they point far outside the buffer.\n- Writes through those pointers corrupt the neighbouring heap metadata. The `free()` in `destroy_thread_context` then aborts.\n\nI couldn't see the source, because `/src` isn't on this machine. The wrap-around arithmetic comes from the memory and register values above, not from reading `init_thread_context`.\n\nRoot cause: `blosc2_getitem` uses the blocksize from the untrusted chunk header (here `0x40000020`) without validating it. `init_thread_context` then computes the scratch buffer size in 32-bit arithmetic, which overflows. The result is a ~192-byte allocation carved into `tmp`, `tmp2`, `tmp3` and `tmp4` at offsets based on the huge blocksize. The decompression code writes out of bounds and corrupts the heap, and `free()` aborts.\n\nFix here: in `blosc/blosc2.c`, validate `blocksize` against `BLOSC_MAX_BLOCKSIZE` and against the chunk's `nbytes` before `blosc2_getitem` creates the thread context (the call near line 2576). Also compute the scratch size in `init_thread_context` and `create_thread_context` with overflow-checked `size_t` arithmetic, and fail if it overflows. As a second layer, reject such headers in `frame.c`'s `get_coffset`/`frame_get_lazychunk`.",
+ "error": null
+}

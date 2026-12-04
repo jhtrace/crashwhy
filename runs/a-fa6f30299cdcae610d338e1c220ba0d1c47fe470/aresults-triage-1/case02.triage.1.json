@@ -1,0 +1,87 @@
+{
+ "case": "case02",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 49.1,
+ "tool_calls": 21,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "Bash",
+  "Grep",
+  "run_gdb_command",
+  "run_gdb_command",
+  "Read",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 5",
+  "list hashmgr.cxx:100,140",
+  "p *this",
+  "info locals",
+  "x/2gx 0xba75fd0",
+  "x/12i $pc-40",
+  "info line hashmgr.cxx:*0x52db0b",
+  "x/6gx 0xba76000",
+  "info functions parse_aliasf",
+  "info source",
+  "disassemble /s HashMgr::parse_aliasf",
+  "ls /src/hunspell/src/hunspell/hashmgr.cxx 2>&1 | head -1; grep -nE \"^[0-9]+\\s+.*(delete|free|aliasf|numaliasf)\" /home/runner/.claude/projects/-tmp-tmp8zommc81/5963d6d8-d2a7-47c4-adbd-a0e743ce59be/tool-results/mcp-windbg-run_gdb_command-1796357559963-cr8aiy.txt | head -60",
+  "shell grep -nE \"operator delete|free|^[0-9]+\\s\" /home/runner/.claude/projects/-tmp-tmp8zommc81/5963d6d8-d2a7-47c4-adbd-a0e743ce59be/tool-results/mcp-windbg-run_gdb_command-1796357559963-cr8aiy.txt | grep -B3 -A1 \"delete\" | head -80",
+  "shell grep -nE \"delete|aliasf|^[0-9]+\\s+[a-z]\" /home/runner/.claude/projects/-tmp-tmp8zommc81/5963d6d8-d2a7-47c4-adbd-a0e743ce59be/tool-results/mcp-windbg-run_gdb_command-1796357559963-cr8aiy.txt | head -120",
+  "python\nimport re\nt=open('/home/runner/.claude/projects/-tmp-tmp8zommc81/5963d6d8-d2a7-47c4-adbd-a0e743ce59be/tool-results/mcp-windbg-run_gdb_command-1796357559963-cr8aiy.txt').read().split('\\n')\ncur=''\nfor i,l in enumerate(t):\n    if re.match(r'^\\d+\\s',l): cur=l\n    if 'operator delete' in l or 'free' in l: print(i,cur[:150],'|',l.strip()[:100])\nend",
+  "python\nt=open('/home/runner/.claude/projects/-tmp-tmp8zommc81/5963d6d8-d2a7-47c4-adbd-a0e743ce59be/tool-results/mcp-windbg-run_gdb_command-1796357559963-cr8aiy.txt').read().split('\\n')\nimport re\nfor l in t[1150:1260]:\n    if re.match(r'^\\d+\\s',l) or 'call' in l: print(l[:140])\n",
+  "disassemble /s 0x5343b0,0x534470"
+ ],
+ "turns": 22,
+ "cost_usd": 0.17911720000000003,
+ "usage": {
+  "input_tokens": 34,
+  "cache_creation_input_tokens": 23495,
+  "cache_read_input_tokens": 310992,
+  "output_tokens": 5397,
+  "output_tokens_details": {
+   "thinking_tokens": 1532
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 23495,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1118,
+    "cache_read_input_tokens": 25555,
+    "cache_creation_input_tokens": 7105,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 7105
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a double free of an alias table entry (`aliasf[0]`) when `HashMgr` is destroyed. `parse_aliasf` frees it on an error path and leaves the pointer in the vector. I had no source for `hashmgr.cxx`, so I read this from disassembly and heap memory.\n\n**What the core shows**\n- The abort is `free(): double free detected in tcache 2`, raised from `HashMgr::~HashMgr` (`hashmgr.cxx:131`). It is reached from `~HunspellImpl`, `~Hunspell` and `LLVMFuzzerTestOneInput`.\n- In `HashMgr`, `aliasf` holds one pointer, `0xba76010`, and `aliasflen` holds one entry. The destructor calls `delete[] aliasf[0]`, and that call aborts.\n- The block at `0xba76010` is already free. Its chunk header is intact, its first words are the tcache `next` pointer, and its second word is the tcache key.\n- Something freed that block before the destructor ran. The `delete[]` calls in `HashMgr::parse_aliasf` at `hashmgr.cxx:1103-1104` form a cleanup loop. It does `delete[] aliasf[k]` over the already-parsed entries.\n- That loop only frees the blocks. The disassembly shows it going straight into the exit path without any `aliasf.clear()`, `aliasflen.clear()` or nulling of the freed slots. I did not trace past the loop, so that last point is the least certain.\n- The `.aff` input most likely triggers a failure partway through the `AF` table. The parse returns false, and the half-built `HashMgr` is then destroyed, which frees the same pointers again.\n\nRoot cause: `HashMgr::parse_aliasf` (`hashmgr.cxx:~1100-1105`) frees the `aliasf[]` entries on its parse-error path but leaves the dangling pointers in `aliasf`/`aliasflen`. `HashMgr::~HashMgr` (`hashmgr.cxx:131`) then calls `delete[]` on the same entries again.\n\nFix here: in the error cleanup of `HashMgr::parse_aliasf` at `hashmgr.cxx:1103-1104`, call `aliasf.clear()` and `aliasflen.clear()` right after the `delete[]` loop, before returning false. Alternatively, null each slot as it is freed. Keep a single owner of those blocks, either the error path or the destructor.",
+ "error": null
+}

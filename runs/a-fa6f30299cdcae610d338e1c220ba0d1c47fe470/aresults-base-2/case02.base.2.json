@@ -1,0 +1,72 @@
+{
+ "case": "case02",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 34.1,
+ "tool_calls": 14,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case02/sysroot",
+  "core-file /tmp/acases/case02/core",
+  "frame 5",
+  "print *this",
+  "x/2gx 0xba75fd0",
+  "x/2hd 0xba75ff0",
+  "x/12hx 0xba76000",
+  "info source",
+  "x/6gx 0xba76000"
+ ],
+ "turns": 15,
+ "cost_usd": 0.10319110000000001,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 13463,
+  "cache_read_input_tokens": 179411,
+  "output_tokens": 3135,
+  "output_tokens_details": {
+   "thinking_tokens": 1123
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 13463,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 991,
+    "cache_read_input_tokens": 21398,
+    "cache_creation_input_tokens": 1232,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1232
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a double free of an alias-flag array when `HashMgr` is destroyed. I couldn't read `hashmgr.cxx` (it isn't on this machine), so which line frees the array first is inferred from the heap state.\n\n**What happened**\n- The process aborted with SIGABRT inside glibc's `free()`. The stack is `HashMgr::~HashMgr` (hashmgr.cxx:131), then `HunspellImpl::~HunspellImpl`, then `Hunspell::~Hunspell`, then `LLVMFuzzerTestOneInput`.\n- The input was an affix file containing `FLAG num`, `AF 1`, and `AF -25,5` followed by a junk line.\n- At the crash, `aliasf` held one pointer, `0xba76010`. The `aliasflen` vector was a separate allocation and its contents looked unrelated.\n- The heap chunk at `0xba76010` is already freed. Its header is `0x21`, and its first two words hold a tcache next pointer (`0xba76090`) and the tcache key (`0xba75010`). The destructor's `free(aliasf[i])` therefore hit a chunk that had already been released, and glibc aborted.\n- So `parse_aliasf` freed the flag array during parsing, most likely on the malformed `AF` line. It did this without removing the pointer from the `aliasf` vector or clearing `aliasf` and `aliasflen`. The destructor then freed the same pointer again.\n\nRoot cause: the `AF` alias parsing in `HashMgr` (`parse_aliasf`) frees an `aliasf` entry on a malformed `AF` line but leaves the dangling pointer in the vector. `~HashMgr` then frees it a second time, which glibc detects as a double free.\n\nFix here: `HashMgr::parse_aliasf` in `hashmgr.cxx`. On every error path, free each entry once, then call `aliasf.clear()` and `aliasflen.clear()`, so the pointer is never freed twice. The cleaner option is to keep a single owner, either the parse-error cleanup or `~HashMgr` (around line 131), and not both.",
+ "error": null
+}

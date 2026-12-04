@@ -1,0 +1,71 @@
+{
+ "case": "case16",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 26.3,
+ "tool_calls": 12,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 5",
+  "info locals",
+  "list ip6.cpp:395,430",
+  "frame 4",
+  "info locals",
+  "info args",
+  "frame 5",
+  "p aMessage",
+  "x/60i $pc-150",
+  "x/110i $pc-700"
+ ],
+ "turns": 13,
+ "cost_usd": 0.1192763,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 19989,
+  "cache_read_input_tokens": 106083,
+  "output_tokens": 2868,
+  "output_tokens_details": {
+   "thinking_tokens": 882
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 19989,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1287,
+    "cache_read_input_tokens": 21619,
+    "cache_creation_input_tokens": 7535,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 7535
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is an assertion failure in `ot::Message::Write`, hit while `RemoveMplOption` was handling a malformed packet. I couldn't see the message's real length in the core, and the source files aren't available, so part of this comes from reading the disassembly.\n\n**What happened**\n- The stack is `LLVMFuzzerTestOneInput` \u2192 `HandleSendQueue` \u2192 `HandleDatagram` \u2192 `ProcessReceiveCallback` (ip6.cpp:773) \u2192 `RemoveMplOption` (ip6.cpp:425) \u2192 `Message::Write` (message.cpp:597). The assert is `aOffset + aLength <= GetLength()`.\n- The failing call writes 11 bytes at offset 52, so it needs the message to be at least 63 bytes long. Eleven is the 9-byte MPL option plus its 2-byte header. The disassembly shows the call comes from the PadN branch. That branch overwrites the removed MPL option with a PadN option of `mplLength + 2` bytes.\n- The packet is a fuzzer input. Its IPv6 header looks mangled: next header 0 (Hop-by-Hop), payload length 0x2500, and an address filled with 0x20 and 0xff bytes.\n- `RemoveMplOption` seems to trust the Hop-by-Hop header's length and the option lengths from the packet. The loop bound it reads from the stack (`endOffset`, 64) doesn't appear to have been checked against `aMessage.GetLength()` or the real payload size.\n- When the Hop-by-Hop header and its options claim to extend past the end of the message, the PadN write runs past the end. The assert then aborts the program.\n- The message object in frame 4 and 5 shows `this=0x1000000` with all-zero fields. That looks like an optimized-out or bogus value, so I didn't use it.\n\nRoot cause: `Ip6::RemoveMplOption` (net/ip6.cpp, around line 425) doesn't check the Hop-by-Hop header's length or the MPL option's offset and length against the message's actual length. A truncated packet therefore makes it call `Message::Write` for the PadN replacement at offset 52 with length 11, past the end of the message.\n\nFix here: net/ip6.cpp, in `Ip6::RemoveMplOption`, before the loop and before any `Write`. Check that `offset + hbh size` (`endOffset`) and each option's `offset + 2 + length` are at most `aMessage.GetLength()`. If they aren't, return `OT_ERROR_PARSE` and drop the packet. Check that the `Read` of the header and options returned the full number of bytes.",
+ "error": null
+}

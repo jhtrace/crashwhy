@@ -1,0 +1,61 @@
+{
+ "case": "case48",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 21.0,
+ "tool_calls": 7,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 3",
+  "info sharedlibrary",
+  "frame 0",
+  "x/12i $pc-30",
+  "info registers"
+ ],
+ "turns": 8,
+ "cost_usd": 0.0672466,
+ "usage": {
+  "input_tokens": 12,
+  "cache_creation_input_tokens": 9298,
+  "cache_read_input_tokens": 68006,
+  "output_tokens": 2323,
+  "output_tokens_details": {
+   "thinking_tokens": 735
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 9298,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1564,
+    "cache_read_input_tokens": 16815,
+    "cache_creation_input_tokens": 1649,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1649
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is in the statically linked FFmpeg VP9 decoder, not in the opus library. The core has no opus frames and no opus shared library. `info sharedlibrary` lists only libc, libm, libpthread, libdl, librt, libgcc_s and ld.so. I couldn't confirm the exact source line, because most variables are optimized out and the source files aren't available.\n\n**What the core shows**\n- Signal: SIGSEGV at `0x46dbf2` in `do_bilin_2d_c` (`libavcodec/vp9dsp_template.c:2189`). The instruction is `movzx ecx, WORD PTR [r12+rbp*2+0x80]`. This reads the next row of the 16-bit intermediate buffer in the bilinear horizontal+vertical filter.\n- Fault address: `0x7ffe1936d020`, which is just past the end of the mapped stack at `0x7ffe1936d000`. The row pointer `r12` is `0x7ffe1936cfa0`, so the vertical pass ran off the end of the stack buffer.\n- Call chain: `put_bilin_16hv_c` \u2192 `mc_chroma_unscaled` (`vp9recon.c:365`) \u2192 `inter_pred_16bpp` (`vp9_mc_template.c:418`) \u2192 `inter_recon` \u2192 `ff_vp9_decode_block` \u2192 `decode_sb` \u2192 `vp9_decode_frame`.\n- The decode is the 16-bit path (`bytesperpixel=2`), which is a high-bitdepth VP9 stream. The chroma MC call received `ref_u` and `ref_v` as the same pointer, and the gdb output shows only a repeating `01 02` pattern at that address.\n- The row pointer reaching the stack edge suggests the filter is processing more rows than its temporary buffer holds, or the block width, height or motion vector is out of range. The optimized-out arguments stopped me from reading the actual values.\n\nRoot cause: A malformed high-bitdepth VP9 input makes FFmpeg's `do_bilin_2d_c` in the chroma motion compensation path read past the end of its on-stack temporary buffer and fault at the stack boundary. The process runs only FFmpeg's VP9 decoder, so the opus library is not involved.\n\nFix here: Don't change the opus code. The fix belongs in FFmpeg's `libavcodec/vp9recon.c` (`mc_chroma_unscaled`, line 365) and `libavcodec/vp9dsp_template.c:2189` (`do_bilin_2d_c`). Those should validate the block size and clamp the reference-edge and emulated-edge handling so the filter never processes more rows than the temporary buffer holds. If you expected this fuzzer to exercise opus, the harness is wired to the wrong codec. Check that the target is the opus decoder and not `AV_CODEC_ID_VP9`.",
+ "error": null
+}

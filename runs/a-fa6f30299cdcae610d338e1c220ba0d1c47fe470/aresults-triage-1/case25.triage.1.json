@@ -1,0 +1,85 @@
+{
+ "case": "case25",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 37.2,
+ "tool_calls": 19,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "bt 30",
+  "frame 19",
+  "info locals",
+  "p *this",
+  "x/s 0x562ed1f571d0+80",
+  "x/8gx 0x562ed1f571d0-16",
+  "x/12gx 0x562ed1f571d0+98336-48",
+  "frame 21",
+  "info source",
+  "x/s 0x562ed1f571d0+200",
+  "x/gx (char*)&main_arena+96",
+  "x/20gx 0x562ed1f571c0+0x20010-32",
+  "bt -full 2",
+  "info line ../fuzzers/oatpp/json/ObjectMapper.cpp:50",
+  "x/s 0x562ed1f571d0+98336-200",
+  "frame 20",
+  "info frame"
+ ],
+ "turns": 20,
+ "cost_usd": 0.12313930000000001,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 15997,
+  "cache_read_input_tokens": 178073,
+  "output_tokens": 4130,
+  "output_tokens_details": {
+   "thinking_tokens": 1288
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 15997,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 906,
+    "cache_read_input_tokens": 24187,
+    "cache_creation_input_tokens": 975,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 975
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I could only partly pin this down. The abort is clear, but I couldn't see which write corrupted the heap. The source files aren't on this machine and most locals were optimized out.\n\n**What the core shows**\n- The process died with SIGABRT inside glibc `malloc`. The call chain is `LLVMFuzzerTestOneInput` (ObjectMapper.cpp:55), then `ObjectMapper::writeToString` (ObjectMapper.cpp:92), then `BufferOutputStream::toString` (BufferStream.cpp:129), then `oatpp::String(data, 98336)`, then `operator new(98344)`, then `malloc`.\n- This is glibc's internal heap-consistency check failing, not an out-of-memory error. The top-of-heap chunk's size field is `0xe19`. The chunk ends at `0x\u202677fe8`, which isn't page-aligned. That fits an overwritten top-chunk size, but I couldn't confirm it, because I didn't find `main_arena` or read glibc's abort message.\n- The serialized JSON is wrong:\n  - It begins with the expected `{\"i8\":null,\"u8\":null, \u2026 \"a\":{`.\n  - Inside `\"a\":{` it continues with `\"'\\235\\u0000f\":{}, \"\\u0002\\u0000\\u0000\\u0000f\":{}, \"\\377k\\u0000\u2026\"` and then about 90 KB of `\\u0000` escapes, ending in `\":0}}`. That is garbage, not field names from the DTO.\n  - So the mapper read an object or map through bad memory, or wrote past a buffer, before the failed `malloc`.\n- The output buffer is a 0x20010-byte chunk holding 98336 bytes, so it didn't overflow. The corruption must have happened earlier, in a heap block next to the top chunk.\n\n**What I couldn't determine**\n- The exact earlier write that corrupted the heap. I didn't identify the faulting oatpp serializer or deserializer code. A debug or ASan build of this input would show it directly.\n\nRoot cause: the oatpp JSON object mapper hit heap corruption, with an out-of-bounds or dangling access while serializing the nested `\"a\"` object. The output has garbage keys and about 90 KB of `\\u0000`. The next large `malloc` (in `BufferOutputStream::toString`) then aborted on a bad top-chunk size.\nFix here: the oatpp JSON serializer path behind `ObjectMapper::writeToString` (`ObjectMapper.cpp:92`), where it walks the nested object or map fields for `\"a\"`. I'm inferring this location from the garbage output, not from a confirmed bad write. Rebuild this input with ASan and fix the first invalid read or write it reports there.",
+ "error": null
+}

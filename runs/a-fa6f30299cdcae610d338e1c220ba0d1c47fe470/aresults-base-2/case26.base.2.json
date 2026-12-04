@@ -1,0 +1,79 @@
+{
+ "case": "case26",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 40.1,
+ "tool_calls": 17,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case26/sysroot",
+  "core-file /tmp/acases/case26/core",
+  "x/16gx 0x3fdbf9a0",
+  "info source",
+  "x/8gx 0x3fdd9810",
+  "frame 4",
+  "list /src/librawspeed/src/librawspeed/decompressors/VC5Decompressor.h:100,160",
+  "x/8gx 0x3fdda280",
+  "x/2s *(char**)($rsp+0)",
+  "x/12gx 0x3fdda200",
+  "info line rawspeed::VC5Decompressor::Wavelet::HighPassBand::decode",
+  "info functions HighPassBand",
+  "disassemble /s 0x474d60,0x474f40"
+ ],
+ "turns": 18,
+ "cost_usd": 0.22840510000000003,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 42498,
+  "cache_read_input_tokens": 185251,
+  "output_tokens": 3984,
+  "output_tokens_details": {
+   "thinking_tokens": 1349
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 42498,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1256,
+    "cache_read_input_tokens": 23533,
+    "cache_creation_input_tokens": 28132,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 28132
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`HighPassBand::decode` writes one element past the end of its `std::vector<short>`. That write clobbers the next heap chunk's size field, so `free()` aborts when the decompressor is destroyed.\n\n**Evidence**\n- The abort is `SIGABRT` from glibc `free()`, called from `~vector<short>`. The call chain is `~AbstractBand`, then `~HighPassBand`, `~Wavelet`, `~VC5Decompressor`, and `LLVMFuzzerTestOneInput` (`fuzz/.../VC5Decompressor.cpp:57`).\n- The band's data vector holds `begin=0x3fdd9820` and `cap=0x3fdda298`. That is 2680 bytes (1340 shorts), a chunk of size `0xa81`, so the next chunk starts at `0x3fdda290`.\n- The next chunk's size field, at `0x3fdda298`, is `0`. That is the first 2 bytes past the vector's end. glibc sees a corrupt next chunk and aborts. The zero matches the value written, since `decompanding[0] * quant` is 0.\n- In the disassembly of `HighPassBand::decode` (`VC5Decompressor.cpp:512-530`), the loop is `for each RLV: ... if (index > numPixels) break/throw; data[index] = decompand[value] * quant;`.\n  - At `0x474eed`, `cmp %r15,%r13` is followed by `jg 0x474fe4`.\n  - The store at `0x474f0b` is `mov %ax,(%rcx,%r13,2)`.\n  - The bail-out only triggers when `index > numPixels`, so `index == numPixels` passes and writes element `[numPixels]`, one past the end of the `numPixels`-sized vector.\n- The input is a 2792-byte crafted VC5 file, `/tmp/poc`.\n\nI read the source from the disassembly because the source files aren't on this machine. The exact C++ condition is inferred from the `jg`.\n\nRoot cause: In `VC5Decompressor::Wavelet::HighPassBand::decode`, the bounds check on the pixel index is off by one (`>` instead of `>=`). A crafted run-length stream can make the write land at `data[numPixels]`, one `short` past the vector's heap buffer. That corrupts the next chunk's header, and `free()` aborts when the vector is destroyed.\nFix here: `src/librawspeed/decompressors/VC5Decompressor.cpp`, `HighPassBand::decode` (around lines 525-530). Reject the stream when `index >= numPixels`, before the `data[index] = ...` store. Also check that an RLV run count cannot take `index` past `numPixels`.",
+ "error": null
+}

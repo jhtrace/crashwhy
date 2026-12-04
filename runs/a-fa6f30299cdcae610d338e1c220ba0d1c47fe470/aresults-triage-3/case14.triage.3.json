@@ -1,0 +1,77 @@
+{
+ "case": "case14",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 35.8,
+ "tool_calls": 15,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 6",
+  "info locals",
+  "x/40gx 0x328dea70-0x40",
+  "info source",
+  "info line fuzz_rfc1035.c:268",
+  "disassemble /s LLVMFuzzerTestOneInput",
+  "disassemble /s FuzzExtractRequest",
+  "p pointer_idx",
+  "x/8gx 0x10893c0",
+  "x/s data",
+  "x/60gx 0x10893c0",
+  "disassemble /s get_null_terminated",
+  "info line extract_request"
+ ],
+ "turns": 16,
+ "cost_usd": 0.1527714,
+ "usage": {
+  "input_tokens": 22,
+  "cache_creation_input_tokens": 23241,
+  "cache_read_input_tokens": 191734,
+  "output_tokens": 4059,
+  "output_tokens_details": {
+   "thinking_tokens": 1584
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 23241,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1289,
+    "cache_read_input_tokens": 29276,
+    "cache_creation_input_tokens": 3133,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3133
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`extract_request` wrote a decoded name of more than 75 bytes into a 76-byte heap buffer. That corrupted the next chunk's header, and glibc aborted when `free` found it.\n\n- **Crash:** SIGABRT with \"free(): invalid next size (fast): 0x328dea70\". It is raised from `gb_cleanup` (`fuzz_header.h:36`), called from `LLVMFuzzerTestOneInput` (`fuzz_rfc1035.c:268`). `gb_cleanup` only frees the buffers and doesn't corrupt anything. glibc checks the heap at `free`, so the damage was done earlier.\n- **Dispatch:** The first input byte 0xff gives 255 % 9 = 3. That selects `FuzzExtractRequest` (`fuzz_rfc1035.c:108-128`).\n- **Corrupted chunk:** The chunk at 0x328dea70 is entry 58 of `pointer_arr`. It is the `name` buffer returned by `get_null_terminated` (`fuzz_header.h:47`), which calls `malloc(0x4c)`, so 76 bytes. The chunk header reads 0x61.\n- **Overrun:** The harness passes that buffer to `extract_request(header, qlen, name, ...)` (`rfc1035.c:966`). The decoded name overwrote the next chunk's header at 0x328deac8. The chunk contents are the input's spaces and `.` label separators, and they run past the 88-byte chunk.\n- **Why it overflows:** `extract_request` and `extract_name` decode into `name` with no length argument. They assume the caller supplies a `MAXDNAME` (1025) byte buffer. The 76-byte buffer is far smaller, so a name longer than 75 bytes overflows it.\n\nI didn't read the `extract_request` source (it isn't on this machine). That it writes up to `MAXDNAME` comes from how dnsmasq's API is documented to work, not from the disassembly.\n\nRoot cause: The fuzz harness passes `extract_request` a 76-byte `name` buffer from `get_null_terminated` (`malloc(0x4c)`). `extract_request` assumes `name` holds `MAXDNAME` (1025) bytes and wrote a decoded name of more than 75 bytes into it. That overran the heap chunk and corrupted the next chunk's size field. This is a harness bug, not a dnsmasq library bug.\n\nFix here: In `FuzzExtractRequest` (`fuzz_rfc1035.c:113-128`), don't pass the `get_null_terminated` buffer as `name`. Allocate a separate `char name[MAXDNAME]` (or `malloc(MAXDNAME)`) and pass that to `extract_request`. Alternatively, change `get_null_terminated` (`fuzz_header.h:47`) to allocate `MAXDNAME` bytes.",
+ "error": null
+}

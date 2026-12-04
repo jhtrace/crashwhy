@@ -1,0 +1,105 @@
+{
+ "case": "case23",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 51.7,
+ "tool_calls": 30,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case23/sysroot",
+  "core-file /tmp/acases/case23/core",
+  "frame 7",
+  "list ih264d_utils.c:2235,2300",
+  "x/14i 0x0813c717-45",
+  "frame 6",
+  "x/12i 0x08109c16-30",
+  "x/s *(char**)($esp+0x0)",
+  "frame 7",
+  "x/6i 0x813c717-80",
+  "info symbol 0x9d71780",
+  "x/4wx (char*)ps_dec+0x1848",
+  "print &((dec_struct_t*)0)->pu1_dpb_bufs",
+  "info line *0x813c6d0",
+  "ptype/o struct _DecStruct",
+  "x/8wx 0x9d71770",
+  "x/s *(char**)($ebp+0x4)",
+  "print/x ((dec_struct_t*)ps_dec)->u4_dec_thread_created",
+  "x/8wx 0x9d71780+0xd80",
+  "x/4i 0xf30d3fc1-12",
+  "print sizeof(dec_slice_struct_t)",
+  "print {u2_cur_slice_num=((dec_struct_t*)ps_dec)->u2_cur_slice_num, ps_parse_cur_slice=((dec_struct_t*)ps_dec)->ps_parse_cur_slice, ps_decode_cur_slice=((dec_struct_t*)ps_dec)->ps_decode_cur_slice, w=((dec_struct_t*)ps_dec)->u2_frm_wd_in_mbs, h=((dec_struct_t*)ps_dec)->u2_frm_ht_in_mbs}",
+  "print *(dec_struct_t*)ps_dec->u2_cur_slice_num",
+  "print/x ps_dec->u2_cur_slice_num",
+  "print ps_dec->ps_parse_cur_slice",
+  "print ps_dec->u2_frm_wd_in_mbs * ps_dec->u2_frm_ht_in_mbs"
+ ],
+ "turns": 31,
+ "cost_usd": 0.23243080000000002,
+ "usage": {
+  "input_tokens": 32,
+  "cache_creation_input_tokens": 34942,
+  "cache_read_input_tokens": 346388,
+  "output_tokens": 5796,
+  "output_tokens_details": {
+   "thinking_tokens": 1622
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 34942,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1365,
+    "cache_read_input_tokens": 43056,
+    "cache_creation_input_tokens": 1052,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1052
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap overflow of the decoder's slice-info array. Glibc detected the corrupted heap when `ih264d_delete` freed that array, and it aborted.\n\n**What the core shows**\n- **Abort path:** SIGABRT comes from `free()` inside `iv_aligned_free`. The call chain is `ih264d_delete` \u2192 `ih264d_free_dynamic_bufs` (`ih264d_utils.c:2278`) \u2192 `iv_aligned_free`. The fuzzer's own cleanup, `Codec::deleteCodec`, starts this chain.\n- **Pointer being freed:** The offset 0x1854 matches `ps_dec->ps_dec_slice_buf` in the `_DecStruct` layout. Its value is `0x9d71780`, a 0xd88-byte heap chunk. That leaves room for about 172 `dec_slice_struct_t` entries of 20 bytes each.\n- **Corrupted heap metadata:** The next chunk's header sits at `0x9d72504`. Its size field reads `3`, which is garbage, and that is what glibc objected to.\n- **Overrun:** `ps_dec->u2_cur_slice_num` is 0xad, which is 173. `ps_parse_cur_slice` is `0x9d72504`, which equals `0x9d71780 + 173*20`. That is exactly the corrupted header, one entry past the end of the array. The 173rd slice entry was written past the allocation and overwrote the next chunk's size.\n- **Picture size:** The picture is only 6 macroblocks (`u2_frm_wd_in_mbs * u2_frm_ht_in_mbs`). The fuzz input contains far more slice NALs than the array was sized for.\n\nI only had disassembly and struct layouts, not source, so I didn't read the slice-allocation or increment code. The 172-entry capacity is inferred from the chunk size.\n\nRoot cause: The decoder keeps a fixed-size `ps_dec_slice_buf` array. Its `u2_cur_slice_num` counter and the `ps_parse_cur_slice` pointer advance once per slice without checking against the array's capacity. A crafted stream with about 173 slices in a tiny picture writes past the end of the array and corrupts the next heap chunk's header. The corruption only surfaces as an abort when `free()` runs at teardown.\n\nFix here: In libavc's slice-header parsing path (`ih264d_parse_decode_slice`, or wherever `u2_cur_slice_num` is incremented and `ps_parse_cur_slice` is advanced), reject any slice whose index reaches the allocated `ps_dec_slice_buf` count. Return an error such as `ERROR_INV_SLICE_HDR_T` or `ERROR_NUM_SLICES`, and do it before writing to the entry. The allocation in `ih264d_utils.c` and the limit check must also use the same bound.",
+ "error": null
+}

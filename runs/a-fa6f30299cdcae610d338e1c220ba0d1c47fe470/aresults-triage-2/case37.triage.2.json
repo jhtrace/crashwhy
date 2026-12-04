@@ -1,0 +1,103 @@
+{
+ "case": "case37",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 74.6,
+ "tool_calls": 28,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 4",
+  "info locals",
+  "x/20bx a",
+  "x/20bx l",
+  "frame 5",
+  "info locals",
+  "p *xd->above_entropy_context@3",
+  "p xd->mi_col",
+  "x/48bx (char*)a-16",
+  "info frame",
+  "x/160bx 0x1df9c5f0",
+  "p xd->tile.mi_col_start",
+  "p *xd->tile_ctx",
+  "frame 6",
+  "x/12gx 0x1df9c5f0-0x80",
+  "p xd->plane[0].above_entropy_context",
+  "p pbi->common.above_contexts",
+  "x/8gx 0x1df9c5e0",
+  "p pbi->common.mi_params.mi_cols",
+  "p pbi->common.tiles.rows",
+  "p pbi->common.tiles.cols",
+  "p td->dcb.xd.tile",
+  "p pbi->common.mi_params.mi_rows",
+  "x/4gx 0x1df9c660-0x10",
+  "x/4gx 0x1df9c440-0x10",
+  "x/6gx 0x1df9c440"
+ ],
+ "turns": 29,
+ "cost_usd": 0.3121857,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 47350,
+  "cache_read_input_tokens": 314277,
+  "output_tokens": 9131,
+  "output_tokens_details": {
+   "thinking_tokens": 5332
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 47350,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2606,
+    "cache_read_input_tokens": 54121,
+    "cache_creation_input_tokens": 2395,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2395
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The assert is only a symptom. The above-entropy-context buffer holds heap garbage, and I couldn't pin down which code put it there.\n\n**What the core shows**\n- Thread 1 hit `assert(sign <= 2)` at `txb_common.h:373`, in `get_txb_ctx` called from `av1_read_coeffs_txb_facade` (`decodetxb.c:342`). The call came from `decode_token_recon_block` \u2192 `decode_partition` \u2192 `parse_tile_row_mt`, which is the row-MT worker path.\n- The block is a 64-wide transform at `mi_col` 0 in tile (0,0), with `txb_w_unit` = 16. The `above` context bytes at `a[4]`, `a[12]` and so on are `0xff`. A valid context byte is `cul_level | dc_sign<<3`, with the sign field at most 2. `0xff` gives sign = 3.\n- The `left` context is all zeros, so only the above buffer is bad.\n- The above buffer is `cm->above_contexts.entropy[0][0]` = `0x1df9c670`, and the dump does not look like a calloc'd, zeroed array.\n  - The array has `0xff` bytes at a regular 8-byte stride.\n  - It also holds heap-allocator words: `0x81` size fields and fd/bk-style pointers such as `0x1df9c5e0`.\n  - The 8 bytes just below `0x1df9c670` should be the malloc size field. They hold `0x000000ff1df9c660`, so that chunk header is overwritten.\n- The above-context allocation was sized for `num_mi_cols`=96 and 2 tile rows. The current frame has `mi_cols`=88 and 1 tile row, which the buffer should cover. The size is not obviously the problem.\n\n**Not established:** whether the buffer was freed or reallocated while the workers were still using it, or overwritten by an overrun from a neighbouring heap object. I had no source or ASan data. I also didn't find what writes the `0xff` records.\n\nRoot cause: The decoder read a corrupted above-entropy-context buffer (`above_contexts.entropy[plane][tile_row]`). It contained stale `0xff` bytes and heap-metadata-like words instead of zeroed contexts. That made the dc_sign field 3 and tripped `assert(sign <= 2)` in `get_txb_ctx`. The most likely cause is a lifetime or size bug on that buffer, either freed or reallocated while the row-MT workers still use it, or overwritten by a neighbouring heap write.\n\nFix here: Start with the allocation, zeroing and free paths for the above contexts: `av1_alloc_above_context_buffers`, `av1_free_above_context_buffers` and `av1_zero_above_context`. Check how they interact with row-MT setup and teardown around `parse_tile_row_mt` (`decodeframe.c` ~3143). Make sure the buffer is sized for the current frame and tile layout, zeroed before each tile is parsed, and not freed or reallocated while workers run. Reproduce under ASan to find the writer or free.",
+ "error": null
+}

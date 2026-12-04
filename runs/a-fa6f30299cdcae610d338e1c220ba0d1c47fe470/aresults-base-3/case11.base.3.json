@@ -1,0 +1,96 @@
+{
+ "case": "case11",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 86.2,
+ "tool_calls": 26,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case11/sysroot",
+  "core-file /tmp/acases/case11/core",
+  "frame 6",
+  "info source",
+  "x/12i 0x0000555d6f7d63cd-40",
+  "x/8i 0x555d6f7d63cd",
+  "info line *0x555d6f7d63cd",
+  "x/8gx 0x555da7464450",
+  "x/s *(char**)($rsp+0)",
+  "info symbol 0x555d6f787a30",
+  "info symbol 0x7f5ec4ebb230",
+  "x/12gx 0x555da7464450-0x60",
+  "info frame",
+  "x/s (char*)__libc_argv[0]",
+  "disassemble pdf_drop_processor",
+  "x/12gx 0x7ffd42a50dc0-0x60",
+  "info symbol 0x555d6f806c50",
+  "x/2gx 0x555da7464460-0x10",
+  "info proc mappings",
+  "x/16gx 0x555da7464460",
+  "x/40gx 0x555da7464310"
+ ],
+ "turns": 27,
+ "cost_usd": 0.2426972,
+ "usage": {
+  "input_tokens": 34,
+  "cache_creation_input_tokens": 29017,
+  "cache_read_input_tokens": 329912,
+  "output_tokens": 9357,
+  "output_tokens_details": {
+   "thinking_tokens": 5927
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 29017,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2014,
+    "cache_read_input_tokens": 36543,
+    "cache_creation_input_tokens": 1640,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1640
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a glibc heap abort in `free()`, but I couldn't find which write corrupted the heap. I also had no mupdf source, only the binary and its debug info, so I can't name the faulty line.\n\n**What the core shows**\n- The crash is SIGABRT from `abort()` inside glibc, reached from `fz_free` at `source/fitz/memory.c:173`.\n- The caller is `pdf_run_page_contents_with_usage_imp` at `source/pdf/pdf-run.c:215`. That line is the `pdf_drop_processor(ctx, proc)` call at the end of the function. The disassembly shows `pdf_drop_processor` tail-calling `fz_free(ctx, proc)`.\n- `proc` is `0x555da7464460`. Its contents are a valid `pdf_run_processor`: function pointers start at offset 8, and the first one is `pdf_close_run_processor`. It is not a stale freed object, because a freed chunk would have its first words overwritten with allocator pointers.\n- The malloc chunk header in front of it is corrupted. The 8 bytes at `proc-8` should hold a size like `0x\u20261`, but they hold `0x00007f5ec4ebb230`, a pointer into libc's data segment. The 8 bytes at `proc-16` hold `0x7f8`. glibc sees an impossible chunk size and aborts.\n- The memory just before the processor holds a draw-device pixmap and other small objects, with a fake-looking `0xb0`/`0x810` header pair at `0x\u20264440`. Something wrote 16 bytes past the end of an earlier allocation, or went through a bad pointer, and landed on the processor's malloc header. That write happened before the crash and isn't in the backtrace.\n\nRoot cause: Heap corruption. An earlier write during page rendering (`fz_run_page` \u2192 `pdf_run_page_contents`) clobbered the malloc header of the `pdf_run_processor` allocation. It looks like a small heap overflow or underflow from the neighbouring allocation, not a double free. `fz_free` in `pdf_drop_processor` then made glibc abort on the bad chunk size.\n\nFix here: Find the write that overruns the allocation just before the processor, in the pdf-run / pdf-op-run code (`source/pdf/pdf-run.c` and the interpreter that builds the `pdf_run_processor`) that executes between its creation and its drop. Rebuild the fuzzer with AddressSanitizer and rerun this input. ASan will report the exact overflowing write, and that is the place to add the bounds check. `pdf_drop_processor` and `fz_free` are not at fault.",
+ "error": null
+}

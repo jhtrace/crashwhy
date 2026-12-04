@@ -1,0 +1,65 @@
+{
+ "case": "case47",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 25.2,
+ "tool_calls": 9,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 5",
+  "info locals",
+  "x/40gx 0x329698e0-16",
+  "x/24gx 0x3296a020",
+  "p *(png_struct_def*)0x329698e0",
+  "p *png_handler.png_ptr",
+  "x/12gx 0x3296a060+0x48-16"
+ ],
+ "turns": 10,
+ "cost_usd": 0.08802879999999999,
+ "usage": {
+  "input_tokens": 14,
+  "cache_creation_input_tokens": 12828,
+  "cache_read_input_tokens": 86288,
+  "output_tokens": 2806,
+  "output_tokens_details": {
+   "thinking_tokens": 1102
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 12828,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1341,
+    "cache_read_input_tokens": 17807,
+    "cache_creation_input_tokens": 4187,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 4187
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm checking the row buffer sizes against what libpng wrote. The `png_ptr` state shows a heap overflow in the fuzzer's row buffer.\n\nThe freed pointer, `row_ptr` (0x3296a060), sits in a 0x50-byte chunk. That chunk has 72 usable bytes. The memory after it holds repeating `ff 05 05 05` pixel data, and this data overwrote the next chunk's size field. That is why glibc aborted with \"invalid next size\".\n\nThe image is 32 pixels wide, 16-bit grayscale (`color_type` 0, `bit_depth` 16). Here is what the `png_ptr` fields show:\n\n| Field | Value | Meaning |\n|---|---|---|\n| `rowbytes` | 64 | Size of a raw, untransformed row |\n| `transformed_pixel_depth` | 32 | Output is 4 bytes per pixel |\n| `filler` | 0xFFFF | A filler or alpha channel was added |\n| `transformations` | nonzero | Row transforms are active |\n\nA transformed row is 32 \u00d7 4 = 128 bytes. The buffer was sized for 64 bytes plus allocator padding, so each row write overruns it by about 56 bytes or more. The overrun is deterministic, and glibc only notices it when `free()` runs.\n\nI couldn't read the fuzzer source, because `/src/...` isn't on this machine. The `png_ptr` state suggests the buffer was sized from a stale row size. The most likely cause is that `png_get_rowbytes()` ran before the transforms, such as the filler or alpha setup, were included by `png_read_update_info()`.\n\nRoot cause: In `libpng_read_fuzzer.cc`, `row_ptr` is allocated for the untransformed row size (64 bytes for a 32-pixel 16-bit gray row). The filler/alpha transform makes `png_read_row` write 128-byte rows (4 bytes per pixel). The write overruns the heap chunk and corrupts the next chunk's size field, so `free(row_ptr)` at line 145 aborts. The source file wasn't available, so the stale-size explanation comes from the `png_ptr` state and isn't confirmed in the code.\n\nFix here: `libpng_read_fuzzer.cc`, where `row_ptr` is allocated. Call `png_set_*` for all transforms first, then `png_read_update_info()`. After that, size the buffer with `png_get_rowbytes(png_ptr, info_ptr)`. Don't use a size computed before the update.",
+ "error": null
+}

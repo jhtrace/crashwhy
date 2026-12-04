@@ -1,0 +1,91 @@
+{
+ "case": "case37",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 42.0,
+ "tool_calls": 23,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case37/sysroot",
+  "core-file /tmp/acases/case37/core",
+  "frame 4",
+  "info source",
+  "x/6i 0x4f64e4-20",
+  "info registers rdi rsi rdx rcx",
+  "x/8i 0x4f64c0",
+  "x/s 0x7a1726",
+  "x/s 0x7a1730",
+  "x/16xb 0x1df9c670",
+  "x/16xb 0x7f810f5d2138",
+  "frame 6",
+  "info frame",
+  "p/x td->dcb.xd.above_entropy_context[0]@0+0",
+  "p td->dcb.xd.tile",
+  "p td->dcb.xd.mi_col",
+  "p td->dcb.xd.above_entropy_context[0]",
+  "p td->dcb.xd.mi_row",
+  "p *td->dcb.xd.mi[0]"
+ ],
+ "turns": 24,
+ "cost_usd": 0.1473256,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 19197,
+  "cache_read_input_tokens": 274576,
+  "output_tokens": 4302,
+  "output_tokens_details": {
+   "thinking_tokens": 1175
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 19197,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1139,
+    "cache_read_input_tokens": 26878,
+    "cache_creation_input_tokens": 1486,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1486
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "I'm checking the above-entropy-context buffer at the crash site, and I have enough to answer.\n\n**What the dump shows**\n- The abort is `assert(sign <= 2)` in `get_txb_ctx()` (`av1/common/txb_common.h:373`). It was called from `av1_read_coeffs_txb_facade` (`decodetxb.c:342`) in the row-MT tile worker (`row_mt_worker_hook` \u2192 `parse_tile_row_mt` \u2192 `decode_partition` \u2192 `decode_token_recon_block`).\n- The failing block is the first one in the tile: `mi_row = 0`, `mi_col = 0`, a `BLOCK_128X128` luma block with `TX_64X64`.\n- The above-context array `xd->above_entropy_context[0]` is `0x1df9c670`. Its bytes are `00 00 00 00 ff 00 00 00 00 00 00 00 ff 00 00 00`. The left context is all zeros.\n- The `0xff` bytes can't be valid. Each context byte is a cul_level in the low bits and a DC-sign code (0\u20132) in the top bits. `0xff` gives a sign code of 7, so the assert fires.\n- No block has been decoded yet at the tile's top-left corner, so nothing legitimate could have written those bytes. The buffer holds stale or uninitialised data.\n\nI couldn't open the source files, so I did not trace where the `0xff` values came from. The conclusion rests on the register and memory state, not on reading `decodeframe.c`.\n\nRoot cause: The above entropy context row (`above_entropy_context`/`above_context`) still held garbage (`0xff` bytes, an invalid DC-sign code of 7) when the tile's first block was decoded. It was not reset at the start of the tile in the row-MT decode path, so `get_txb_ctx` asserted on `sign <= 2`. This was triggered by a crafted 47-byte frame with a large 128x128 block and `TX_64X64`.\n\nFix here: Make sure the above context is zeroed for the tile before row-MT parsing starts. That means calling `av1_zero_above_context` (or the equivalent `av1_tile_init`/`av1_reset_loop_filter_delta` setup) for the tile's column range in `decode_tiles_row_mt` / `parse_tile_row_mt` (`av1/decoder/decodeframe.c`, around line 3143). Also check that the above-context allocation covers the aligned tile width. As hardening, `get_txb_ctx` in `av1/common/txb_common.h:373` and the coefficient reader in `decodetxb.c:342` should not trust that buffer without it.",
+ "error": null
+}

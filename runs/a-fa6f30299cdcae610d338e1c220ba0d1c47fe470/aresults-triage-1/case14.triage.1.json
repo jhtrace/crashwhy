@@ -1,0 +1,89 @@
+{
+ "case": "case14",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 61.1,
+ "tool_calls": 21,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 6",
+  "list fuzz_rfc1035.c:200,270",
+  "x/24gx 0x328dea70-0x40",
+  "info locals",
+  "info functions ^extract|^check_name|^print_mac|^gb_",
+  "x/s 0x328dea70+0x0",
+  "disassemble /s LLVMFuzzerTestOneInput",
+  "disassemble /s FuzzExtractRequest",
+  "disassemble /s FuzzCheckForBogusWildcard",
+  "p pointer_idx",
+  "x/8gx 0x10893c0",
+  "x/48bx 0x328db6a0",
+  "x/64gx 0x10893c0",
+  "disassemble /s check_for_bogus_wildcard",
+  "disassemble /s gb_get_null_terminated",
+  "x/6gx 0x328dec80",
+  "disassemble /s get_null_terminated",
+  "disassemble /s check_bad_address",
+  "info line extract_name"
+ ],
+ "turns": 22,
+ "cost_usd": 0.3297329,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 57914,
+  "cache_read_input_tokens": 278649,
+  "output_tokens": 7016,
+  "output_tokens_details": {
+   "thinking_tokens": 3800
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 57914,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1304,
+    "cache_read_input_tokens": 39059,
+    "cache_creation_input_tokens": 28020,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 28020
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow in the fuzz harness, not a bug in dnsmasq's name parsing. glibc only noticed it later, when `free()` ran in `gb_cleanup`.\n\n**What the core shows**\n- The abort comes from `free()` in `gb_cleanup` (`fuzz_header.h:36`). glibc reported \"free(): invalid next size (fast)\" on chunk `0x328dea70`.\n- The input's first byte is 7, so the harness ran `FuzzCheckForBogusWildcard` (`fuzz_rfc1035.c:186-204`). That calls `check_for_bogus_wildcard`, which calls `check_bad_address`, and that function has dnsmasq's `extract_name` inlined.\n- The harness gets its `name` buffer from `gb_get_null_terminated` \u2192 `get_null_terminated` (`fuzz_header.h:41-54`). That function does `malloc(0x4c)`, a fixed 76 bytes, and copies 75 bytes of input into it.\n- Chunk `0x328dea70` has a size field of 0x61, so it holds only 76 usable bytes. It is full of the decoded domain name: 32 spaces, then `.`, repeated. The same pattern runs on past the chunk's end and overwrites the next chunk's size field with `0x2020\u2026`.\n- The disassembly shows what wrote it. The inlined `extract_name` in `check_bad_address` (`rfc1035.c:27-135`) copies label bytes into `name` and appends `.`. Its only bound is `cmp ebx,0x401`, which is `MAXDNAME` (1025). The input is a crafted packet with 0x20-byte labels, so the decoded name grew far past 76 bytes.\n\n**Why this is the harness**\n- `extract_name` is correct for its contract, which is that the caller supplies a `MAXDNAME`-sized buffer. In real dnsmasq, `name` is `daemon->namebuff`, which is `MAXDNAME` bytes.\n- The harness breaks that contract by handing it a 76-byte buffer. The 1025-byte check can never fire first, so the write runs past the end of the allocation.\n\nRoot cause: `get_null_terminated` in `fuzz_header.h` allocates a fixed 76-byte (`0x4c`) buffer. `FuzzCheckForBogusWildcard` passes it to dnsmasq's `check_for_bogus_wildcard` as `name`. That path decodes into it with `extract_name`, which assumes a `MAXDNAME` (1025-byte) buffer, so a crafted packet overflows the heap chunk and corrupts the next chunk's header.\n\nFix here: `fuzz_header.h:47` in `get_null_terminated`. Change `malloc(0x4c)` to allocate at least `MAXDNAME` bytes (1025, or `MAXDNAME + 1`) and zero it. Make the same change for any other harness path that passes this buffer as an output `name`, such as `FuzzCheckForBogusWildcard` at `fuzz_rfc1035.c:190`. No change to dnsmasq's `rfc1035.c` is needed.",
+ "error": null
+}

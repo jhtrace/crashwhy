@@ -1,0 +1,97 @@
+{
+ "case": "case37",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 61.3,
+ "tool_calls": 26,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case37/sysroot",
+  "core-file /tmp/acases/case37/core",
+  "frame 4",
+  "x/s *(char**)($rsp+0)",
+  "info source",
+  "info line *0x4f64e4",
+  "x/12i 0x4f64a0",
+  "x/32xb 0x1df9c670",
+  "x/32xb 0x7f810f5d2138",
+  "frame 5",
+  "frame 6",
+  "p td->dcb.xd.above_entropy_context[0]",
+  "p/x td->dcb.xd.tile",
+  "p td->dcb.xd.mi_row",
+  "p td->dcb.xd.mi_col",
+  "p pbi->common.mi_params.mi_cols",
+  "p td->dcb.xd.mi[0]->bsize",
+  "p pbi->common.above_contexts",
+  "x/80xb td->dcb.xd.above_entropy_context[0]-16",
+  "p *pbi->common.above_contexts.entropy[0]@2",
+  "p pbi->common.tiles.rows",
+  "p pbi->common.mi_params.mi_rows"
+ ],
+ "turns": 27,
+ "cost_usd": 0.17969770000000002,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 21373,
+  "cache_read_input_tokens": 255897,
+  "output_tokens": 6856,
+  "output_tokens_details": {
+   "thinking_tokens": 3301
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 21373,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1597,
+    "cache_read_input_tokens": 28761,
+    "cache_creation_input_tokens": 1779,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1779
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The decoder aborted on an assert in `get_txb_ctx()` (`av1/common/txb_common.h`, inlined into `av1_read_coeffs_txb_facade`, `decodetxb.c:342`). I did not identify the code that wrote the bad bytes. Source files weren't available, and I didn't see the assert text. I'm inferring it's the `top`/`left` context range check, because the bytes it reads are out of range.\n\n**What the core shows**\n- The crash is on a row-multithreaded tile worker: `row_mt_worker_hook` \u2192 `parse_tile_row_mt` \u2192 `decode_partition` \u2192 `decode_token_recon_block`.\n- It is the very first block of the tile: `mi_row` is 0, `mi_col` is 0, and the block is `BLOCK_128X128`. The frame is 88\u00d774 mi, with 1 tile row and 1 tile column.\n- The above-context row for plane 0 starts at `0x1df9c670`, and at this point nothing in this tile has written to it.\n- That row isn't zero. It holds `00 00 00 00 ff 00 00 00` repeating, so there is a stray `0xff` every 8 bytes. A valid entropy context is `cul_level | dc_sign << 3`, which never exceeds 0x1f. The `0xff` bytes are out of range and trip the assert.\n- The left context is all zeros, so only the above context is bad.\n- `above_contexts` was allocated for 2 tile rows with `num_mi_cols = 96`, but this frame uses 1 tile row. The buffers are left over from an earlier allocation and are being reused.\n\n**Likely cause**\nThe above entropy context isn't being reset (or is being corrupted) before the tile's first block in the row-MT decode path. Because the decoder trusts those bytes, a crafted input can make it assert, or read out of range in a build without asserts.\n\nRoot cause: In the multithreaded row-decode path, the above entropy context is nonzero and invalid (`0xff` bytes) when the first block of the tile (mi 0,0, 128x128) is decoded. The buffer is a stale one reused from an earlier allocation with 2 tile rows, and `get_txb_ctx` asserts on it. The code that wrote those bytes is unconfirmed.\n\nFix here: Make sure `av1_zero_above_context()` (or `av1_reset_entropy_context`) runs for every tile before parsing in `decode_tiles_row_mt` / `parse_tile_row_mt` (`av1/decoder/decodeframe.c`). Also re-check the above-context allocation in `av1_alloc_above_context_buffers` when the tile-row count or frame size changes. As a defensive measure, make `get_txb_ctx` (`av1/common/txb_common.h:~373`) clamp the context instead of asserting on it.",
+ "error": null
+}

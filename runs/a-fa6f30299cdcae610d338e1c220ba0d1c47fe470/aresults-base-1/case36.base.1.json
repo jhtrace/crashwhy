@@ -1,0 +1,93 @@
+{
+ "case": "case36",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 62.0,
+ "tool_calls": 24,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case36/sysroot",
+  "core-file /tmp/acases/case36/core",
+  "x/6i $pc-12",
+  "info registers rip rsp rbp rax rdi rsi",
+  "x/8i $pc",
+  "info frame",
+  "x/24gx $rsp",
+  "info registers r15 r14 r13 r12 rbx rcx rdx",
+  "x/40gx 0x7ffe402d1f40",
+  "x/30i 0x467400",
+  "info proc mappings",
+  "x/12gx 0x7ffe402cf6d0",
+  "find /g 0x7ffe402d1fe0, 0x7ffe402d6000, 0x0",
+  "x/20i 0x467300",
+  "disassemble /s pcre2_match_8",
+  "info line *0x467449",
+  "info symbol 0x7ffe402d1fd8",
+  "info scope pcre2_match_8",
+  "info line 6298",
+  "disassemble /s 0x4671a0,0x467260"
+ ],
+ "turns": 25,
+ "cost_usd": 0.3020616,
+ "usage": {
+  "input_tokens": 30,
+  "cache_creation_input_tokens": 48440,
+  "cache_read_input_tokens": 432216,
+  "output_tokens": 6502,
+  "output_tokens_details": {
+   "thinking_tokens": 3028
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 48440,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1372,
+    "cache_read_input_tokens": 53772,
+    "cache_creation_input_tokens": 3835,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3835
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a stack buffer overflow inside `pcre2_match_8`. The SIGSEGV itself is only a late symptom.\n\n- **Crash site:** the fault is at `src/pcre2_match.c:6298`, `mov 0x5c(%r15),%ebx`, with `r15 = 0xffffffffffffffff`. `r15` is loaded from `-0x38(%rbp)`, which is the local `re`. That slot holds all 0xff bytes instead of the compiled-pattern pointer.\n- **Wider damage:** the 0xff run isn't limited to `re`. It covers the saved registers, the return address and the rest of the frame, and it stretches from about `0x7ffe402cf660` to about `0x7ffe402d3634`. That is roughly 8 KB, so the backtrace is garbage (`saved rip = 0xffffffffffffffff`).\n- **Which write did it:** the `memset(..., 0xff, ...)` at `pcre2_match.c` lines 6211\u20136217 (call at `0x467217`). The disassembly shows this:\n  - `frame_size = 0x88 + 16 * re->top_bracket`. `0x78(%r13)` is `top_bracket`.\n  - The 0xff fill runs over the frame's ovector (`F->ovector`), with length `top_bracket * 16`, at `0x467209`\u2013`0x467217`.\n  - The frame lives in the on-stack array `stack_frames_vector`, which is only `0x2800` (10240) bytes (`info scope` shows `length 10240`).\n  - Nothing between the `frame_size` computation and the `memset` checks that the frame fits. The code goes straight from `mov $0x2800,%ecx` / `div` (`frame_size` and its modulo) to the `memset`. It does not fall back to a heap allocation when the frame is too large.\n- **How it triggers:** a pattern with many capture groups (about 560 or more, judging by the length of the 0xff run) makes the frame larger than 10 KB. The `memset` then writes past the end of `stack_frames_vector`. It overwrites `re`, `match_data`, the saved registers and the return address, and it crashes on the first use of `re` afterwards.\n\nI couldn't read `re->top_bracket` directly, because `re` itself was overwritten. I also had no source file, only line info and disassembly.\n\nRoot cause: `pcre2_match` fills the first match frame's ovector with 0xff (`top_bracket*16` bytes after the 0x88-byte header) without checking that `frame_size` fits in the 10240-byte on-stack `stack_frames_vector`. A pattern with many capture groups overflows that buffer and overwrites `re` and the return address.\n\nFix here: `src/pcre2_match.c` around lines 6211\u20136221, where `frame_size` is computed. Only use `stack_frames_vector` when `frame_size <= START_FRAMES_SIZE`. Otherwise allocate the frames on the heap, using the `match_data` heapframes or the memory-management hooks, and `memset` that buffer instead.",
+ "error": null
+}

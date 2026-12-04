@@ -1,0 +1,109 @@
+{
+ "case": "case37",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 79.6,
+ "tool_calls": 32,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case37/sysroot",
+  "core-file core",
+  "frame 4",
+  "x/s *(char**)($rsp)",
+  "x/s *(char**)(&__abort_msg)+8",
+  "info frame",
+  "x/2s *(char**)(&__abort_msg)+150",
+  "x/32xb 0x1df9c670",
+  "x/32xb 0x7f810f5d2138",
+  "frame 6",
+  "info locals",
+  "x/64xb 0x1df9c650",
+  "p *pd",
+  "p cm->mi_params",
+  "p xd->tile",
+  "p cm->above_contexts",
+  "p *pbi->tile_data@1",
+  "p/x *(char(*)[0])0",
+  "p xd->mi_row",
+  "p xd->mi_col",
+  "p cm->tiles.rows",
+  "p cm->tiles.cols",
+  "x/4gx cm->above_contexts.entropy[0]",
+  "p xd->tile_ctx",
+  "p cm->seq_params->sb_size",
+  "x/80xb 0x1df9c690",
+  "x/4gx cm->above_contexts.entropy[1]",
+  "p *cm->seq_params"
+ ],
+ "turns": 33,
+ "cost_usd": 0.350848,
+ "usage": {
+  "input_tokens": 34,
+  "cache_creation_input_tokens": 55094,
+  "cache_read_input_tokens": 424140,
+  "output_tokens": 8799,
+  "output_tokens_details": {
+   "thinking_tokens": 4706
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 55094,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2511,
+    "cache_read_input_tokens": 60648,
+    "cache_creation_input_tokens": 3612,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3612
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The decoder aborted on a failed assertion, `sign <= 2` in `get_txb_ctx` (`av1/common/txb_common.h:373`). I traced it to a corrupt above-context byte. I could not tell from the dump alone which code left the bad bytes there, because the source files aren't on this machine.\n\n**What the dump shows**\n- The abort came from the row-multithreaded tile worker, on the first block of the tile (`mi_row=0`, `mi_col=0`, a 64x64 luma transform).\n- The call path is `decode_token_recon_block` \u2192 `av1_read_coeffs_txb_facade` \u2192 `get_txb_ctx`.\n- The input is a 47-byte fuzzer file. It decodes as a 352x289 frame, 10-bit, with 128x128 superblocks and one tile.\n- `get_txb_ctx` takes each above-context byte, shifts out the sign bits, and asserts the result is at most 2. A valid byte is a coefficient level of at most 7 plus a DC sign of at most 2 shifted left by 3, so it can never be 0xff.\n- The above-context array for luma is `cm->above_contexts.entropy[0][0]`, at `0x1df9c670`. The `a` pointer passed in is correct and in bounds, since the 128-byte row is only partly used by 96 columns.\n- It contains `0xff` bytes at offsets 4, 12, 20, 28, 36 and 44. A 0xff byte gives sign = 31, which fails the assert.\n- The stride-8 pattern also runs into the preceding heap chunk, next to pointer-like values. That looks like stale heap contents rather than coefficient contexts the decoder wrote.\n- The left context is all zeros.\n- `cm->above_contexts` says `num_tile_rows = 2`, while `cm->tiles.rows` is 1. The above-context buffer was set up for a different tile layout than the current frame.\n\n**Likely cause:** the above-context buffer was reused or reallocated without being zeroed for this tile. When it is zeroed per tile, the first read in a tile should never see anything above 2. The mismatch between 2 tile rows in the buffer and 1 in the frame points at the same area.\n\nRoot cause: The above entropy-context buffer (`cm->above_contexts.entropy`) still held stale heap bytes (0xff) when this tile started decoding. This is likely because the buffer was reused or reallocated for a new frame or sequence without being cleared. `get_txb_ctx` then read an impossible sign value (31, where at most 2 is valid) and tripped its assertion.\n\nFix here: in `av1/common/alloccommon.c`, in `av1_alloc_above_context_buffers` and the realloc path, size the buffer for the current tile-row count and zero it. Also make sure `av1_zero_above_context` runs for every tile in the row-MT path (`parse_tile_row_mt` / tile init in `av1/decoder/decodeframe.c`) before any coefficients are read. I did not confirm which of these two spots leaves the buffer dirty.",
+ "error": null
+}

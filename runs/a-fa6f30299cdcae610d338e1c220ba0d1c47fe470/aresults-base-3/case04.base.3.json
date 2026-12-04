@@ -1,0 +1,105 @@
+{
+ "case": "case04",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 75.4,
+ "tool_calls": 30,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case04/sysroot",
+  "core-file /tmp/acases/case04/core",
+  "list /src/fuzz_util.c:1,70",
+  "list /src/fuzz_header.h:1,50",
+  "frame 5",
+  "info frame",
+  "x/12i $pc-30",
+  "info line *0x4b4040",
+  "disassemble gb_cleanup",
+  "disassemble /s LLVMFuzzerTestOneInput",
+  "info registers rbx rbp",
+  "x/s *(char**)0x7f270f9f0000",
+  "disassemble gb_init",
+  "x/gx 0x1088598",
+  "x/2gx (*(long*)0x1088598)-16",
+  "x/12gx 0x10883b0",
+  "x/40gx 0x3daa9890",
+  "x/60gx 0x10883c0+8*50",
+  "x/24gx 0x3daa9810",
+  "disassemble canonicalise",
+  "x/20gx 0x3daa98f0",
+  "info symbol 0x4b42d0",
+  "find /b 0x3daa9980, +0x2000, 0x00, 0x00, 0x00, 0x00",
+  "disassemble gb_get_null_terminated",
+  "disassemble get_null_terminated",
+  "disassemble /s hash_questions"
+ ],
+ "turns": 31,
+ "cost_usd": 0.37529349999999995,
+ "usage": {
+  "input_tokens": 36,
+  "cache_creation_input_tokens": 62849,
+  "cache_read_input_tokens": 434355,
+  "output_tokens": 8039,
+  "output_tokens_details": {
+   "thinking_tokens": 4080
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 62849,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1189,
+    "cache_read_input_tokens": 47105,
+    "cache_creation_input_tokens": 24910,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 24910
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`free()` aborted at exit because the second input string's 76-byte heap buffer was overrun. `hash_questions()` wrote a decoded DNS name into it, and the name is up to 1025 bytes. This comes from disassembly and heap inspection only. The `/src` sources weren't on disk.\n\n**Evidence**\n- The core is a SIGABRT from `free()` called by `gb_cleanup()` (`fuzz_header.h:36`) after `LLVMFuzzerTestOneInput` returned (`fuzz_util.c:63`). glibc 2.23 aborted because it found corrupted heap metadata.\n- The chunk being freed is `pointer_arr[59]`, at `0x3daa98a0`. It is the second string the harness read from the input, which is the `r14` value passed to `hash_questions`.\n- `get_null_terminated` copies 75 bytes and adds a NUL, into `malloc(0x4c)` (a 96-byte chunk with 88 usable bytes).\n- That chunk contains no NUL. It is filled with `0x20` bytes and `.` separators, one every 33 bytes, which is how `extract_name` decodes 32-byte labels. The data runs far past the chunk end, and the next chunk's size field reads `0x2020202020202020`.\n- `hash_questions` (`hash-questions.c:111`) is called as `hash_questions(data, size, r14)`. It passes that third argument straight to `extract_name(header, plen, &p, name, 1, 4)`, which writes the whole decoded name into it. A 76-byte buffer is far too small for that. The `0x20` bytes also fit `hash_questions` lowercasing the name in place (lines 114\u2013118).\n\n**Root cause:** The harness (`fuzz_util.c`, around line 52\u201353) gives `hash_questions()` a 76-byte heap string from `gb_get_null_terminated()` as its name buffer. The function needs a `MAXDNAME` buffer (1025 bytes or more), so `extract_name` overflows the heap chunk into the next chunk's header, and `free()` aborts.\n\n**Fix here:** `fuzz_util.c` at the `hash_questions(data, size, name)` call, around lines 52\u201353. Pass a `char name[MAXDNAME]` buffer there instead of the 75-byte input string. If the library should be robust on its own, add a buffer-size parameter to `hash_questions`/`extract_name` in `hash-questions.c` and bound the write.\n\nRoot cause: `fuzz_util.c` passes a 76-byte input string as the name buffer to `hash_questions()`. `extract_name` writes up to 1025 bytes into it, which corrupts the adjacent heap chunk and makes `free()` abort.\nFix here: `fuzz_util.c` at the `hash_questions()` call (around line 53): use a `MAXDNAME`-sized buffer, and ideally bound the write in `hash-questions.c`.",
+ "error": null
+}

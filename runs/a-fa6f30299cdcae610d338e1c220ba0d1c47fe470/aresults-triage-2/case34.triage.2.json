@@ -1,0 +1,67 @@
+{
+ "case": "case34",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 28.9,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "info locals",
+  "x/12i 0x4c2700",
+  "p *stream",
+  "p $r14 == &stream->req",
+  "p stream->req._write_req_chunk",
+  "p/x $r14",
+  "p &stream->req._write_req_chunk"
+ ],
+ "turns": 11,
+ "cost_usd": 0.0785132,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 11195,
+  "cache_read_input_tokens": 109212,
+  "output_tokens": 2278,
+  "output_tokens_details": {
+   "thinking_tokens": 549
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 11195,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1012,
+    "cache_read_input_tokens": 20011,
+    "cache_creation_input_tokens": 350,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 350
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call through a NULL `write_req_chunk` callback in `handle_data_frame`. The triage's dlclose theory doesn't apply. No library was unloaded, and the 0x0 is a function pointer that was never set.\n\n**Evidence**\n- Frame 1 is `handle_data_frame` at `lib/http2/connection.c:636`. The disassembly is `call QWORD PTR [r14+0x360]`. `r14` is the stream, `0x2850fbf0`, and `stream + 0x360` is `stream->req._write_req_chunk`.\n- In the core, `stream->req._write_req_chunk` is `{cb = 0x0, priv = 0x2850fd08}`. `priv` is still set, so the callback was cleared and not simply never set.\n- The stream is in a state that expects a body:\n  - Stream 13 is a `POST` to `/proxy/\u2026` in `H2O_HTTP2_STREAM_STATE_RECV_BODY`.\n  - `request_blocked_by_server` is 1.\n  - `_req_body.body` exists.\n  - `num_reprocessed` is 1.\n  - `_found_handler` is 1.\n- In other words, the proxy handler took the request and then dropped or reset its body-streaming callback, for example after a reprocess/reproxy. The HTTP/2 layer still considers the stream to be receiving a body.\n- A DATA frame then arrived for this stream. `handle_data_frame` checked only the stream state and called the callback without a NULL check.\n\nRoot cause: `handle_data_frame` calls `stream->req.write_req_chunk` (`_write_req_chunk.cb`) for a stream still in `RECV_BODY`. That callback is NULL because the request handler had already reset it (the request was reprocessed/proxied), and the stream state was not updated to match.\n\nFix here: In `lib/http2/connection.c`, in `handle_data_frame` at line 636, check that `stream->req._write_req_chunk.cb` is non-NULL before calling it. If it is NULL, discard the DATA payload and reset the stream, or return a stream error, and don't call through the pointer. The fuller fix is to keep the stream state in step with the callback, so that whichever code clears `write_req_chunk` on reprocess/delegate also moves the stream out of `RECV_BODY`.",
+ "error": null
+}

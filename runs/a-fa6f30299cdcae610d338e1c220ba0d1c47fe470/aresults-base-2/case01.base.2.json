@@ -1,0 +1,91 @@
+{
+ "case": "case01",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 44.3,
+ "tool_calls": 23,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case01/sysroot",
+  "core-file /tmp/acases/case01/core",
+  "frame 7",
+  "info source",
+  "x/12gx this->imgdata.image",
+  "p imgdata.image",
+  "p/x imgdata.rawdata",
+  "p imgdata.progress_flags",
+  "frame 5",
+  "info frame",
+  "disassemble /s 0x4d97e0,0x4d9830",
+  "info registers rbx rdi rax rcx",
+  "p &((LibRaw*)0)->imgdata.image",
+  "x/8gx $rbx",
+  "x/6gx 0x5cb6f30",
+  "p imgdata.sizes",
+  "x/s 0x7ffda55d4228",
+  "x/8gx 0x5cbe1d0",
+  "p ((LibRaw*)$rbx)->imgdata.sizes"
+ ],
+ "turns": 24,
+ "cost_usd": 0.1350462,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 17819,
+  "cache_read_input_tokens": 203882,
+  "output_tokens": 4333,
+  "output_tokens_details": {
+   "thinking_tokens": 1163
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 17819,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1210,
+    "cache_read_input_tokens": 24307,
+    "cache_creation_input_tokens": 929,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 929
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption in the LibRaw image buffer. It is detected when `free_image` frees that buffer, so the real bug is a write past the end of `imgdata.image` earlier in the run. I could not read the LibRaw source (the `/src/libraw` paths aren't on this machine), so I did not identify the exact writer.\n\n- **Where it aborted:** glibc called `abort()` from inside `free()`. The call chain is `LibRaw::free_image` (`src/utils/utils_libraw.cpp:346`), then `libraw_memmgr::free` (`libraw_alloc.h:70`), then `free()`, then `abort()`, called from `LLVMFuzzerTestOneInput` (`libraw_fuzzer.cc:81`). The `ptr=0x2` shown for `libraw_memmgr::free` is a stale caller-saved register, not the real argument. The real argument is `imgdata.image` = `0x5cb6f40`, a pointer that was never freed before.\n- **The buffer:** its heap chunk header reads size `0x72b1`, so about 29 KB. That matches `iheight*iwidth*8` = 59\u00d760\u00d78 = 28,320 bytes, which is what the image buffer was allocated for.\n- **The overrun:** the header of the next chunk, at `0x5cbe1e0`, holds pixel-like data (`0x0007389100ffddfe`). That is why glibc's chunk check aborts. The chunk after the image buffer was overwritten with image data.\n- **The size mismatch:** `imgdata.sizes` is inconsistent. `iheight`\u00d7`iwidth` is 59\u00d760, but `height`\u00d7`width` is 118\u00d7120, which is 4\u00d7 as many pixels. `raw_height`\u00d7`raw_width` is 65\u00d7111 and `flip` is 7. A code path that writes `height*width` pixels into a buffer sized from `iheight*iwidth` would overflow it. That fits what I see, but I inferred it from these values and did not confirm it from the source.\n\nRoot cause: A malformed input makes LibRaw's size fields disagree (`iheight`/`iwidth` is 59\u00d760 while `height`/`width` is 118\u00d7120). Code then writes more pixels than the `imgdata.image` buffer holds, which corrupts the next heap chunk's header. `free_image` then aborts in `free()`.\n\nFix here: Find the code that fills `imgdata.image` (in the raw-to-image or size-setup path, such as `raw2image` or the format decoder's size setup). Make it allocate the buffer from the same dimensions it writes with, or bounds-check against the allocated size. Also validate `height`, `width`, `iheight` and `iwidth` against each other and against `raw_height` and `raw_width` when the metadata is parsed.",
+ "error": null
+}

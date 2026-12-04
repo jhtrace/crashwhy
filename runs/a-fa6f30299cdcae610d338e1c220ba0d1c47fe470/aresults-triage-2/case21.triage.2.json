@@ -1,0 +1,65 @@
+{
+ "case": "case21",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 34.4,
+ "tool_calls": 9,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "bt 40",
+  "x/40gx 0x3c281600",
+  "x/24gx 0x3c280300",
+  "info source",
+  "list /src/pcl/io/src/ply/ply_parser.cpp:480,535",
+  "info symbol 0x5cd6d8",
+  "x/12gx 0x3c281430"
+ ],
+ "turns": 10,
+ "cost_usd": 0.10533769999999999,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 14570,
+  "cache_read_input_tokens": 114757,
+  "output_tokens": 3555,
+  "output_tokens_details": {
+   "thinking_tokens": 1790
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 14570,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1082,
+    "cache_read_input_tokens": 21949,
+    "cache_creation_input_tokens": 1787,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1787
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption from an earlier write. It is not a bug in the destructor where it aborted. I couldn't read the PCL source, so I haven't pinned down the exact line that overran.\n\n**What the core shows**\n- glibc aborted with `free(): invalid pointer`. The call chain is `ply_parser::parse` (`ply_parser.cpp:532`) \u2192 `~vector<shared_ptr<element>>` \u2192 `~element` \u2192 `~vector<shared_ptr<property>>` \u2192 `__shared_weak_count::__release_shared`. This is normal teardown of the parsed header at the end of `parse()`.\n- The block being freed is the shared_ptr control block at `0x3c281650`. It is a `__shared_ptr_pointer<list_property<unsigned int, float>*, \u2026>`, so the file declared a `property list uint float \u2026` entry. The control block's own contents are intact: its vtable is valid and its owner counts are normal.\n- The malloc chunk header just before it, at `0x3c281648`, is `0`. It should be a size such as `0x31`. glibc therefore rejected the free.\n- The chunk before it (`0x3c281620`, size `0x21`) holds a small 24-byte object: `{0, parser*, 0}`. The zero in the next chunk's size field looks like an 8-byte zero written just past the end of that object.\n- Nothing was freed twice. The corruption is a small heap overrun or underrun in the PLY header or list-property parsing path. It was written while the header was being parsed, and nothing detected it until teardown.\n\n**Where to look:** the code in `ply_parser.cpp` and `ply_parser.h` that builds `list_property<uint, float>` objects and their size or count handling. Check any write that is sized from file-controlled values or that indexes one element past the end. Reproduce with the fuzzer input under ASan or valgrind, which will name the faulting write directly.\n\nRoot cause: A heap buffer overrun (a zeroed 8-byte word written past a small neighbouring allocation) while parsing a `property list uint float` PLY header corrupted the malloc chunk header of the `list_property` shared_ptr control block. glibc then aborted with \"free(): invalid pointer\" when `ply_parser::parse` destroyed its elements at `ply_parser.cpp:532`.\n\nFix here: The `list_property<uint, float>` creation and size/count handling in `pcl/io/src/ply/ply_parser.cpp` and `ply_parser.h` (property and element definition callbacks). Bounds-check the file-controlled sizes and indices there. Run the crashing input under ASan to confirm the exact overrunning write.",
+ "error": null
+}

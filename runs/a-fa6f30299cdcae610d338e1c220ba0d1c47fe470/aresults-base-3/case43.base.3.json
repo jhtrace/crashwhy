@@ -1,0 +1,84 @@
+{
+ "case": "case43",
+ "arm": "base",
+ "rep": "3",
+ "seconds": 39.3,
+ "tool_calls": 20,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_list_source",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "Bash",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case43/sysroot",
+  "core-file /tmp/acases/case43/core",
+  "frame 5",
+  "x/12i 0x4b38a0",
+  "info locals",
+  "x/s *(char**)&__libc_argv",
+  "info registers r12 r15 rbx rbp",
+  "x/8gx $r12-16",
+  "x/s (char*)$r12+0",
+  "info line *0x4b38c1",
+  "disassemble /s 0x4b2f00,0x4b38c9",
+  "grep -nE \"r12|^[0-9]+\\s+\\S|round_trip_fuzzer.c:\" /home/runner/.claude/projects/-tmp-tmpdnljqnri/d9186507-5442-4cff-b7ff-41dc859d7f17/tool-results/mcp-gdb-gdb_command-1796359832467-rl4uzs.txt | grep -E \"r12|malloc|LZ4\" | head -40; ls /src/lz4/ossfuzz 2>&1 | head",
+  "disassemble /s 0x4b38a0,0x4b38c9",
+  "info scope LLVMFuzzerTestOneInput",
+  "disassemble 0x4b34a1,0x4b3580"
+ ],
+ "turns": 21,
+ "cost_usd": 0.1367476,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 18792,
+  "cache_read_input_tokens": 222936,
+  "output_tokens": 3923,
+  "output_tokens_details": {
+   "thinking_tokens": 1033
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 18792,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1101,
+    "cache_read_input_tokens": 24273,
+    "cache_creation_input_tokens": 3685,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 3685
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a bug in the fuzz harness, not in the lz4 library. `LLVMFuzzerTestOneInput` frees the wrong pointer, and glibc aborts on it.\n\n**What the core shows**\n- The signal is SIGABRT. The stack is `raise`, then `abort`, then glibc's internal free-error path, then `LLVMFuzzerTestOneInput` at `round_trip_fuzzer.c:111`.\n- Line 111 compiles to `mov %r12,%rdi; call free@plt`, and the abort happens inside that call.\n- At the crash `r12 = 0x4ab5f8f`, which is not 16-byte aligned. No `malloc` returns an address like that, so `free` rejects it as an invalid pointer.\n- Earlier in the same function (`0x4b34cb` to `0x4b34f5`) the harness does this:\n  - `rbx = malloc(LZ4_compressBound(size) + 0xffff)`, which is `dstPlusLargePrefix`. It is saved at `-0x48(%rbp)`.\n  - `r12 = rbx + 0xffff`, which is `dst`, the pointer passed to `LZ4_compress_default`.\n- So `free(r12)` at line 111 is `free(dst)`. That is an interior pointer, 65535 bytes into the allocation. The real base pointer, `dstPlusLargePrefix`, is never freed.\n- The core's `rbx`, `r15` and `r12` are `0x4aa4de0`, `0x4aa4e00` and `0x4ab5f8f`. The last is about 0x11000 above the others, which matches a base plus 0xffff.\n\n**Why it fires on this input**\nThe cleanup path is reached when the round trip succeeds: `LZ4_compress_default` and `LZ4_decompress_safe` both worked and `memcmp` matched. Every successful run ends in this bad `free`.\n\nRoot cause: the harness `ossfuzz/round_trip_fuzzer.c` calls `free(dst)` at line 111. `dst` is `dstPlusLargePrefix + 0xffff`, an interior pointer, so glibc aborts with an invalid-pointer error. `dstPlusLargePrefix` is never freed.\n\nFix here: `ossfuzz/round_trip_fuzzer.c:111`. Free `dstPlusLargePrefix`, the pointer `malloc` returned, instead of `dst`. Make the same change on any early-exit cleanup path that frees `dst`.",
+ "error": null
+}

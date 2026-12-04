@@ -1,0 +1,67 @@
+{
+ "case": "case28",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 68.4,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "bt 25",
+  "frame 8",
+  "x/100wx 0x98dc750",
+  "disassemble /s 0x0812f2f0,0x0812f370",
+  "x/80wx 0x98dc890-0x10+0x100",
+  "x/12wx 0x98dc730",
+  "ptype WelsDec::SPicture",
+  "print *(WelsDec::SPicture*)0x98dc750"
+ ],
+ "turns": 11,
+ "cost_usd": 0.18098199999999998,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 21481,
+  "cache_read_input_tokens": 119260,
+  "output_tokens": 8310,
+  "output_tokens_details": {
+   "thinking_tokens": 6259
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 21481,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1872,
+    "cache_read_input_tokens": 25515,
+    "cache_creation_input_tokens": 5132,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 5132
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "`decoder_fuzzer` aborted because glibc found a corrupted heap chunk during `free`. The corrupting write happened earlier, and I couldn't pin down which instruction did it. There is no source and the frames are optimized, so the cause below is inferred from the heap layout.\n\n**Crash path**\n- The abort is \"double free or corruption (!prev)\" on 0x098dc8b8.\n- It happens inside `WelsFree`, called from `FreePicture` at `pic_queue.cpp:162`.\n- That `FreePicture` call comes from `DestroyPicBuff`, called by `WelsRequestMem` during `SyncPictureResolutionExt`, which is a resolution change on a new sequence.\n- The block being freed is `pPic->pMv[0]`. It is the first of the picture's per-picture MV and ref-index buffers.\n\n**Evidence of the overrun**\n- The picture is 16\u00d748 pixels, which is 1\u00d73 = 3 macroblocks. Its buffers were allocated to match.\n  - `pMv[0]` and `pMv[1]` are 0xe0-byte chunks, which is 3 MBs \u00d7 64 bytes plus alignment padding.\n  - `pRefIndex[0]` and `pRefIndex[1]` are 0x50-byte chunks, which is 3 MBs \u00d7 16 bytes plus padding.\n- The same `SPicture` has `iMbNum = 4`, which doesn't match its 16\u00d748 size. At 4 MBs, `pMv` needs 256 bytes against about 216 usable.\n- The size field of the chunk right after `pMv[0]`, at 0x98dc994, reads 0 where it should be 0xe1. The neighbouring chunks all have 0xe1 there.\n- That zeroed field makes glibc think the previous chunk is free. That is exactly the `!prev` abort.\n- `pMbCorrectlyDecodedFlag`, `pNzc` and `pMbType` are already NULL, so those were freed earlier.\n\nCode that sizes loops or memsets by `iMbNum` (4) instead of the allocated 3 MBs would write about 40 bytes past the end of `pMv[0]`.\n\nRoot cause: A `SPicture` has `iMbNum` = 4 while its width and height (16\u00d748) give 3 MBs, and its `pMv` and `pRefIndex` buffers were sized for 3. Code that writes these buffers using the inconsistent `iMbNum` overruns `pMv[0]` and zeroes the next chunk's size field. The crash is the later `free` of that block in `FreePicture`.\n\nFix here: Make `iMbNum` always agree with the allocation in `AllocPicture` and `WelsRequestMem`/`SyncPictureResolutionExt` (`decoder.cpp`, around lines 515 and 954). Derive both from the same validated width\u00d7height, or reject the SPS or resolution change if they disagree. Also bounds-check writes to `pMv` and `pRefIndex` against the allocated MB count. The exact line that sets `iMbNum` to 4 still needs confirming in source.",
+ "error": null
+}

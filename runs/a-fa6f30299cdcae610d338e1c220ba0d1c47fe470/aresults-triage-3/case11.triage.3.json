@@ -1,0 +1,83 @@
+{
+ "case": "case11",
+ "arm": "triage",
+ "rep": "3",
+ "seconds": 67.8,
+ "tool_calls": 18,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 6",
+  "info locals",
+  "frame 5",
+  "x/12i $pc-30",
+  "x/60gx 0x555da7464440",
+  "x/6gx 0x555da7464450-0x10",
+  "info symbol 0x555d6f806c50",
+  "ptype struct pdf_processor",
+  "x/40gx 0x555da7464440-0x140",
+  "info symbol 0x7f5ec4ebb230",
+  "x/8gx 0x555da7464c40",
+  "print sizeof(pdf_run_processor)",
+  "print *(pdf_run_processor*)0x555da7464460",
+  "x/12gx 0x555da7464c58",
+  "print &((pdf_run_processor*)0)->nest_mark",
+  "find /g 0x555da7464c58, 0x555da7465c58, 0x0000000000000000"
+ ],
+ "turns": 19,
+ "cost_usd": 0.20350649999999998,
+ "usage": {
+  "input_tokens": 24,
+  "cache_creation_input_tokens": 26013,
+  "cache_read_input_tokens": 207965,
+  "output_tokens": 7861,
+  "output_tokens_details": {
+   "thinking_tokens": 5097
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 26013,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1613,
+    "cache_read_input_tokens": 31021,
+    "cache_creation_input_tokens": 4160,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 4160
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption in `pdf_run_processor`, and I think the overrun is in its fixed `nest_mark[256]` array. I couldn't confirm that from source, which isn't in the core, so that part is an inference.\n\n**What the core shows**\n- The process aborted with glibc's \"free(): invalid next size (normal)\". It happened in `fz_free` (memory.c:173), called from `pdf_run_page_contents_with_usage_imp` (pdf-run.c:215).\n- The block being freed is the page's `pdf_run_processor` at 0x555da7464460. It is 2040 bytes, and `nest_mark[256]` (1024 bytes) is its last member, at offsets 0x3f8 to 0x7f8.\n- The processor's own fields look intact: refs=0, closed=1, and all callbacks point to valid `pdf_run_*` functions. The damage is in the malloc metadata around it. The size word just before the block holds a libc pointer, 0x7f5ec4ebb230. Everything after the struct's end at 0x555da7464c58 is `0xffffffffffffffff`. That is the next chunk's header and size, so glibc rejects it.\n- The -1 fill runs roughly 1 KB past the end of the struct, which is about another 256 ints. `nest_mark` is filled with -1 when no layer is open, so these look like `nest_mark[nest_depth] = -1` stores made with `nest_depth` above 255.\n- At crash time `nest_depth` is back to 0. That fits a deeply nested sequence of marked-content or layer operators from the fuzzed PDF that was later unwound.\n\n**What I couldn't confirm**\n- The pointer in the size word, and the block sitting 0x10 past where malloc's chunk begins, don't match a simple tail overflow. I didn't work out why. The overrun at the end of the struct is still the best explanation, but I haven't pinned down the exact store.\n\nRoot cause: `pdf_run_processor` has a fixed `nest_mark[256]` array. Its depth counter (`nest_depth`) appears to be incremented without a bound check, probably in the marked-content/layer handlers `pdf_run_BDC`/`pdf_run_BMC`/`pdf_run_EMC`. A deeply nested PDF writes -1 values past the end of the 2040-byte struct. That overwrites the heap chunk headers, and `fz_free` of the processor then aborts.\n\nFix here: in `source/pdf/pdf-run.c`, add a bounds check on `nest_depth` against the size of `nest_mark` (256) wherever it is incremented or indexed. Throw a `FZ_ERROR_SYNTAX` error, or ignore the extra nesting, when the limit is reached. Also guard the matching decrement so it can't go below 0.",
+ "error": null
+}

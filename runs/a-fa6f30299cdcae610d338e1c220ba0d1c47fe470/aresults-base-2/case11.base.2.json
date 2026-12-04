@@ -1,0 +1,85 @@
+{
+ "case": "case11",
+ "arm": "base",
+ "rep": "2",
+ "seconds": 69.6,
+ "tool_calls": 20,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case11/sysroot",
+  "core-file /tmp/acases/case11/core",
+  "frame 6",
+  "list 170,236",
+  "x/s *(char**)($rsp+0)",
+  "x/24gx 0x555da7464440",
+  "info frame",
+  "frame 5",
+  "x/14i 0x0000555d6f7d63cd-50",
+  "info symbol 0x555d6f806c50",
+  "info symbol 0x00007f5ec4ebb230",
+  "x/40i pdf_drop_processor",
+  "info proc mappings",
+  "x/20i 0x555d6f787ad9",
+  "x/6gx 0x555da7464450-0x7f8",
+  "x/8gx 0x555da7464450-0x7f8+0x7f0"
+ ],
+ "turns": 21,
+ "cost_usd": 0.19804960000000002,
+ "usage": {
+  "input_tokens": 26,
+  "cache_creation_input_tokens": 24853,
+  "cache_read_input_tokens": 227456,
+  "output_tokens": 7584,
+  "output_tokens_details": {
+   "thinking_tokens": 4507
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 24853,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1885,
+    "cache_read_input_tokens": 32216,
+    "cache_creation_input_tokens": 1804,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 1804
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The program aborted inside glibc's `free()` because the heap chunk header in front of a `pdf_processor` was overwritten. I found where it crashed, but I could not identify the line that did the overwriting. The mupdf source isn't on this machine, so I worked from the core and the disassembly.\n\n**Crash path**\n- `abort()` was called from glibc's `free()` through `fz_free` (`source/fitz/memory.c:173`), which `pdf_drop_processor` called.\n- That call came from `pdf_run_page_contents_with_usage_imp` (`source/pdf/pdf-run.c:215`) as it cleaned up after rendering page 0.\n- The path from the fuzzer was `LLVMFuzzerTestOneInput` (`pdf_fuzzer.cc:146`), then `fz_new_pixmap_from_page_number_with_separations`, `fz_run_page` and `pdf_run_page_contents_with_usage`.\n\n**The corruption**\n- The pointer being freed is `proc` = `0x555da7464460`, the run processor. Its contents look intact: refs is 0, closed is 1, and the first function pointer is `pdf_close_run_processor`. This looks like a normal first drop, not a double free.\n- The malloc size field just before it, at `0x555da7464458`, holds `0x7f5ec4ebb230`. That is a libc pointer, not a chunk size, so glibc rejected the free.\n- The words before it are `0x810` and `0x7f8`.\n- The chunk before it is a pointer array that starts at `0x555da7463c58`. Its entries are `0x30` apart (`\u20263b70`, `\u20263ba0`, `\u20263bd0` and so on), and its length is about `0x7f8` bytes.\n- So the array's data runs past the end of its allocation and into the next chunk's header, which is `proc`'s. This is a heap buffer overflow with a write past the end of that array. The overflow happened earlier, and the crash only showed up when `proc` was freed.\n\n**Which code is likely at fault**\nI suspect the array is part of the content-stream interpreter's state, in `pdf-run.c` or `pdf-op-run.c`. A fixed-size stack or array there (my guess is the graphics-state stack) is probably indexed or grown without a bounds check. I haven't confirmed which array it is. The crashing input is probably a page with deeply nested or unbalanced operators.\n\nRoot cause: A heap buffer overflow in the PDF content-stream processing code. It writes past the end of an array of about `0x7f8` bytes, which overwrites the malloc chunk header of the `pdf_processor` allocated right after it. `fz_free` then aborts on that processor at `pdf-run.c:215`.\n\nFix here: Add a bounds check or grow-on-demand logic where the content-stream interpreter (`pdf-op-run.c`, called from `pdf_run_page_contents_with_usage_imp`) pushes onto its array or stack. To find the exact line, rebuild with ASan and re-run the crashing input. It will report the first bad write directly.",
+ "error": null
+}

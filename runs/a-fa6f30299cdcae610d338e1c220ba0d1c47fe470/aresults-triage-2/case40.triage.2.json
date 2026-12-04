@@ -1,0 +1,99 @@
+{
+ "case": "case40",
+ "arm": "triage",
+ "rep": "2",
+ "seconds": 48.9,
+ "tool_calls": 26,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 8",
+  "list cmscgats.c:2395,2445",
+  "list cmscgats.c:1085,1115",
+  "frame 7",
+  "info locals",
+  "x/30i $pc-70",
+  "x/4gx 0x3d906e40",
+  "x/12gx 0x3d906e40-0x20",
+  "frame 5",
+  "x/8gx 0x3d90b170",
+  "info registers rdi rsi rbx r14 r15",
+  "x/4gx 0x3d910180",
+  "x/12gx 0x3d90b120",
+  "x/4gx 0x3d906e70",
+  "find /b 0x3d906e80, 0x3d90b180, 0x61",
+  "x/4gx 0x3d907e40",
+  "x/4gx 0x3d90a0d0",
+  "x/12gx 0x3d910150",
+  "x/6gx 0x3d911250",
+  "ptype/o struct _cms_it8_struct",
+  "x/12gx 0x3d90b180+0x4fe0",
+  "x/24gx 0x7f7713873010",
+  "p *((cmsIT8*)0x7f7713873010)->Tab@1",
+  "x/12gx 0x3d90b180"
+ ],
+ "turns": 27,
+ "cost_usd": 0.1476399,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 16629,
+  "cache_read_input_tokens": 240179,
+  "output_tokens": 5705,
+  "output_tokens_details": {
+   "thinking_tokens": 2253
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 16629,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1307,
+    "cache_read_input_tokens": 25045,
+    "cache_creation_input_tokens": 750,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 750
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is heap corruption, caused by an integer overflow in the allocation size for the IT8 `DataFormat` array. I couldn't read the lcms source, which isn't on this machine, so the allocation path below is inferred from the core and the disassembly.\n\n- **Where it aborted:** glibc aborted with `double free or corruption (!prev)` inside `cmsIT8Free` (`cmscgats.c:1110`), called from `cmsIT8LoadFromMem` (`cmscgats.c:2439`). `cmsIT8Free` is only where the damage was noticed.\n- **Which block:** the block being freed is a 0x5010-byte chunk from lcms's own pooled allocator. The chunk after it should have a valid header, but it holds a run of pointers instead: `0x3d911258`, `0x3d911260`, and so on in 8-byte steps. glibc reads that as a corrupt size field with the \"previous in use\" bit clear, hence the `!prev` message.\n- **What wrote past the end:** the table has `nSamples = 1073741823` (0x3fffffff). That value is the fuzzer's `NUMBER_OF_FIELDS`. `Tab[0].DataFormat` is at 0x3d90fe50, about 0x330 bytes before the block ends at 0x3d910180, so it is a tiny allocation. A pointer array of `(nSamples+1)*sizeof(char*)` bytes is 0x2_0000_0000, which wraps to 0 in a 32-bit size. The allocator then returns a tiny region, and the loop that fills `DataFormat[i]` keeps writing pointers well past it, over the next chunk's header.\n\nThe wrap-around is my inference from these numbers, not something I saw in code.\n\nRoot cause: `NUMBER_OF_FIELDS` is stored in `nSamples` without a range check, so the `(nSamples+1)*sizeof(char*)` allocation for `DataFormat` wraps its 32-bit size. The undersized array is then written out of bounds, past the end of the pool block, and corrupts the heap.\n\nFix here: in `cmscgats.c`, validate `nSamples` (and `nPatches`) against a sane maximum before `AllocateDataFormat`/`AllocateDataSet` and `SetDataFormat`. Also compute allocation sizes in `size_t`, or reject sizes that overflow, in `AllocChunk`/`AllocBigBlock`.",
+ "error": null
+}

@@ -1,0 +1,67 @@
+{
+ "case": "case34",
+ "arm": "triage",
+ "rep": "1",
+ "seconds": 28.5,
+ "tool_calls": 10,
+ "tools": [
+  "ToolSearch",
+  "open_core_dump",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command",
+  "run_gdb_command"
+ ],
+ "commands": [
+  "frame 1",
+  "info locals",
+  "x/12i 0x4c26f0",
+  "p *stream",
+  "x/14i 0x4c2716+0x14",
+  "x/8i 0x4c2738-30",
+  "p/x $r14",
+  "p stream->req.write_req"
+ ],
+ "turns": 11,
+ "cost_usd": 0.0827164,
+ "usage": {
+  "input_tokens": 16,
+  "cache_creation_input_tokens": 12128,
+  "cache_read_input_tokens": 110824,
+  "output_tokens": 2309,
+  "output_tokens_details": {
+   "thinking_tokens": 447
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 12128,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1114,
+    "cache_read_input_tokens": 20899,
+    "cache_creation_input_tokens": 394,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 394
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a call through a NULL function pointer. It is not a dlclose problem, so the triage's \"library unloaded\" explanation doesn't apply here. All the code involved is in the statically linked fuzzer binary.\n\n- **Where it crashes:** `handle_data_frame` (connection.c:636) runs `call [r14+0x360]`, and `r14` is the stream (0x2850fbf0). That call is the streamed request-body callback, called with the arguments (`write_req.ctx`, the payload, `is_end_stream`). The disassembly matches this.\n- **The pointer is NULL:** the stream's `_write_req_chunk` is `{cb = 0x0, priv = 0x2850fd08}`, so the call jumps to address 0.\n- **Stream state:** it is in `RECV_BODY` with `request_blocked_by_server = 1` and `_conn_stream_in_progress = 1`. It is a POST to `/proxy/` that was rewritten from `/reproxy-test/`. `num_reprocessed = 1`, `_generator = 0` and `_req_body.streamed_body_size = 4`. It was waiting for body data.\n- **Why the pointer is NULL:** the h2 code takes \"the request is streaming its body\" to mean `req.write_req.cb` is set. Here it isn't. The request was reprocessed and handed to a handler that never set a body-receive callback (or the callback was reset). A DATA frame then arrived on the stream, and `handle_data_frame` called the callback without checking it.\n\nI couldn't see the source (`/src/h2o` is missing), so I read this from the disassembly and the struct fields. I did not trace which handler path cleared or skipped setting the callback.\n\nRoot cause: In `handle_data_frame` (lib/http2/connection.c:636), the HTTP/2 DATA-frame path calls the stream's request-body callback (`stream->req._write_req_chunk.cb`, i.e. `write_req.cb`) without checking it. For a stream in `RECV_BODY` whose request was reprocessed (`num_reprocessed=1`, rewritten to `/proxy/`), the handler never installed that callback, so the call jumps to address 0.\n\nFix here: In `handle_data_frame` (connection.c:~636), check that `stream->req.write_req.cb` is non-NULL before calling it. If it is NULL, buffer the data or reset the stream, e.g. with a stream error. Also make the reprocess/delegate path (`h2o_reprocess_request` and the proxy handler's `on_req`) set up or keep the body-streaming callback consistently. Alternatively, don't leave `request_blocked_by_server` set when no callback exists.",
+ "error": null
+}

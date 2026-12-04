@@ -1,0 +1,91 @@
+{
+ "case": "case40",
+ "arm": "base",
+ "rep": "1",
+ "seconds": 56.9,
+ "tool_calls": 23,
+ "tools": [
+  "ToolSearch",
+  "gdb_start",
+  "gdb_command",
+  "gdb_load_core",
+  "gdb_command",
+  "gdb_backtrace",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command",
+  "gdb_command"
+ ],
+ "commands": [
+  "set sysroot /tmp/acases/case40/sysroot",
+  "core-file /tmp/acases/case40/core",
+  "frame 7",
+  "list cmscgats.c:1085,1115",
+  "list cmscgats.c:2395,2445",
+  "print *hIT8",
+  "info frame",
+  "x/8gx 0x3d90b170",
+  "x/s *(char**)0x7f7713a6a... ",
+  "info symbol 0x00007f771395d3ee",
+  "x/30i 0x4b6300",
+  "x/12i 0x4be890",
+  "info registers rbx r14 r15",
+  "x/s 0x7f7713a6a000",
+  "x/4gx 0x3d906e40",
+  "x/4gx 0x3d910170",
+  "x/6gx 0x3d906e30",
+  "x/12gx 0x7f7713873010+0x423c0",
+  "x/20i 0x4b60d0"
+ ],
+ "turns": 24,
+ "cost_usd": 0.1558159,
+ "usage": {
+  "input_tokens": 28,
+  "cache_creation_input_tokens": 18236,
+  "cache_read_input_tokens": 233059,
+  "output_tokens": 5951,
+  "output_tokens_details": {
+   "thinking_tokens": 2840
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 18236,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2191,
+    "cache_read_input_tokens": 25302,
+    "cache_creation_input_tokens": 2101,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 2101
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "answer": "The crash is a heap buffer overflow in lcms's `cmscgats.c`. It first shows up as a `free()` abort in `cmsIT8Free`. I couldn't see the source, so I haven't confirmed the exact function that does the overflowing write.\n\n**What the core shows**\n- The program aborted with SIGABRT inside glibc `free()`. The call chain is `cmsIT8LoadFromMem` \u2192 `cmsIT8Free` (`cmscgats.c:1110`) \u2192 `_cmsFree` \u2192 `_cmsFreeDefaultFn` (`cmserr.c:121`) \u2192 `free`.\n- The input was 4244 bytes. `cmsIT8LoadFromMem` was cleaning up (probably after a parse error) when the abort happened.\n- The cleanup loop walks the IT8 object's list of owned memory blocks. It was freeing the block at `0x3d90b180`. This is an allocator chunk of about 20 KB (heap size field `0x5011`), and it is the only node on that list.\n- The next heap chunk's header, at `0x3d910178`, has been overwritten. Its size field now holds `0x3d911260`, and the neighbouring words are `0x3d911248`, `0x3d911250` and `0x3d911258`.\n- Those values are consecutive pointers into a later allocator block, so they look like a pointer array (probably the table's `Data` cells) written past the end of the 20 KB block. glibc then rejects the corrupted neighbour chunk when freeing, which is the abort.\n\n**What this implies**\n- A write of one pointer per cell ran off the end of an `AllocChunk` sub-allocation. The size check and the amount actually written don't agree.\n- The suspects are the table-allocation and `SetData` code paths. These are `AllocateDataSet`, `AllocChunk`, and the `nSamples`/`nPatches` handling that the input file controls.\n- I couldn't check the table dimensions in the core.\n\nRoot cause: A crafted IT8 input makes lcms write a pointer array past the end of its 20 KB `AllocChunk` block, which overwrites the next heap chunk's header. `free()` in `cmsIT8Free` then aborts on that corrupted heap.\n\nFix here: In `cmscgats.c`, validate `AllocChunk` and the table data-set allocation (`AllocateDataSet`, `SetData`). Bounds-check `nSamples` and `nPatches` against the allocated size, and make sure `AllocChunk` always allocates a block at least as large as the request, before the `Data` array is filled. Reject the file with a parse error if the dimensions are inconsistent.",
+ "error": null
+}
