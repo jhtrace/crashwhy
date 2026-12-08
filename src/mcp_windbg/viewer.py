@@ -90,12 +90,58 @@ class Backend:
     def command(self, text: str) -> str:
         raise NotImplementedError
 
+    def registers(self, thread: str, frame: int) -> List[str]:
+        raise NotImplementedError
+
+    def disassembly(self, thread: str, frame: int) -> Dict[str, Any]:
+        """{"lines": [...], "current": index of the frame's instruction or None, "note": ...}"""
+        raise NotImplementedError
+
+    # Ready-made reports: {"id", "title", "about", "run": [debugger commands]}.
+    REPORTS: List[Dict[str, Any]] = []
+
+    def reports(self) -> List[Dict[str, str]]:
+        return [{k: r[k] for k in ("id", "title", "about")} for r in self.REPORTS]
+
+    def report(self, rid: str) -> str:
+        r = next((r for r in self.REPORTS if r["id"] == rid), None)
+        if r is None:
+            raise ValueError(f"no report {rid!r} for a {self.platform} dump")
+        parts = [self.summary()] if rid == "analyze" else []
+        for cmd in r["run"]:
+            out = self.command(cmd)
+            parts.append(out if "\n" in cmd else f"> {cmd}\n{out}")
+        return "\n\n".join(p for p in parts if p)
+
+    def summary(self) -> str:
+        """The triage's own reading, ahead of the debugger's automatic analysis."""
+        try:
+            model = self.crash_map()
+        except Exception as e:  # the debugger's analysis still runs
+            return f"(the triage failed: {e})"
+        clean = lambda t: re.sub(r"\*\*|`", "", t)  # noqa: E731
+        lines = [f"Triage: {model.get('title', '')}"]
+        for st in model.get("steps", [])[:12]:
+            lines.append(f"  [{st.get('evidence', '')}] {clean(st.get('text', ''))}")
+        if not model.get("steps"):
+            lines += ["  " + clean(f) for f in model.get("findings", [])[:4]]
+        return "\n".join(lines)
+
+    def console(self, text: str) -> Dict[str, Any]:
+        """A console line: the debugger's own command, or a WinDbg one read for this debugger."""
+        return {"output": self.command(text)}
+
     def close(self) -> None:
         pass
 
     def info(self) -> Dict[str, Any]:
+        from .viewer_commands import HELP
+        native = {"cdb": "Any cdb command, as in WinDbg.", "kd": "Any kd command, as in WinDbg.",
+                  "gdb": "gdb commands work as typed.", "drgn": "drgn Python works as typed (prog, dmesg(), "
+                  "and every drgn helper are loaded)."}[self.kind]
         return {"dump": self.dump, "kind": self.kind, "platform": self.platform,
-                "console": {"cdb": "cdb", "kd": "kd", "gdb": "gdb", "drgn": "drgn (Python)"}[self.kind]}
+                "console": {"cdb": "cdb", "kd": "kd", "gdb": "gdb", "drgn": "drgn (Python)"}[self.kind],
+                "console_help": native if self.kind in ("cdb", "kd") else HELP + "\n" + native}
 
     def source(self, path: str, line: int, around: int = 12) -> Dict[str, Any]:
         found = crash_map._Builder.resolve(_SourceFinder(self.source_dirs), path) if path else None
@@ -142,6 +188,45 @@ def _clean_windows(lines: Sequence[str]) -> List[str]:
     return out
 
 
+_CDB_REPORTS = [
+    {"id": "analyze", "title": "Automatic analysis", "about": "The triage, then the debugger's !analyze -v.",
+     "run": ["!analyze -v"]},
+    {"id": "exception", "title": "Exception and its context", "about": "The exception record, the registers "
+     "and stack at the exception (.exr, .ecxr).", "run": [".exr -1", ".ecxr; r; kn 40"]},
+    {"id": "stacks", "title": "Every thread's stack", "about": "Duplicates merged (!uniqstack).",
+     "run": ["!uniqstack"]},
+    {"id": "locks", "title": "Locks", "about": "Critical sections that are held, and who waits (!locks).",
+     "run": ["!locks"]},
+    {"id": "heap", "title": "Heaps", "about": "Each heap's size and state (!heap -s).", "run": ["!heap -s"]},
+    {"id": "runaway", "title": "CPU time per thread", "about": "Which threads used the most time (!runaway).",
+     "run": ["!runaway 7"]},
+    {"id": "handles", "title": "Handles", "about": "Open handles by type, when the dump saved them (!handle).",
+     "run": ["!handle 0 0"]},
+    {"id": "peb", "title": "Process environment", "about": "Command line, environment, loaded modules (!peb).",
+     "run": ["!peb"]},
+    {"id": "target", "title": "Dump and system", "about": "Windows version, uptime, when the dump was written.",
+     "run": ["vertarget", ".time"]},
+]
+
+_KD_REPORTS = [
+    {"id": "analyze", "title": "Automatic analysis", "about": "The triage, then the debugger's !analyze -v.",
+     "run": ["!analyze -v"]},
+    {"id": "bugcheck", "title": "Bug check", "about": "The stop code and its four parameters (.bugcheck).",
+     "run": [".bugcheck"]},
+    {"id": "running", "title": "What each CPU was running", "about": "The thread on every processor, with "
+     "its stack (!running -it).", "run": ["!running -it"]},
+    {"id": "processes", "title": "Processes", "about": "Every process in the dump (!process 0 0).",
+     "run": ["!process 0 0"]},
+    {"id": "locks", "title": "Locks", "about": "Executive resources that are held, and who waits (!locks).",
+     "run": ["!locks"]},
+    {"id": "vm", "title": "Memory use", "about": "Physical memory, commit, pools (!vm).", "run": ["!vm 1"]},
+    {"id": "stacks", "title": "Every thread's stack", "about": "One line per kernel thread (!stacks 2). Slow on "
+     "a large dump.", "run": ["!stacks 2"]},
+    {"id": "target", "title": "Dump and system", "about": "Windows version, uptime, when the dump was written.",
+     "run": ["vertarget"]},
+]
+
+
 class WindowsBackend(Backend):
     """cdb (user-mode) or kd (kernel) over a Windows dump."""
 
@@ -158,6 +243,7 @@ class WindowsBackend(Backend):
             self.session = CDBSession(dump_path=dump, symbols_path=symbols, timeout=600)
         self._picture: Optional[Dict[str, Any]] = None
         self._lines_on = False
+        self.REPORTS = _KD_REPORTS if kernel else _CDB_REPORTS
 
     def run(self, command: str, timeout: int = 600) -> List[str]:
         with self.lock:
@@ -218,9 +304,35 @@ class WindowsBackend(Backend):
                  "user": "!" in f.name and f.name.split("!", 1)[0].lower() in yours} for f in frames]
 
     def variables(self, thread, frame):
-        switch = (".cxr; " if thread == "fault" else f".thread /p /r {_addr(thread):x}; ") if self.kernel \
-            else f"~{int(thread)}s; "
-        return tt.parse_variables(self.run(f"{switch}.frame 0n{int(frame)}; dv /t /v"))
+        return tt.parse_variables(self.run(f"{self._switch(thread)}.frame 0n{int(frame)}; dv /t /v"))
+
+    def _switch(self, thread: str) -> str:
+        if self.kernel:
+            return ".cxr; " if thread == "fault" else f".thread /p /r {_addr(thread):x}; "
+        return f"~{int(thread)}s; "
+
+    def registers(self, thread, frame):
+        lines = self.run(f"{self._switch(thread)}.frame /r 0n{int(frame)}")
+        # .frame prints the frame line first, then the registers as WinDbg's `r` does.
+        return [line for line in lines if re.match(r"^\s*[a-z][a-z0-9]{0,4}=[0-9a-f]", line)]
+
+    def disassembly(self, thread, frame):
+        lines = self.run(f"{self._switch(thread)}.frame 0n{int(frame)}; ? @$scopeip; "
+                         f"ub @$scopeip L10; u @$scopeip L10")
+        ip = None
+        out: List[str] = []
+        for line in lines:
+            m = re.match(r"^Evaluate expression: \S+ = ([0-9a-f`]+)", line)
+            if m:
+                ip = m.group(1).replace("`", "").lstrip("0")
+                continue
+            if re.match(r"^[0-9a-f`]{8,17} [0-9a-f]+\s", line) or re.match(r"^\S+!\S+(\+0x[0-9a-f]+)?:$", line) \
+                    or re.match(r"^\S+ \[.*@ \d+\]:$", line):
+                out.append(line)
+        current = next((i for i, line in enumerate(out)
+                        if ip and line.split(" ", 1)[0].replace("`", "").lstrip("0") == ip), None)
+        return {"lines": out, "current": current,
+                "note": "" if int(frame) == 0 else "Highlighted: where the call returns to. The call is the line above."}
 
     def memory(self, address, length):
         from .code_refs import _db_bytes
@@ -268,9 +380,88 @@ class GdbBackend(Backend):
         from .gdb_session import GDBSession
         self.session = GDBSession(dump, executable=executable, solib_search_path=symbols, timeout=600)
 
+    REPORTS = [
+        {"id": "analyze", "title": "Automatic analysis", "about": "The triage, then the signal, the faulting "
+         "instruction and the stack.", "run": ["p $_siginfo", "x/i $pc", "bt 30"]},
+        {"id": "stacks", "title": "Every thread's stack", "about": "thread apply all bt.",
+         "run": ["thread apply all bt"]},
+        {"id": "registers", "title": "Registers", "about": "Of the thread that stopped.", "run": ["info registers"]},
+        {"id": "mappings", "title": "Memory map", "about": "Every mapping the core describes, with its file.",
+         "run": ["info proc mappings"]},
+        {"id": "libraries", "title": "Shared libraries", "about": "Where each loaded, and whether its symbols "
+         "were found.", "run": ["info sharedlibrary"]},
+        {"id": "target", "title": "Process", "about": "The program, its command line and auxiliary vector.",
+         "run": ["info proc", "info auxv"]},
+    ]
+
     def run(self, command, timeout=600):
         with self.lock:
+            if not getattr(self, "_flavor", False):
+                # WinDbg shows Intel syntax; so do we.
+                self.session.send_command("set disassembly-flavor intel", timeout)
+                self._flavor = True
+                # The thread the core stopped on, before any view switches away from it.
+                now = " ".join(self.session.send_command("thread", timeout))
+                m = re.search(r"Current thread is (\d+)", now)
+                self._stopped = m.group(1) if m else "1"
             return self.session.send_command(command, timeout)
+
+    def report(self, rid):
+        with self.lock:
+            self.run("frame 0")  # sets up _stopped on first use
+            self.run(f"thread {self._stopped}")
+            self.run("frame 0")
+            return super().report(rid)
+
+    def _select(self, thread, frame):
+        self.run(f"thread {int(thread)}")
+        self.run(f"frame {int(frame)}")
+
+    def registers(self, thread, frame):
+        with self.lock:
+            self._select(thread, frame)
+            return [line for line in self.run("info registers") if line.strip()]
+
+    def disassembly(self, thread, frame):
+        with self.lock:
+            self._select(thread, frame)
+            lines = [line for line in self.run("disassemble") if line.strip()]
+            if not any(line.startswith("=>") for line in lines):
+                lines = [line for line in self.run("x/16i $pc") if line.strip()]
+        lines = [line for line in lines if not line.startswith(("Dump of assembler", "End of assembler"))]
+        current = next((i for i, line in enumerate(lines) if line.startswith("=>")), None)
+        if current is not None and len(lines) > 40:  # a window around the instruction, not a whole function
+            lo = max(0, current - 16)
+            lines, current = lines[lo:current + 16], current - lo
+        return {"lines": lines, "current": current,
+                "note": "" if int(frame) == 0 else "Highlighted: where the call returns to. The call is the line above."}
+
+    def console(self, text):
+        from . import viewer_commands as vc
+        req = vc.parse(text)
+        if req is None:
+            if re.match(r"^\s*(!|shell\b|pipe\b|\|)", text):
+                return {"output": "No WinDbg command by that name is known here, and gdb would run it as a "
+                                  "shell command, so it was not run."}
+            return {"output": self.command(text)}
+        if req.verb == "live_only":
+            return {"output": vc.LIVE_ONLY}
+        if req.verb == "report":
+            try:
+                return {"output": self.report(req.text), "ran": f"report: {req.text}"}
+            except ValueError:
+                return {"output": f"A Linux core has nothing like {text.split()[0]}. Reports here: " +
+                                  ", ".join(r["id"] for r in self.REPORTS)}
+        if req.verb == "address":
+            target = req.address
+            if not _HEX.match(target):  # $rsp, a symbol: let gdb work out the value
+                m = re.search(r"= (0x[0-9a-f]+)", " ".join(self.command(f"p/x (unsigned long)({target})").split()))
+                if not m:
+                    return {"output": f"Could not read {target} as an address."}
+                target = m.group(1)
+            return {"output": "\n".join(self.describe(_addr(target))), "ran": f"what {target} is"}
+        cmds = vc.to_gdb(req)
+        return {"output": "\n".join(self.command(c) for c in cmds), "ran": "; ".join(cmds)}
 
     def crash_map(self):
         if self._map is None:
@@ -548,6 +739,224 @@ class DrgnBackend(Backend):
         with self.lock:
             return self.session.run(text)
 
+    REPORTS = [
+        {"id": "analyze", "title": "Automatic analysis", "about": "The triage, then the end of the kernel log "
+         "and the stack of the task that panicked.",
+         "run": ["print(dmesg(60))", "print(prog.crashed_thread().stack_trace())"]},
+        {"id": "log", "title": "Kernel log", "about": "dmesg, the last 400 lines.", "run": ["print(dmesg(400))"]},
+        {"id": "running", "title": "What each CPU was running", "about": "The task on every processor.",
+         "run": ["for c in for_each_online_cpu(prog):\n    t = cpu_curr(prog, c)\n"
+                 "    print(f'CPU {c}: {t.comm.string_().decode()} (pid {t.pid.value_()})')"]},
+        {"id": "blocked", "title": "Blocked tasks", "about": "Tasks in uninterruptible sleep (D), with their "
+         "stacks: where hangs show.",
+         "run": ["for t in for_each_task(prog):\n    if task_state_to_char(t) == 'D':\n"
+                 "        print(f'{t.comm.string_().decode()} (pid {t.pid.value_()})')\n"
+                 "        print(prog.stack_trace(t))\n        print()"]},
+        {"id": "processes", "title": "Processes", "about": "Every task: pid, state, name.",
+         "run": ["for t in for_each_task(prog):\n"
+                 "    print(f'{t.pid.value_():>7}  {task_state_to_char(t)}  {t.comm.string_().decode()}')"]},
+        {"id": "target", "title": "Kernel", "about": "Release and machine (uname).",
+         "run": ["u = prog['init_uts_ns'].name\n"
+                 "print(u.sysname.string_().decode(), u.release.string_().decode(), u.version.string_().decode(),"
+                 " u.machine.string_().decode())"]},
+    ]
+
+    def _frame_of(self, thread, frame):
+        return self.prog.stack_trace(int(thread))[int(frame)]
+
+    def registers(self, thread, frame):
+        with self.lock:
+            regs = self._frame_of(thread, frame).registers()
+        return [f"{name:<8} 0x{value:016x}" for name, value in regs.items()]
+
+    def _objdump(self, start: int, data: bytes) -> List[str]:
+        import shutil
+        import subprocess
+        import tempfile
+        tool = shutil.which("objdump")
+        if not tool:
+            return ["Disassembly needs objdump (binutils) on this machine."]
+        arch = str(self.prog.platform.arch).rsplit(".", 1)[-1]
+        machine = {"X86_64": ["-m", "i386:x86-64", "-M", "intel"], "I386": ["-m", "i386", "-M", "intel"],
+                   "AARCH64": ["-m", "aarch64"], "PPC64": ["-m", "powerpc:common64"],
+                   "S390X": ["-m", "s390:64-bit"], "RISCV64": ["-m", "riscv:rv64"]}.get(arch)
+        if not machine:
+            return [f"No disassembler set up for {arch}."]
+        with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as f:
+            f.write(data)
+            name = f.name
+        try:
+            out = subprocess.run([tool, "-D", "-b", "binary", *machine, f"--adjust-vma=0x{start:x}", name],
+                                 capture_output=True, text=True, timeout=60).stdout
+        finally:
+            os.unlink(name)
+        return [line.rstrip() for line in out.splitlines() if re.match(r"^\s*[0-9a-f]+:\t", line)]
+
+    def _disassemble(self, pc: int, before: int = 16, after: int = 16):
+        """Instructions around pc, read from the dump's memory and decoded from the function's start."""
+        start = pc
+        title = f"0x{pc:x}"
+        try:
+            sym = self.prog.symbol(pc)
+            start = sym.address if pc - sym.address < 65536 else pc
+            title = f"{sym.name}+0x{pc - sym.address:x}"
+        except LookupError:
+            pass
+        data = bytearray()
+        pos = start
+        while pos < pc + 128:
+            chunk = min(pc + 128 - pos, 4096 - (pos % 4096))
+            try:
+                data += self.prog.read(pos, chunk)
+            except Exception:
+                break
+            pos += chunk
+        lines = self._objdump(start, bytes(data)) if data else ["The dump has no bytes at this address."]
+        current = next((i for i, line in enumerate(lines) if re.match(rf"^\s*{pc:x}:", line)), None)
+        if current is not None:
+            lo = max(0, current - before)
+            lines, current = lines[lo:current + after], current - lo
+        return [f"{title}:"] + lines, (current + 1 if current is not None else None)
+
+    def disassembly(self, thread, frame):
+        with self.lock:
+            f = self._frame_of(thread, frame)
+            lines, current = self._disassemble(f.pc)
+        return {"lines": lines, "current": current,
+                "note": "" if int(frame) == 0 or f.interrupted else
+                "Highlighted: where the call returns to. The call is the line above."}
+
+    # -- WinDbg commands in the console, answered with drgn --
+    _pid: Optional[int] = None
+    _frame_n = 0
+
+    def _current(self) -> int:
+        if self._pid is None:
+            self._pid = int(self.prog.crashed_thread().tid)
+        return self._pid
+
+    def _value(self, expr: str) -> int:
+        expr = expr.strip()
+        if re.match(r"^\$(pc|rip|ip)$", expr):
+            return int(self._frame_of(self._current(), self._frame_n).pc)
+        m = re.match(r"^\$(\w+)$", expr)
+        if m:
+            return int(self._frame_of(self._current(), self._frame_n).register(m.group(1)))
+        if re.match(r"^0x[0-9a-fA-F]+$", expr):
+            return int(expr, 16)
+        return int(self.prog.symbol(expr).address)
+
+    def _expr(self, text: str):
+        """A C-like expression (`init_task.comm`, `p->next`) as a drgn Object."""
+        py = re.sub(r"^([A-Za-z_]\w*)", r"prog['\1']", text.strip()).replace("->", ".")
+        return eval(py, {"prog": self.prog})  # noqa: S307 - the person's own console
+
+    def console(self, text):
+        from . import viewer_commands as vc
+        req = vc.parse(text)
+        if req is None:
+            return {"output": self.command(text)}
+        try:
+            with self.lock:
+                return {"output": self._answer(req, text), "ran": f"drgn: {req.verb}"}
+        except Exception as e:
+            return {"output": f"{type(e).__name__}: {e}"}
+
+    def _answer(self, req, text) -> str:
+        from . import viewer_commands as vc
+        v = req.verb
+        if v == "live_only":
+            return vc.LIVE_ONLY
+        if v == "report":
+            try:
+                return self.report(req.text)
+            except ValueError:
+                return (f"A Linux vmcore has nothing like {text.split()[0]}. Reports here: " +
+                        ", ".join(r["id"] for r in self.REPORTS))
+        if v in ("stack", "all_stacks"):
+            pids = [int(t["id"]) for t in self.threads()] if v == "all_stacks" else \
+                [int(req.thread) if req.thread else self._current()]
+            out = []
+            for pid in pids:
+                trace = self.prog.stack_trace(pid)
+                frames = str(trace).splitlines()[: req.count or MAX_FRAMES]
+                out.append((f"pid {pid}:\n" if v == "all_stacks" else "") + "\n".join(frames))
+            return "\n\n".join(out)
+        if v == "threads":
+            return "\n".join(f"{t['id']:>7}  {t['title']}  {t['label']}" for t in self.threads())
+        if v == "switch":
+            self._pid, self._frame_n = int(req.thread), 0
+            return str(self.prog.stack_trace(self._pid)).splitlines()[0]
+        if v == "frame":
+            self._frame_n = int(req.count)
+            return str(self.prog.stack_trace(self._current())).splitlines()[self._frame_n]
+        if v == "regs":
+            lines = self.registers(self._current(), self._frame_n)
+            return "\n".join(l for l in lines if not req.names or l.split()[0] in req.names)
+        if v == "locals":
+            return "\n".join(self.variables(self._current(), self._frame_n))
+        if v in ("disasm", "disasm_func"):
+            pc = self._value(req.address) if req.address else self._value("$pc")
+            lines, _ = self._disassemble(pc, before=16 if req.full else 0, after=req.count or 10) \
+                if v == "disasm" else self._disassemble(pc, before=4096, after=4096)
+            return "\n".join(lines)
+        if v == "dump":
+            return self._dump(req)
+        if v == "type":
+            if req.address:
+                return drgn_object(self.prog, req.text, int(req.address, 16)).format_()
+            return str(self.prog.type(req.text))
+        if v == "eval":
+            value = self._expr(req.text)
+            return hex(value.value_()) if req.unit == "x" else value.format_()
+        if v == "modules":
+            return "\n".join(f"{m['start']:>20}  {m['name']}" for m in self.modules()
+                             if not req.text or req.text in m["name"])
+        if v in ("symbol", "address"):
+            return "\n".join(self.describe(self._value(req.address)))
+        if v == "find_symbols":
+            import fnmatch
+            names = sorted({s.name for s in self.prog.symbols() if fnmatch.fnmatch(s.name, req.text)})
+            return "\n".join(names[:200]) + (f"\n... and {len(names) - 200} more" if len(names) > 200 else "")
+        if v == "search":
+            return "Searching memory is not available on a vmcore here."
+        return "Not available on a Linux vmcore."
+
+    def _dump(self, req) -> str:
+        unit = req.unit
+        addr = self._value(req.address) if req.address else self._value("$sp")
+        if unit in ("a", "u"):
+            raw = self.memory(addr, 512)["bytes"]
+            data = bytes.fromhex(raw)
+            text = data.decode("utf-16-le", "replace") if unit == "u" else data.decode("latin-1")
+            return f"{addr:016x}  \"{text.split(chr(0))[0]}\""
+        size = {"b": 1, "w": 2, "d": 4, "c": 4, "q": 8, "p": 8, "ps": 8, "qs": 8, "ds": 4}[unit]
+        count = req.count or {1: 128, 2: 64, 4: 32, 8: 16}[size]
+        data = bytes.fromhex(self.memory(addr, min(count * size, MAX_MEMORY))["bytes"])
+        out = []
+        if unit in ("ps", "qs", "ds"):
+            for i in range(0, len(data) - size + 1, size):
+                value = int.from_bytes(data[i:i + size], "little")
+                try:
+                    sym = self.prog.symbol(value)
+                    name = f"  {sym.name}+0x{value - sym.address:x}"
+                except (LookupError, OverflowError):
+                    name = ""
+                out.append(f"{addr + i:016x}  {value:0{size * 2}x}{name}")
+            return "\n".join(out)
+        for row in range(0, len(data), 16):
+            chunk = data[row:row + 16]
+            words = [int.from_bytes(chunk[i:i + size], "little") for i in range(0, len(chunk) - size + 1, size)]
+            hexes = " ".join(f"{w:0{size * 2}x}" for w in words)
+            text = "".join(chr(b) if 32 <= b < 127 else "." for b in chunk) if size == 1 else ""
+            out.append(f"{addr + row:016x}  {hexes:<48}  {text}".rstrip())
+        return "\n".join(out)
+
+
+def drgn_object(prog, type_name: str, address: int):
+    import drgn
+    return drgn.Object(prog, prog.type(type_name), address=address)
+
 
 def marks(memory: Optional[Dict[str, Any]], address: int, length: int) -> List[Dict[str, Any]]:
     """The parts of the triage's memory picture that fall in [address, address + length):
@@ -682,8 +1091,16 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 return self._json(b.modules())
             if url.path == "/api/source":
                 return self._json(b.source(arg("path"), int(arg("line", "1"))))
+            if url.path == "/api/registers":
+                return self._json(b.registers(arg("thread"), int(arg("frame", "0"))))
+            if url.path == "/api/disassembly":
+                return self._json(b.disassembly(arg("thread"), int(arg("frame", "0"))))
+            if url.path == "/api/reports":
+                return self._json(b.reports())
+            if url.path == "/api/report":
+                return self._json({"output": b.report(arg("id"))})
             if url.path == "/api/command" and body is not None:
-                return self._json({"output": b.command(str(body.get("command", "")))})
+                return self._json(b.console(str(body.get("command", ""))))
             return self._send(404, b"not found", "text/plain")
         except Exception as e:  # the page shows the error; the server keeps serving
             return self._json({"error": f"{type(e).__name__}: {e}"}, 500)

@@ -163,3 +163,49 @@ def test_windows_output_loses_prompt_and_link_text():
                             "Mapping PEB regions...", "Unable to get a", "Unable to get b", "Unable to get c",
                             "1: kd> done"])
     assert lines == ["(fffff800`10a01000)   nt!foo", "Unable to get a", "  (and 2 more like it)", "done"]
+
+
+@pytest.mark.parametrize("typed, gdb", [
+    ("k", ["bt"]),
+    ("kn 20", ["bt 32"]),  # WinDbg counts are hex
+    ("~*k", ["thread apply all bt"]),
+    ("~2kn", ["thread apply 2 bt"]),
+    ("~3s", ["thread 3"]),
+    ("r rax,rbx", ["p/x $rax", "p/x $rbx"]),
+    ("u rip", ["x/10i $rip"]),
+    ("db 7f00`12345678 L20", ["x/32xb 0x7f0012345678"]),
+    ("dps @rsp L4", ["x/4a $rsp"]),
+    ("dt mymod!Foo 1234abcd", ["p *(Foo *)0x1234abcd"]),
+    ("dv /t", ["info args", "info locals"]),
+    ("ln 401000", ["info symbol 0x401000", "info line *0x401000"]),
+    ("x fabd!Send*", ["info functions ^Send.*$", "info variables ^Send.*$"]),
+])
+def test_windbg_commands_read_as_gdb(typed, gdb):
+    from mcp_windbg import viewer_commands as vc
+    assert vc.to_gdb(vc.parse(typed)) == gdb
+
+
+@pytest.mark.parametrize("typed", ["bt", "p x", "print g_banner", "x/4x $sp", "info threads", "ptype struct s"])
+def test_gdb_commands_pass_through(typed):
+    from mcp_windbg import viewer_commands as vc
+    assert vc.parse(typed) is None
+
+
+def test_reports_and_live_only_requests():
+    from mcp_windbg import viewer_commands as vc
+    assert vc.parse("!analyze -v").verb == "report"
+    assert vc.parse("!address 7fff0000").verb == "address"
+    for typed in ("g", "p", "bp main", "q"):
+        assert vc.parse(typed).verb == "live_only"
+
+
+def test_frame_disassembly_registers_and_reports(running):
+    backend, base, token, _ = running
+    backend.registers = lambda thread, frame: [f"rip=0000000000401000 ({thread}/{frame})"]
+    backend.disassembly = lambda thread, frame: {"lines": ["a", "b"], "current": 1, "note": ""}
+    backend.REPORTS = [{"id": "analyze", "title": "Automatic analysis", "about": "x", "run": ["info program"]}]
+    assert _get(base, "/api/registers?thread=1&frame=2", token) == ["rip=0000000000401000 (1/2)"]
+    assert _get(base, "/api/disassembly?thread=1&frame=0", token)["current"] == 1
+    assert _get(base, "/api/reports", token) == [{"id": "analyze", "title": "Automatic analysis", "about": "x"}]
+    out = _get(base, "/api/report?id=analyze", token)["output"]
+    assert out.startswith("Triage: ") and "> info program\nran info program" in out

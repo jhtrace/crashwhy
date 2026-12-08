@@ -58,7 +58,8 @@ tr.frame.user td.fn { font-weight: 600; color: var(--accent); }
 pre { margin: 6px 0; padding: 8px 10px; background: var(--code-bg); border-radius: 6px; overflow: auto; white-space: pre; }
 pre .hit { background: var(--hit); display: inline-block; width: 100%; }
 a.addr { color: var(--accent); cursor: pointer; text-decoration: underline dotted; }
-.frame-detail { margin-top: 14px; display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }
+.frame-detail { margin-top: 14px; display: grid; grid-template-columns: repeat(auto-fit, minmax(440px, 1fr)); gap: 14px; }
+.frame-detail .wide { grid-column: 1 / -1; }
 .box { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; min-width: 0; }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
 .row input { font: inherit; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--text); }
@@ -86,6 +87,11 @@ button.act { font: inherit; font-size: 13px; padding: 4px 12px; border-radius: 6
 #console-in { flex: 1; font: 13px ui-monospace, Menlo, Consolas, monospace; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--text); }
 .err { color: var(--bad); }
 .busy { opacity: 0.55; }
+pre.asm { max-height: 420px; }
+pre .cur { background: var(--hit); display: inline-block; width: 100%; font-weight: 700; }
+#console-out .ran { color: var(--muted); }
+#report-out { white-space: pre-wrap; overflow-wrap: anywhere; }
+#console-out { white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>
 </head>
 <body>
@@ -96,6 +102,7 @@ button.act { font: inherit; font-size: 13px; padding: 4px 12px; border-radius: 6
     <button data-v="map" class="on">Overview</button>
     <button data-v="threads">Threads</button>
     <button data-v="memory">Memory</button>
+    <button data-v="reports">Reports</button>
     <button data-v="modules">Modules</button>
     <button data-v="console">Console</button>
   </nav>
@@ -123,6 +130,13 @@ button.act { font: inherit; font-size: 13px; padding: 4px 12px; border-radius: 6
       <div class="box"><h2>What this address is</h2><pre id="mem-about" class="mono muted">Type an address, or click one anywhere in the viewer.</pre></div>
       <div class="box" style="margin-top:12px"><h2>Bytes</h2><div id="mem-layout"></div><div id="mem-hex" class="hex mono"></div>
         <div class="qw mono" id="mem-qw"></div></div>
+    </div>
+  </section>
+
+  <section class="view" id="v-reports">
+    <div class="split">
+      <div class="list" id="report-list"></div>
+      <div class="pane" id="report-pane"><div class="muted">Pick a report on the left.</div></div>
     </div>
   </section>
 
@@ -163,11 +177,12 @@ function show(v) {
   for (const s of document.querySelectorAll("section.view")) s.classList.toggle("on", s.id === "v-" + v);
   if (v === "threads" && !threadsLoaded) loadThreads();
   if (v === "modules" && !modulesLoaded) loadModules();
+  if (v === "reports" && !reportsLoaded) loadReports();
   if (v === "console") $("console-in").focus();
 }
 for (const b of document.querySelectorAll("nav button")) b.onclick = () => show(b.dataset.v);
 $("map").src = "/map?t=" + TOKEN;
-api("/api/info").then(i => { INFO = i; $("dump").textContent = `${i.dump} (${i.platform})`; document.title = "Dump viewer: " + i.dump.split(/[\\/]/).pop(); $("console-in").placeholder = `${i.console} command`; });
+api("/api/info").then(i => { INFO = i; $("dump").textContent = `${i.dump} (${i.platform})`; document.title = "Dump viewer: " + i.dump.split(/[\\/]/).pop(); $("console-in").placeholder = `${i.console} or WinDbg command`; $("console-out").insertAdjacentHTML("afterbegin", `<span class="ran">${esc(i.console_help || "")}</span>\n\n`); });
 
 // The overview page asks for a thread or an address.
 window.addEventListener("message", e => {
@@ -213,7 +228,16 @@ async function openThread(id, fn) {
 async function openFrame(id, f, rows, row) {
   rows.forEach(r => r.classList.toggle("on", r === row));
   const box = $("frame-detail");
-  box.innerHTML = `<div class="box"><h2>Variables in frame ${f.n}</h2><pre class="mono" id="vars">Reading...</pre></div><div class="box"><h2>Source</h2><div id="src" class="muted">${f.source ? "Reading..." : "No line information for this frame."}</div></div>`;
+  box.innerHTML = `<div class="box"><h2>Variables in frame ${f.n}</h2><pre class="mono" id="vars">Reading...</pre></div><div class="box"><h2>Source</h2><div id="src" class="muted">${f.source ? "Reading..." : "No line information for this frame."}</div></div>
+    <div class="box wide"><h2>Disassembly</h2><div id="asm-note" class="muted" style="font-size:12px"></div><pre class="mono asm" id="asm">Reading...</pre></div><div class="box"><h2>Registers in frame ${f.n}</h2><pre class="mono" id="regs">Reading...</pre></div>`;
+  const q = `thread=${encodeURIComponent(id)}&frame=${f.n}`;
+  api(`/api/disassembly?${q}`).then(d => {
+    $("asm-note").textContent = d.note || "";
+    $("asm").innerHTML = d.lines.length ? d.lines.map((l, i) => i === d.current ? `<span class="cur">${linkify(l)}</span>` : linkify(l)).join("\n") : "<span class='muted'>No code at this address in the dump.</span>";
+    const cur = $("asm").querySelector(".cur"); if (cur) $("asm").scrollTop = cur.offsetTop - $("asm").clientHeight / 2;
+  }).catch(e => { $("asm").innerHTML = `<span class="err">${esc(e.message)}</span>`; });
+  api(`/api/registers?${q}`).then(r => { $("regs").innerHTML = r.length ? r.map(linkify).join("\n") : "<span class='muted'>The dump did not save registers for this frame.</span>"; })
+    .catch(e => { $("regs").innerHTML = `<span class="err">${esc(e.message)}</span>`; });
   api(`/api/vars?thread=${encodeURIComponent(id)}&frame=${f.n}`).then(v => { $("vars").innerHTML = v.length ? v.map(linkify).join("\n") : "<span class='muted'>None the debugger can show (optimized out or no symbols).</span>"; })
     .catch(e => { $("vars").innerHTML = `<span class="err">${esc(e.message)}</span>`; });
   if (f.source) {
@@ -283,6 +307,29 @@ const step = d => { if (!memAt) return; const len = BigInt(Math.max(16, +$("mem-
 $("mem-prev").onclick = () => step(-1);
 $("mem-next").onclick = () => step(1);
 
+// ---- Reports ----
+let reportsLoaded = false, REPORTS = [];
+const reportCache = {};
+async function loadReports() {
+  reportsLoaded = true;
+  try { REPORTS = await api("/api/reports"); } catch (e) { $("report-list").innerHTML = `<div class="item err">${esc(e.message)}</div>`; return; }
+  $("report-list").innerHTML = REPORTS.map(r => `<div class="item" data-id="${esc(r.id)}"><div class="t">${esc(r.title)}</div><div class="s">${esc(r.about)}</div></div>`).join("");
+  for (const el of $("report-list").children) el.onclick = () => openReport(el.dataset.id);
+  if (REPORTS.length) openReport(REPORTS[0].id);
+}
+let reportOpen = null;
+async function openReport(id) {
+  reportOpen = id;
+  const r = REPORTS.find(x => x.id === id);
+  for (const el of $("report-list").children) el.classList.toggle("on", el.dataset.id === id);
+  const pane = $("report-pane");
+  pane.innerHTML = `<h2>${esc(r.title)}</h2><div class="muted" style="font-size:12.5px">${esc(r.about)}</div><pre class="mono" id="report-out">Running... (the debugger's analysis can take a minute)</pre>`;
+  try {
+    reportCache[id] = reportCache[id] || (await api(`/api/report?id=${encodeURIComponent(id)}`)).output;
+    if (reportOpen === id) $("report-out").innerHTML = linkify(reportCache[id]);
+  } catch (e) { if (reportOpen === id) $("report-out").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+}
+
 // ---- Modules ----
 let modulesLoaded = false, MODULES = [];
 async function loadModules() {
@@ -310,7 +357,7 @@ $("console-form").onsubmit = async e => {
   $("console-in").value = "";
   const out = $("console-out");
   out.insertAdjacentHTML("beforeend", `<span class="cmd">&gt; ${esc(cmd)}</span>\n`);
-  try { const r = await api("/api/command", { command: cmd }); out.insertAdjacentHTML("beforeend", linkify(r.output) + "\n"); }
+  try { const r = await api("/api/command", { command: cmd }); out.insertAdjacentHTML("beforeend", (r.ran ? `<span class="ran">(${esc(r.ran)})</span>\n` : "") + linkify(r.output) + "\n"); }
   catch (err) { out.insertAdjacentHTML("beforeend", `<span class="err">${esc(err.message)}</span>\n`); }
   out.scrollTop = out.scrollHeight;
 };

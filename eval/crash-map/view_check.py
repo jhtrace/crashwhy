@@ -23,6 +23,16 @@ MS = r"srv*C:\symcache*https://msdl.microsoft.com/download/symbols"
 COMMAND = {"cdb": "k", "kd": "!thread", "gdb": "info threads", "drgn": "prog['jiffies']"}
 
 
+WINDBG = ["k", "~", "r", "u", "dv", "lm", "dps @rsp L4", "!address @rsp"]
+
+
+def post(url, token, command):
+    req = urllib.request.Request(url.split("/?")[0] + "/api/command", data=json.dumps({"command": command}).encode(),
+                                 headers={"X-Token": token, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=900) as r:
+        return json.loads(r.read())
+
+
 def get(url, token, path):
     req = urllib.request.Request(url.split("/?")[0] + path, headers={"X-Token": token})
     with urllib.request.urlopen(req, timeout=900) as r:
@@ -52,7 +62,35 @@ def one(kind, target, out):
             row["stack"] = [f["name"] for f in stack[:8]]
             frame = next((f for f in stack if f.get("user")), stack[0] if stack else None)
             if frame:
-                row["vars"] = get(url, token, f"/api/vars?thread={first['id']}&frame={frame['n']}")[:8]
+                q = f"thread={first['id']}&frame={frame['n']}"
+                row["vars"] = get(url, token, f"/api/vars?{q}")[:8]
+                try:
+                    row["registers"] = get(url, token, f"/api/registers?{q}")[:6]
+                except Exception as e:
+                    row["registers"] = f"error {e}"
+                try:
+                    d = get(url, token, f"/api/disassembly?{q}")
+                    cur = d.get("current")
+                    row["disasm"] = {"lines": len(d["lines"]), "current": cur,
+                                     "at": d["lines"][cur] if cur is not None else d["lines"][:3]}
+                except Exception as e:
+                    row["disasm"] = f"error {e}"
+        row["reports"] = {}
+        for r in get(url, token, "/api/reports"):
+            t0 = time.monotonic()
+            try:
+                text = get(url, token, f"/api/report?id={r['id']}")["output"]
+                row["reports"][r["id"]] = {"chars": len(text), "s": round(time.monotonic() - t0, 1),
+                                           "head": text[:240]}
+            except Exception as e:
+                row["reports"][r["id"]] = f"error {e}"
+        row["console"] = {}
+        for cmd in WINDBG:
+            try:
+                res = post(url, token, cmd)
+                row["console"][cmd] = {"ran": res.get("ran"), "out": res["output"][:200]}
+            except Exception as e:
+                row["console"][cmd] = f"error {e}"
         address = (model.get("memory") or {}).get("base")
         mods = get(url, token, "/api/modules")
         row["modules"] = len(mods)
