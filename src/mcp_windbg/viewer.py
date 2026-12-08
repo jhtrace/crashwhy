@@ -235,22 +235,43 @@ class WindowsBackend(Backend):
         self.kernel = kernel
         self.kind = "kd" if kernel else "cdb"
         self.platform = "windows-kernel" if kernel else "windows-user"
-        if kernel:
-            from .kd_session import KDSession
-            self.session = KDSession(dump_path=dump, symbols_path=symbols, timeout=600)
-        else:
-            from .cdb_session import CDBSession
-            self.session = CDBSession(dump_path=dump, symbols_path=symbols, timeout=600)
+        self.session = self._open()
         self._picture: Optional[Dict[str, Any]] = None
         self._lines_on = False
         self.REPORTS = _KD_REPORTS if kernel else _CDB_REPORTS
 
+    def _open(self):
+        if self.kernel:
+            from .kd_session import KDSession
+            return KDSession(dump_path=self.dump, symbols_path=self.symbols, timeout=600)
+        from .cdb_session import CDBSession
+        return CDBSession(dump_path=self.dump, symbols_path=self.symbols, timeout=600)
+
     def run(self, command: str, timeout: int = 600) -> List[str]:
+        from .debug_session import DebuggerExitedError
         with self.lock:
-            if not self._lines_on:
-                self.session.send_command(".lines -e", timeout=timeout)
-                self._lines_on = True
-            return _clean_windows(self.session.send_command(command, timeout=timeout))
+            try:
+                return self._run(command, timeout)
+            except DebuggerExitedError:
+                # An extension can take the debugger down on a damaged dump. The dump is still
+                # there: open it again, so one bad command does not end the whole viewer.
+                self.close()
+                self.session = self._open()
+                self._lines_on = False
+                try:
+                    return self._run(command, timeout)
+                except DebuggerExitedError:
+                    self.close()
+                    self.session = self._open()
+                    self._lines_on = False
+                    return [f"The debugger stopped while running `{command}` on this dump, twice. "
+                            "It has been reopened; other commands still work."]
+
+    def _run(self, command: str, timeout: int) -> List[str]:
+        if not self._lines_on:
+            self.session.send_command(".lines -e", timeout=timeout)
+            self._lines_on = True
+        return _clean_windows(self.session.send_command(command, timeout=timeout))
 
     def crash_map(self):
         if self._map is None:

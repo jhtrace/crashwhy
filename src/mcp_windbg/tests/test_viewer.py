@@ -209,3 +209,27 @@ def test_frame_disassembly_registers_and_reports(running):
     assert _get(base, "/api/reports", token) == [{"id": "analyze", "title": "Automatic analysis", "about": "x"}]
     out = _get(base, "/api/report?id=analyze", token)["output"]
     assert out.startswith("Triage: ") and "> info program\nran info program" in out
+
+
+def test_windows_backend_reopens_a_debugger_that_exited(monkeypatch):
+    from mcp_windbg.debug_session import DebuggerExitedError
+
+    opened = []
+
+    class Session:
+        def __init__(self):
+            opened.append(self)
+
+        def send_command(self, command, timeout=None):
+            if command == "!crash" or (command == "!flaky" and len(opened) == 1):
+                raise DebuggerExitedError("gone")
+            return [f"0: kd> ran {command}"]
+
+        def shutdown(self):
+            pass
+
+    monkeypatch.setattr(viewer.WindowsBackend, "_open", lambda self: Session())
+    b = viewer.WindowsBackend("x.dmp", kernel=True)
+    assert b.run("!flaky") == ["ran !flaky"]  # reopened once, then it worked
+    assert "twice" in b.run("!crash")[0]
+    assert b.run("k") == ["ran k"]
