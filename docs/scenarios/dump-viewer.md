@@ -46,8 +46,15 @@ The [`investigate`](../reference/prompts.md#investigate) prompt sets up this way
 
 ## Without Python
 
-`mcp-windbg.exe` is the same program as one file. Drop a dump on it, or double-click it and pick
-one. Windows dumps still need Microsoft's debugger: `winget install Microsoft.WinDbg`.
+`mcp-windbg.exe` is the same program as one file. Download the newest build from
+[the latest release](https://github.com/jhtrace/mcp-windbg/releases/latest/download/mcp-windbg.exe).
+Drop a dump on it, or double-click it and pick one.
+
+Windows dumps are read by Microsoft's debugger (WinDbg). When it is missing, the exe offers to
+install it from Microsoft with winget the first time you open a Windows dump; press Enter to
+accept. `mcp-windbg install-debugger` does the same on its own. Microsoft allows the debug
+engine to be redistributed but not the extensions that carry `!analyze` and the kernel commands,
+which is why the exe installs WinDbg instead of carrying it.
 
 ## WinDbg commands on Linux dumps
 

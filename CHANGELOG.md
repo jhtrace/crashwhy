@@ -24,7 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   command the assistant runs shows on the page's Claude tab. The new
   `investigate` prompt walks through that workflow.
 - The standalone `mcp-windbg.exe` opens a dump dropped on it, or asks for one
-  when started with a double-click, and shows it in the viewer. Windows dumps
+  when started with a double-click, and shows it in the viewer. When Microsoft's
+  debugger is missing it offers to install it with winget (`mcp-windbg
+  install-debugger` does the same). Windows dumps
   use Microsoft's public symbol server by default.
 - `draw_crash_map` writes a session's triage as one offline HTML page, for
   every kind of dump: Windows user-mode (mini or full), Windows kernel, Linux

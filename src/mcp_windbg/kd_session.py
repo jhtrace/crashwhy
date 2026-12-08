@@ -118,11 +118,11 @@ class KDSession(DebuggerSession):
         # Set before super().__init__ starts the reader thread, which references it.
         self._connected_event = threading.Event()
 
+        from .debugger_setup import INSTALL_HINT
         kd_path = find_executable(DEFAULT_KD_PATHS, kd_path)
         if not kd_path:
             raise KDError(
-                "Could not find kd.exe for kernel debugging. "
-                "Please install Debugging Tools for Windows."
+                "Could not find kd.exe for kernel debugging. " + INSTALL_HINT
             )
         self.kd_path = kd_path
 

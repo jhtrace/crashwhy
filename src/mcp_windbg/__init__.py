@@ -25,6 +25,11 @@ def main():
         from .viewer import main as view
         return view(sys.argv[2:])
 
+    if len(sys.argv) > 1 and sys.argv[1] == "install-debugger":
+        # Install Microsoft's debugger (WinDbg) with winget, for Windows dumps.
+        from .debugger_setup import main as install_debugger
+        raise SystemExit(install_debugger())
+
     import os
     if len(sys.argv) == 2 and not sys.argv[1].startswith("-") and os.path.isfile(sys.argv[1]):
         # A dump dropped on mcp-windbg.exe, or "Open with": show it in the viewer.

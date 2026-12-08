@@ -38,10 +38,14 @@ if url:
     get = lambda p: json.loads(urllib.request.urlopen(urllib.request.Request(base + p, headers={"X-Token": token}), timeout=300).read())  # noqa: E731
     row["threads"] = len(get("/api/threads"))
     row["reports"] = [r["id"] for r in get("/api/reports")]
+    # !analyze lives in a WinDbg extension, so this proves the full debugger is in use.
+    analyze = get("/api/report?id=analyze")
+    text = json.dumps(analyze)
+    row["analyze_ok"] = "FAILURE_BUCKET" in text or "STACK_TEXT" in text
     page = urllib.request.urlopen(urllib.request.Request(url), timeout=60).read().decode("utf-8")
     row["page_ok"] = "Dump viewer" in page
 proc.kill()
-row["ok"] = bool(url) and row.get("threads", 0) > 0 and row.get("page_ok", False)
+row["ok"] = bool(url) and row.get("threads", 0) > 0 and row.get("page_ok", False) and row.get("analyze_ok", False)
 print(json.dumps(row))
 with open(out / "exe_view.jsonl", "a", encoding="utf-8") as f:
     f.write(json.dumps(row) + "\n")

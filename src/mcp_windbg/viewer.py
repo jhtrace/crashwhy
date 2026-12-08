@@ -1299,6 +1299,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     p.add_argument("--no-browser", action="store_true", help="Print the address instead of opening it")
     a = p.parse_args(argv)
     import sys
+    kind = a.kind or (detect(a.dump) if os.path.isfile(a.dump) else "")
+    if kind in ("cdb", "kd") and os.name == "nt" and sys.stdin is not None and sys.stdin.isatty():
+        from .debugger_setup import debugger_path, install
+        if not debugger_path(kind == "kd") and not install(ask=True):
+            input("\nPress Enter to close.")
+            raise SystemExit(1)
     try:
         print(f"Opening {a.dump} ...", flush=True)
         backend = open_backend(a.dump, a.kind, a.source_dir, a.symbols, a.executable, a.vmlinux)
@@ -1307,10 +1313,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         backend.crash_map()
     except Exception as e:
         print(f"\nCould not open the dump: {e}", flush=True)
-        kind = a.kind or (detect(a.dump) if os.path.isfile(a.dump) else "")
-        if kind in ("cdb", "kd") and re.search(r"not found|could not find|cannot find|No such file|FileNotFound", str(e), re.I):
-            print("Windows dumps need Microsoft's debugger (cdb.exe / kd.exe). Install it once with:\n"
-                  "    winget install Microsoft.WinDbg", flush=True)
+        if kind in ("cdb", "kd") and re.search(r"could not find (cdb|kd)", str(e), re.I):
+            from .debugger_setup import INSTALL_HINT
+            print(INSTALL_HINT, flush=True)
         if sys.stdin is not None and sys.stdin.isatty():
             input("\nPress Enter to close.")
         raise SystemExit(1)

@@ -109,7 +109,8 @@ class CDBSession(DebuggerSession):
 
         cdb_path = find_executable(DEFAULT_CDB_PATHS, cdb_path)
         if not cdb_path:
-            raise CDBError("Could not find cdb.exe. Please provide a valid path.")
+            from .debugger_setup import INSTALL_HINT
+            raise CDBError(f"Could not find cdb.exe. {INSTALL_HINT}")
         self.cdb_path = cdb_path
 
         # Auto-include the dump's own directory in the symbol search path.
