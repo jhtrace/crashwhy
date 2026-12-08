@@ -81,7 +81,7 @@ def one(kind, target, out):
             try:
                 text = get(url, token, f"/api/report?id={r['id']}")["output"]
                 row["reports"][r["id"]] = {"chars": len(text), "s": round(time.monotonic() - t0, 1),
-                                           "head": text[:240]}
+                                           "head": text[:240], "tail": text[-300:]}
             except Exception as e:
                 row["reports"][r["id"]] = f"error {e}"
         row["console"] = {}

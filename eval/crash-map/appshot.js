@@ -6,6 +6,7 @@ const { chromium } = require('playwright');
   const b = await chromium.launch();
   const p = await b.newPage({ viewport: { width: 1440, height: 900 } });
   const errs = []; p.on('pageerror', e => errs.push(e.message)); p.on('console', m => m.type() === 'error' && errs.push(m.text()));
+  p.on('response', async r => { if (r.status() >= 500) errs.push(`${r.status()} ${r.url().replace(/t=[^&]+/, 't=*')}: ${(await r.text().catch(() => '')).slice(0, 200)}`); });
   await p.goto(url); await p.waitForTimeout(2500);
   await p.screenshot({ path: prefix + '-1-overview.png' });
   // A frame in the map -> open the thread
@@ -21,7 +22,13 @@ const { chromium } = require('playwright');
   await p.click('nav button[data-v=modules]'); await p.waitForTimeout(2000);
   await p.screenshot({ path: prefix + '-4-modules.png' });
   await p.click('nav button[data-v=reports]');
-  await p.waitForFunction(() => { const o = document.querySelector('#report-out'); return o && !/^Running/.test(o.textContent); }, null, { timeout: 600000 }).catch(() => {});
+  const t0 = Date.now();
+  while (Date.now() - t0 < 600000) {
+    const text = await p.locator('#report-out').textContent().catch(() => '');
+    if (text && !text.startsWith('Running')) break;
+    await p.waitForTimeout(1000);
+  }
+  errs.push(`report took ${Math.round((Date.now() - t0) / 1000)} s`);
   await p.screenshot({ path: prefix + '-6-reports.png' });
   await p.click('nav button[data-v=console]');
   for (const c of [process.argv[5] || 'info threads', 'k', 'r', 'u']) { await p.fill('#console-in', c); await p.press('#console-in', 'Enter'); await p.waitForTimeout(2500); }
