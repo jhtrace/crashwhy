@@ -240,3 +240,36 @@ def test_windows_symbols_add_microsoft_server(monkeypatch):
     path = viewer.windows_symbols(r"C:\build\pdb")
     assert path.startswith("C:\\build\\pdb;srv*") and path.endswith(viewer.MS_SYMBOLS)
     assert viewer.windows_symbols("srv*C:\\s*https://example") == "srv*C:\\s*https://example"
+
+
+def test_hub_events_notes_and_state(running):
+    backend, base, token, _ = running
+    first = _get(base, "/api/events?since=0", token)["seq"]
+    backend.hub.post("command", command="k", output="#0 main")
+    note = backend.hub.note(title="the block is too small", evidence="dump", thread="1", frame=2)
+    got = _get(base, f"/api/events?since={first}", token)
+    assert [e["type"] for e in got["events"]] == ["command", "note"]
+    assert got["events"][1]["note"]["id"] == note["id"] == 1
+    assert _get(base, "/api/notes", token)[0]["title"] == "the block is too small"
+    _get(base, "/api/state", token, data={"view": "threads", "thread": "1", "frame": 2, "secret": "x"})
+    assert backend.hub.state["frame"] == 2 and "secret" not in backend.hub.state
+    # A long poll returns as soon as something arrives.
+    import threading
+    threading.Timer(0.3, lambda: backend.hub.post("show", view="overview")).start()
+    later = _get(base, f"/api/events?since={got['seq']}&wait=10", token)
+    assert later["events"][0]["view"] == "overview"
+
+
+def test_shared_session_is_not_closed_by_the_viewer():
+    class Session:
+        closed = False
+
+        def shutdown(self):
+            Session.closed = True
+
+        def send_command(self, command, timeout=None):
+            return []
+
+    b = viewer.WindowsBackend("x.dmp", session=Session())
+    b.close()
+    assert not Session.closed

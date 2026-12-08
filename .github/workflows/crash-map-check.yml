@@ -36,6 +36,7 @@ jobs:
         uv run python eval/crash-map/draw.py gdb out/linux-core $(ls -d /tmp/lcases/*)
         uv run python eval/crash-map/draw.py gdb out/linux-core-arvo $(ls -d /tmp/acases/case* | head -10)
         uv run python eval/crash-map/view_check.py gdb out/viewer-linux-core /tmp/lcases/heap-overrun /tmp/lcases/deadlock /tmp/lcases/nulled-session $(ls -d /tmp/acases/case* | head -2)
+        uv run python eval/crash-map/drive_check.py gdb out/drive-linux-core /tmp/lcases/heap-overrun || true
     - uses: actions/upload-artifact@v4
       if: always()
       with: { name: map-linux-core, path: out }
@@ -58,6 +59,7 @@ jobs:
         zstd -dc kcases.tar.zst | tar -x -C /tmp
         uv run python eval/crash-map/draw.py drgn out/linux-kernel $(ls -d /tmp/kcases/case*)
         uv run python eval/crash-map/view_check.py drgn out/viewer-linux-kernel $(ls -d /tmp/kcases/case*)
+        uv run python eval/crash-map/drive_check.py drgn out/drive-linux-kernel /tmp/kcases/case02 || true
     - uses: actions/upload-artifact@v4
       if: always()
       with: { name: map-linux-kernel, path: out }
@@ -89,6 +91,7 @@ jobs:
         uv run python eval\crash-map\draw.py cdb out\windows-user-arvo @cases
         uv run python eval\crash-map\draw.py cdb out\windows-user src\mcp_windbg\tests\dumps\DemoCrash1.exe.7088.dmp src\mcp_windbg\tests\dumps\ThreadTriageDeadlock.dmp
         uv run python eval\crash-map\view_check.py cdb out\viewer-windows-user src\mcp_windbg\tests\dumps\ThreadTriageDeadlock.dmp $cases[0] $cases[1]
+        uv run python eval\crash-map\drive_check.py cdb out\drive-windows-user $cases[1]
     - uses: actions/upload-artifact@v4
       if: always()
       with: { name: map-windows-user, path: out }
@@ -121,12 +124,50 @@ jobs:
         uv run python eval\crash-map\draw.py kd out\windows-kernel-mini src\mcp_windbg\tests\dumps\KernelMiniDump.0xE2.dmp
         $pick = $cases | Where-Object { $_ -match 'case0[267]$' }
         uv run python eval\crash-map\view_check.py kd out\viewer-windows-kernel @pick
+        uv run python eval\crash-map\drive_check.py kd out\drive-windows-kernel $pick[0]
     - uses: actions/upload-artifact@v4
       if: always()
       with: { name: map-windows-kernel, path: out }
 
+  exe:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+    - uses: actions/checkout@v4
+    - uses: astral-sh/setup-uv@v6
+    - uses: actions/download-artifact@v4
+      with: { name: wcases, path: 'D:\wcases', run-id: 47268558577, github-token: '${{ secrets.GITHUB_TOKEN }}' }
+    - name: Install WinDbg
+      shell: pwsh
+      run: |
+        if (-not (Test-Path 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe')) { winget install --id Microsoft.WinDbg --accept-source-agreements --accept-package-agreements --silent }
+    - uses: actions/setup-node@v4
+      with: { node-version: 22 }
+    - name: Playwright
+      shell: pwsh
+      run: npm install --no-save playwright@1.49.1; npx playwright install chromium
+    - name: Build mcp-windbg.exe
+      shell: pwsh
+      run: |
+        uv python install 3.12
+        uv sync -q --group dist
+        pwsh scripts/Build-Exe.ps1
+    - uses: actions/upload-artifact@v4
+      with: { name: mcp-windbg-exe, path: dist/mcp-windbg.exe, retention-days: 30 }
+    - name: Drive the exe
+      shell: pwsh
+      env: { PYTHONIOENCODING: utf-8 }
+      run: |
+        $env:MCP_WINDBG_SERVER_EXE = (Resolve-Path dist\mcp-windbg.exe).Path
+        $cases = Get-ChildItem D:\wcases -Directory | Sort-Object Name | ForEach-Object { $_.FullName }
+        uv run python eval\crash-map\drive_check.py cdb out\drive-exe $cases[1]
+        uv run python eval\crash-map\exe_view_check.py dist\mcp-windbg.exe src\mcp_windbg\tests\dumps\ThreadTriageDeadlock.dmp out\drive-exe
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with: { name: map-exe, path: out }
+
   publish:
-    needs: [linux-core, linux-kernel, windows-user, windows-kernel]
+    needs: [linux-core, linux-kernel, windows-user, windows-kernel, exe]
     if: always()
     runs-on: ubuntu-24.04
     steps:

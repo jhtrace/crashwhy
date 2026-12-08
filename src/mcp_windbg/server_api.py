@@ -1,6 +1,6 @@
 """MCP tool schemas, tool descriptions, and packaged prompt handlers."""
 
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
@@ -142,6 +142,45 @@ class DrawCrashMap(BaseModel):
     source_dirs: List[str] = Field(default_factory=list, description="Folders to look in for source files the PDB names, when the paths it records do not exist on this machine (for example a build server's D:\\a\\... paths). Files are matched by name and by trailing path.")
     story: List[StoryStep] = Field(default_factory=list, description="Your own account of what happened, in order, once you have checked the triage against the code. Each step is drawn as AI reasoning, after the steps the triage reads from the dump and the code.")
     timeout_seconds: Optional[int] = Field(default=None, description="Override the timeout (seconds) for each debugger command, if the triage has to run.")
+
+
+class OpenViewer(BaseModel):
+    """Parameters for showing a session in the dump viewer."""
+    session_id: str = Field(description="A session_id from open_cdb_dump, open_kd_dump, open_core_dump or open_vmcore.")
+    source_dirs: List[str] = Field(default_factory=list, description="Folders with the source, when the paths the symbols record do not exist on this machine.")
+    open_browser: bool = Field(default=True, description="Open the page in the user's browser. Set false to only return its address.")
+
+
+class ViewerShow(BaseModel):
+    """Parameters for moving the viewer to something."""
+    session_id: str = Field(description="A session shown with open_viewer.")
+    view: Literal["overview", "thread", "memory", "report", "modules", "console", "note"] = Field(description="What to show.")
+    thread: Optional[str] = Field(default=None, description="view=thread: the thread as the viewer names it: the thread number for cdb and gdb (as in ~ and info threads), the pid for a vmcore, 'fault' or a thread address for a Windows kernel dump.")
+    frame: Optional[int] = Field(default=None, description="view=thread: the frame number to select (as in kn or bt). Its variables, source, registers and disassembly open.")
+    function: Optional[str] = Field(default=None, description="view=thread: select the first frame in this function instead of a frame number.")
+    address: Optional[str] = Field(default=None, description="view=memory: a hex address.")
+    length: Optional[int] = Field(default=None, description="view=memory: bytes to show (16 to 4096, default 256).")
+    report: Optional[str] = Field(default=None, description="view=report: a report id, e.g. analyze, locks, heap, running, processes, log, blocked. viewer_state lists them.")
+    note: Optional[int] = Field(default=None, description="view=note: a finding number from viewer_note, to scroll to.")
+    message: Optional[str] = Field(default=None, description="A short line shown to the user as you move the view, e.g. 'This is the thread that freed the block'.")
+
+
+class ViewerNote(BaseModel):
+    """Parameters for a finding shown in the viewer."""
+    session_id: str = Field(description="A session shown with open_viewer.")
+    title: str = Field(description="The claim in one line.")
+    text: str = Field(default="", description="What shows it: the values, the frame, the instruction. Addresses in it become links to the memory view.")
+    evidence: Literal["dump", "code", "inferred"] = Field(description="dump: read directly from the dump (a value, a stack, a register). code: read from the source or disassembly. inferred: your reasoning, which the user should check.")
+    thread: Optional[str] = Field(default=None, description="The thread that shows it, as viewer_show names threads.")
+    frame: Optional[int] = Field(default=None, description="The frame in that thread.")
+    address: Optional[str] = Field(default=None, description="An address that shows it.")
+    report: Optional[str] = Field(default=None, description="A report id that shows it.")
+    source: Optional[str] = Field(default=None, description="file:line it rests on, when there is one.")
+
+
+class ViewerState(BaseModel):
+    """Parameters for reading what the user is looking at."""
+    session_id: str = Field(description="A session shown with open_viewer.")
 
 
 class CloseCdbSession(BaseModel):
@@ -425,6 +464,50 @@ def _all_tools():
             session is closed.
             """,
             inputSchema=ReadDebuggerLog.model_json_schema(),
+        ),
+        Tool(
+            name="open_viewer",
+            description="""
+            Show an open dump session to the user in the dump viewer: a local browser page with the
+            crash map, every thread's stack (variables, source, registers, disassembly), memory,
+            reports such as !analyze -v, modules and a console. The page and your tools share one
+            debugger: every command you run on this session afterwards also appears on the page,
+            so the user can check each result. Drive the page with viewer_show, put your findings on
+            it with viewer_note, and read what the user is looking at with viewer_state. Note that
+            the user's clicks can change the debugger's current thread and frame: name the thread
+            in your commands (~3k, thread 3) instead of relying on the current one. Returns the
+            page's address. Call it once per session; calling again returns the same page.
+            """,
+            inputSchema=OpenViewer.model_json_schema(),
+        ),
+        Tool(
+            name="viewer_show",
+            description="""
+            Move the user's viewer to what you are talking about: a thread and frame, a memory
+            address, a report, the overview, or one of your findings. Use it as you explain, so
+            the user sees the evidence on screen. Needs open_viewer first.
+            """,
+            inputSchema=ViewerShow.model_json_schema(),
+        ),
+        Tool(
+            name="viewer_note",
+            description="""
+            Put one finding on the user's viewer, with the evidence it rests on and links to the
+            thread, frame, address or report that shows it. Mark honestly what was read from the
+            dump, read from the code, or inferred: inferred findings are the ones the user checks.
+            Returns the finding's number. Needs open_viewer first.
+            """,
+            inputSchema=ViewerNote.model_json_schema(),
+        ),
+        Tool(
+            name="viewer_state",
+            description="""
+            What the user is looking at in the viewer right now: the view, thread, frame, function,
+            source line, memory address, report, text they selected, and the last command they
+            typed. Call it when the user says "this", "here" or "that frame". Also lists the
+            reports the page offers. Needs open_viewer first.
+            """,
+            inputSchema=ViewerState.model_json_schema(),
         ),
     ])
 

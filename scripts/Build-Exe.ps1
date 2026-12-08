@@ -113,6 +113,7 @@ $pyinstallerArgs = @(
     "--add-data", $crashMapData
     "--add-data", $viewerData
     "--hidden-import", "mcp_windbg.viewer"
+    "--hidden-import", "mcp_windbg.viewer_commands"
     "--version-file", $versionFile
     "--icon", (Join-Path $repo "assets\mcp-windbg.ico")
     "--distpath", $OutputPath

@@ -1214,6 +1214,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 class _Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
 
+    def handle_error(self, request, client_address):
+        # A page closed mid-reply is normal. Anything printed here would land on stderr,
+        # and under the MCP server stdout carries the protocol, so stay quiet either way.
+        pass
+
 
 def start(backend: Backend, port: int = 0):
     """Start serving in a background thread: (server, url)."""
@@ -1239,6 +1244,48 @@ def serve(backend: Backend, port: int = 0, open_browser: bool = True) -> None:
         backend.close()
 
 
+def pick_dump() -> Optional[str]:
+    """A file dialog for a person who double-clicked the program (Windows), else a prompt."""
+    import sys
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class OPENFILENAMEW(ctypes.Structure):
+                _fields_ = [("lStructSize", wintypes.DWORD), ("hwndOwner", wintypes.HWND),
+                            ("hInstance", wintypes.HINSTANCE), ("lpstrFilter", wintypes.LPCWSTR),
+                            ("lpstrCustomFilter", wintypes.LPWSTR), ("nMaxCustFilter", wintypes.DWORD),
+                            ("nFilterIndex", wintypes.DWORD), ("lpstrFile", wintypes.LPWSTR),
+                            ("nMaxFile", wintypes.DWORD), ("lpstrFileTitle", wintypes.LPWSTR),
+                            ("nMaxFileTitle", wintypes.DWORD), ("lpstrInitialDir", wintypes.LPCWSTR),
+                            ("lpstrTitle", wintypes.LPCWSTR), ("Flags", wintypes.DWORD),
+                            ("nFileOffset", wintypes.WORD), ("nFileExtension", wintypes.WORD),
+                            ("lpstrDefExt", wintypes.LPCWSTR), ("lCustData", wintypes.LPARAM),
+                            ("lpfnHook", ctypes.c_void_p), ("lpTemplateName", wintypes.LPCWSTR),
+                            ("pvReserved", ctypes.c_void_p), ("dwReserved", wintypes.DWORD),
+                            ("FlagsEx", wintypes.DWORD)]
+
+            buf = ctypes.create_unicode_buffer(32768)
+            ofn = OPENFILENAMEW()
+            ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
+            ofn.lpstrFilter = "Dumps (*.dmp;*.mdmp;*.hdmp;core*;vmcore*)\0*.dmp;*.mdmp;*.hdmp;core*;vmcore*\0All files\0*.*\0\0"
+            ofn.lpstrFile = ctypes.cast(buf, wintypes.LPWSTR)
+            ofn.nMaxFile = len(buf)
+            ofn.lpstrTitle = "Open a dump"
+            ofn.Flags = 0x00001000 | 0x00000800 | 0x00080000  # file and path must exist, explorer
+            if ctypes.windll.comdlg32.GetOpenFileNameW(ctypes.byref(ofn)):
+                return buf.value
+            return None
+        except Exception:
+            pass
+    try:
+        path = input("Dump to open: ").strip().strip('"')
+    except EOFError:
+        return None
+    return path or None
+
+
 def main(argv: Optional[Sequence[str]] = None) -> None:
     import argparse
     p = argparse.ArgumentParser(prog="mcp-windbg view", description="Open a crash dump in the browser.")
@@ -1251,7 +1298,20 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     p.add_argument("--port", type=int, default=0, help="Port on 127.0.0.1 (default: any free one)")
     p.add_argument("--no-browser", action="store_true", help="Print the address instead of opening it")
     a = p.parse_args(argv)
-    backend = open_backend(a.dump, a.kind, a.source_dir, a.symbols, a.executable, a.vmlinux)
-    print("Reading the dump...", flush=True)
-    backend.crash_map()
+    import sys
+    try:
+        print(f"Opening {a.dump} ...", flush=True)
+        backend = open_backend(a.dump, a.kind, a.source_dir, a.symbols, a.executable, a.vmlinux)
+        print("Reading the dump (the first time, Windows symbols download and this can take a few minutes)...",
+              flush=True)
+        backend.crash_map()
+    except Exception as e:
+        print(f"\nCould not open the dump: {e}", flush=True)
+        kind = a.kind or (detect(a.dump) if os.path.isfile(a.dump) else "")
+        if kind in ("cdb", "kd") and re.search(r"not found|could not find|cannot find|No such file|FileNotFound", str(e), re.I):
+            print("Windows dumps need Microsoft's debugger (cdb.exe / kd.exe). Install it once with:\n"
+                  "    winget install Microsoft.WinDbg", flush=True)
+        if sys.stdin is not None and sys.stdin.isatty():
+            input("\nPress Enter to close.")
+        raise SystemExit(1)
     serve(backend, a.port, not a.no_browser)

@@ -25,6 +25,21 @@ def main():
         from .viewer import main as view
         return view(sys.argv[2:])
 
+    import os
+    if len(sys.argv) == 2 and not sys.argv[1].startswith("-") and os.path.isfile(sys.argv[1]):
+        # A dump dropped on mcp-windbg.exe, or "Open with": show it in the viewer.
+        from .viewer import main as view
+        return view(sys.argv[1:])
+
+    if len(sys.argv) == 1 and sys.stdin is not None and sys.stdin.isatty():
+        # Double-clicked: a person, not an MCP client (which talks over a pipe). Ask for a dump.
+        from .viewer import pick_dump, main as view
+        dump = pick_dump()
+        if dump:
+            return view([dump])
+        print("No dump chosen. Drag a dump onto mcp-windbg.exe, or run: mcp-windbg view <dump>")
+        return None
+
     parser = argparse.ArgumentParser(
         description="Give a model the ability to analyze Windows crash dumps with WinDbg/CDB"
     )

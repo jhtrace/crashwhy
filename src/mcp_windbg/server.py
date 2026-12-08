@@ -1,5 +1,10 @@
 import os
+import contextlib
 import functools
+import json
+import subprocess
+import sys
+import time
 import tempfile
 import re
 from collections import deque
@@ -41,6 +46,10 @@ from .server_api import (
     SendCtrlBreak,
     WaitForBreak,
     ReadDebuggerLog,
+    OpenViewer,
+    ViewerShow,
+    ViewerNote,
+    ViewerState,
     on_list_tools,
     on_list_prompts,
     on_get_prompt,
@@ -176,8 +185,56 @@ def _close_session(session_id: str, kind: str, resume: Optional[bool] = None) ->
         return False
     if resume is not None:
         record["session"].resume_on_close = resume
+    _stop_viewer(record)
     record["session"].shutdown()
     return True
+
+
+def _stop_viewer(record: dict) -> None:
+    v = record.pop("viewer", None)
+    if v:
+        try:
+            v["server"].shutdown()
+            v["server"].server_close()
+        except Exception:
+            pass
+
+
+def _viewer_lock(session_id: str):
+    """The viewer's lock when the session is on a page: the page and the tools take turns
+    on the one debugger instead of one being told the session is busy."""
+    v = _sessions.get(session_id, {}).get("viewer")
+    return v["backend"].lock if v else contextlib.nullcontext()
+
+
+def _mirror(session_id: str, command: str, output: str) -> None:
+    """Show a command the assistant ran on the session's page, so the user can check it."""
+    v = _sessions.get(session_id, {}).get("viewer")
+    if v:
+        v["backend"].hub.post("command", command=command, output=output[-20000:])
+
+
+def _dump_path(record: dict) -> str:
+    label = record.get("label", "")
+    for prefix in ("kernel dump ", "dump ", "core ", "vmcore "):
+        if label.startswith(prefix):
+            return label[len(prefix):]
+    return label
+
+
+def _open_in_browser(url: str) -> bool:
+    """Open the page without letting a browser launcher write to stdout, which carries the
+    MCP protocol on the stdio transport."""
+    try:
+        if sys.platform == "win32":
+            os.startfile(url)  # noqa: S606 - a local http URL
+        else:
+            opener = "open" if sys.platform == "darwin" else "xdg-open"
+            subprocess.Popen([opener, url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        return True
+    except Exception:
+        return False
 
 
 def get_local_dumps_path() -> Optional[str]:
@@ -576,12 +633,12 @@ def _create_server(
 
             if name == "triage_threads":
                 return filter_tool_content(name, await _run_debugger_handler(
-                    _handle_triage_threads, TriageThreads(**arguments), timeout
+                    _locked, _handle_triage_threads, TriageThreads(**arguments), timeout
                 ), call_id)
 
             if name == "draw_crash_map":
                 return filter_tool_content(name, await _run_debugger_handler(
-                    _handle_draw_crash_map, DrawCrashMap(**arguments), timeout
+                    _locked, _handle_draw_crash_map, DrawCrashMap(**arguments), timeout
                 ), call_id)
 
             if name == "close_cdb_session":
@@ -602,6 +659,19 @@ def _create_server(
 
             if name == "wait_for_break":
                 return filter_tool_content(name, await _handle_wait_for_break(WaitForBreak(**arguments)), call_id)
+
+            if name == "open_viewer":
+                return filter_tool_content(name, await _run_debugger_handler(
+                    _handle_open_viewer, OpenViewer(**arguments)), call_id)
+
+            if name == "viewer_show":
+                return filter_tool_content(name, _handle_viewer_show(ViewerShow(**arguments)), call_id)
+
+            if name == "viewer_note":
+                return filter_tool_content(name, _handle_viewer_note(ViewerNote(**arguments)), call_id)
+
+            if name == "viewer_state":
+                return filter_tool_content(name, _handle_viewer_state(ViewerState(**arguments)), call_id)
 
             if name == "read_debugger_log":
                 # Off the loop: a log can be tens of MiB.
@@ -866,13 +936,17 @@ def _create_server(
 
     def _handle_run_drgn_command(args, server_timeout) -> list[TextContent]:
         session = _require_session(args.session_id, "drgn")
-        output = session.run(args.code)
+        with _viewer_lock(args.session_id):
+            output = session.run(args.code)
+        _mirror(args.session_id, args.code, output)
         return [TextContent(type="text", text=f"Code:\n```python\n{args.code}\n```\n\nOutput:\n```\n{output}\n```")]
 
     def _handle_run_gdb_command(args, server_timeout) -> list[TextContent]:
         session = _require_session(args.session_id, "gdb")
         effective = _effective_timeout(args.timeout_seconds, CORE_COMMAND_TIMEOUT, server_timeout)
-        output = session.send_command(args.command, timeout=effective)
+        with _viewer_lock(args.session_id):
+            output = session.send_command(args.command, timeout=effective)
+        _mirror(args.session_id, args.command, "\n".join(output))
         text = f"Command: {args.command}\n\nOutput:\n```\n" + "\n".join(output) + "\n```"
         return [TextContent(type="text", text=text)]
 
@@ -888,7 +962,9 @@ def _create_server(
             pending = record.pop("pending_init", None)
             if pending:
                 init = _init_sections(session, pending, effective)
-        output = session.send_command(args.command, timeout=effective)
+        with _viewer_lock(args.session_id):
+            output = session.send_command(args.command, timeout=effective)
+        _mirror(args.session_id, args.command, "\n".join(output))
         text = f"Command: {args.command}\n\nOutput:\n```\n" + "\n".join(output) + "\n```"
         return [TextContent(type="text", text="".join(init) + text)]
 
@@ -968,6 +1044,78 @@ def _create_server(
                          "code. Pass source_dirs with the folder that holds the source to show it.")
         lines.append("Open it in a browser; it needs no network.")
         return [TextContent(type="text", text="\n".join(lines))]
+
+    def _locked(handler, args, *rest):
+        """Run a whole-session handler (a triage) while the page waits, and show it ran."""
+        with _viewer_lock(args.session_id):
+            result = handler(args, *rest)
+        _mirror(args.session_id, handler.__name__.replace("_handle_", ""),
+                "\n".join(c.text for c in result if getattr(c, "text", None)))
+        return result
+
+    def _handle_open_viewer(args: OpenViewer) -> list[TextContent]:
+        from . import viewer
+        record = _sessions.get(args.session_id)
+        if record is None:
+            raise MCPError(INVALID_PARAMS, f"No open session {args.session_id!r}. Open a dump first.")
+        v = record.get("viewer")
+        if v is None:
+            kind, session = record["kind"], record["session"]
+            dump = _dump_path(record)
+            if kind in ("cdb", "kd"):
+                backend = viewer.WindowsBackend(dump, args.source_dirs, None, kernel=kind == "kd", session=session,
+                                                triage=record.get("last_triage"))
+            elif kind == "gdb":
+                backend = viewer.GdbBackend(dump, args.source_dirs, session=session)
+            elif kind == "drgn":
+                backend = viewer.DrgnBackend(dump, args.source_dirs, session=session)
+            else:
+                raise MCPError(INVALID_PARAMS, f"A {kind} session cannot be shown in the viewer.")
+            server, url = viewer.start(backend)
+            v = record["viewer"] = {"backend": backend, "server": server, "url": url}
+        opened = _open_in_browser(v["url"]) if args.open_browser else False
+        lines = [f"Viewer for {_dump_path(record)}: {v['url']}",
+                 "Opened in the user's browser." if opened else "Give the user this address to open in a browser.",
+                 "Commands you run on this session now show on the page. Use viewer_show to move it, "
+                 "viewer_note to put findings on it, viewer_state to read what the user is looking at.",
+                 "The first view the page shows is the crash map, which runs the triage if it has not run yet."]
+        return [TextContent(type="text", text="\n".join(lines))]
+
+    def _viewer(session_id: str):
+        v = _sessions.get(session_id, {}).get("viewer")
+        if v is None:
+            raise MCPError(INVALID_PARAMS, f"Session {session_id!r} is not shown in a viewer. Call open_viewer first.")
+        return v["backend"]
+
+    def _handle_viewer_show(args: ViewerShow) -> list[TextContent]:
+        backend = _viewer(args.session_id)
+        need = {"thread": args.thread is not None or args.function, "memory": args.address,
+                "report": args.report, "note": args.note is not None}
+        if args.view in need and not need[args.view]:
+            raise MCPError(INVALID_PARAMS, {"thread": "view=thread needs thread", "memory": "view=memory needs address",
+                                            "report": "view=report needs report", "note": "view=note needs note"}[args.view])
+        event = {k: v for k, v in args.model_dump().items() if v is not None and k != "session_id"}
+        backend.hub.post("show", **event)
+        return [TextContent(type="text", text=f"The viewer now shows {args.view}"
+                            + (f" {args.thread or ''}{'' if args.frame is None else ' frame ' + str(args.frame)}"
+                               if args.view == "thread" else f" {args.address}" if args.view == "memory"
+                               else f" {args.report}" if args.view == "report" else "") + ".")]
+
+    def _handle_viewer_note(args: ViewerNote) -> list[TextContent]:
+        backend = _viewer(args.session_id)
+        note = backend.hub.note(**{k: v for k, v in args.model_dump().items() if v is not None and k != "session_id"})
+        return [TextContent(type="text", text=f"Finding {note['id']} is on the user's viewer. "
+                            f"viewer_show view=note note={note['id']} scrolls to it.")]
+
+    def _handle_viewer_state(args: ViewerState) -> list[TextContent]:
+        backend = _viewer(args.session_id)
+        state = dict(backend.hub.state)
+        if "at" in state:
+            state["seconds_ago"] = round(time.time() - state.pop("at"))
+        out = {"looking_at": state or "nothing yet (the page has not reported a view)",
+               "findings_on_page": len(backend.hub.notes),
+               "reports": [r["id"] for r in backend.reports()]}
+        return [TextContent(type="text", text=json.dumps(out, indent=2))]
 
     def _handle_close(session_id, kind, resume=None) -> list[TextContent]:
         try:
