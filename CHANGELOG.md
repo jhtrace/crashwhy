@@ -16,6 +16,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Each frame shows its registers and disassembly, a Reports tab runs the
   debugger's automatic analysis and common reports, and on Linux dumps the
   console also takes WinDbg commands (`k`, `r`, `u`, `db`, `dt`, `lm`, ...).
+- Assistants can drive the viewer over MCP. `open_viewer` opens the page on the
+  dump an MCP session already has open, sharing that debugger, so nothing is
+  loaded twice. `viewer_show` points the page at a thread, frame, address,
+  module or report; `viewer_note` pins a finding with its evidence; and
+  `viewer_state` reads back what the person is looking at. Every debugger
+  command the assistant runs shows on the page's Claude tab. The new
+  `investigate` prompt walks through that workflow.
+- The standalone `mcp-windbg.exe` opens a dump dropped on it, or asks for one
+  when started with a double-click, and shows it in the viewer. Windows dumps
+  use Microsoft's public symbol server by default.
 - `draw_crash_map` writes a session's triage as one offline HTML page, for
   every kind of dump: Windows user-mode (mini or full), Windows kernel, Linux
   core and Linux vmcore. At the top, the whole system in layers (kernel,

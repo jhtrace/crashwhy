@@ -14,6 +14,10 @@ one from your request, but this is the precise contract for each.
 | [`run_kd_command`](#run_kd_command) | Run a command on a kernel (kd) session. |
 | [`triage_threads`](#triage_threads) | Summarize every thread of a user-mode session (grouped, ranked, with lock owners), or explain a kernel dump. |
 | [`draw_crash_map`](#draw_crash_map) | Draw a session's triage as one offline HTML page: where the problem sits, memory, stacks and a step-by-step story. |
+| [`open_viewer`](#open_viewer) | Show a dump session in the dump viewer, on the same debugger. |
+| [`viewer_show`](#viewer_show) | Move the user's viewer to a thread and frame, an address, a report or a finding. |
+| [`viewer_note`](#viewer_note) | Put a finding, with its evidence, on the user's viewer. |
+| [`viewer_state`](#viewer_state) | Read what the user is looking at in the viewer. |
 | [`close_cdb_session`](#close_cdb_session) | Close a user-mode session. |
 | [`close_kd_session`](#close_kd_session) | Close a kernel session. |
 | [`send_ctrl_break`](#send_ctrl_break) | Break into a running target. |
@@ -332,6 +336,64 @@ sessions run their triage again.
 | `source_dirs` | no | Folders to find source files in when the paths in the PDB are from another machine (a build server's `D:\a\...`). Files match by name and trailing path. |
 | `story` | no | The assistant's own account of what happened, in order: each step has `text` and optionally `threads`, `functions`, `objects`, `source` (`file:line`) and `title`. Drawn as AI reasoning, after the triage's steps. |
 | `timeout_seconds` | no | Override the per-command timeout if the triage has to run. |
+
+## open_viewer
+
+Show an open session to the user in the [dump viewer](../scenarios/dump-viewer.md): the crash
+map, every thread's stack with variables, source, registers and disassembly, memory, reports
+and a console, in a local browser page. The page and the tools share one debugger, so every
+command the model runs on the session afterwards also appears on the page, under **Claude**,
+for the user to check. Works for Windows user and kernel dumps, Linux cores and vmcores.
+Calling it again returns the same page; closing the session closes it.
+
+The user's clicks can change the debugger's current thread and frame, so a model should name
+the thread in its commands (`~3kn`, `thread apply 3 bt`).
+
+| Parameter | Required | Description |
+|-----------|----------|-------------|
+| `session_id` | yes | A session from `open_cdb_dump`, `open_kd_dump`, `open_core_dump` or `open_vmcore`. |
+| `source_dirs` | no | Folders with the source, when the paths in the symbols are from another machine. |
+| `open_browser` | no | Open the page in the browser (default `true`); `false` only returns its address. |
+
+## viewer_show
+
+Move the viewer to what the model is talking about, with an optional one-line `message` shown
+to the user.
+
+| Parameter | Required | Description |
+|-----------|----------|-------------|
+| `session_id` | yes | A session shown with `open_viewer`. |
+| `view` | yes | `overview`, `thread`, `memory`, `report`, `modules`, `console` or `note`. |
+| `thread`, `frame`, `function` | for `thread` | The thread as the viewer names it (thread number for cdb and gdb, pid for a vmcore, `fault` or a thread address for a kernel dump), and a frame number or function to select. |
+| `address`, `length` | for `memory` | A hex address and how many bytes to show. |
+| `report` | for `report` | A report id such as `analyze`, `locks`, `heap`, `running`, `log`. |
+| `note` | for `note` | A finding number from `viewer_note`. |
+| `message` | no | A short line shown to the user. |
+
+## viewer_note
+
+Put one finding on the viewer, under **Claude**, with links to the thread, frame, address or
+report that shows it. `evidence` says where it comes from: `dump` (read from the dump), `code`
+(read from source or disassembly) or `inferred` (reasoning the user should check). Returns the
+finding's number.
+
+| Parameter | Required | Description |
+|-----------|----------|-------------|
+| `session_id` | yes | A session shown with `open_viewer`. |
+| `title` | yes | The claim in one line. |
+| `evidence` | yes | `dump`, `code` or `inferred`. |
+| `text` | no | What shows it. Addresses become links to the memory view. |
+| `thread`, `frame`, `address`, `report`, `source` | no | Where the evidence is. |
+
+## viewer_state
+
+What the user is looking at: the view, thread, frame, function, source line, memory address,
+report, selected text and the last console command, plus the reports the page offers. A model
+calls it when the user says "this" or "that frame".
+
+| Parameter | Required | Description |
+|-----------|----------|-------------|
+| `session_id` | yes | A session shown with `open_viewer`. |
 
 ## close_cdb_session
 

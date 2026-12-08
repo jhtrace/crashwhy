@@ -1,6 +1,6 @@
 # Prompts
 
-The server exposes three MCP prompts, one per debugging mode. Prompts are reusable
+The server exposes four MCP prompts. Prompts are reusable
 instructions your client can insert into the conversation; most clients surface them as a
 slash command or a prompt picker. Selecting one is optional, the [tools](tools.md) work
 without it.
@@ -18,6 +18,7 @@ model starts on that target, omit it and the model asks.
 | [`dump-triage`](#dump-triage) | A crash dump | `dump_path` |
 | [`remote-triage`](#remote-triage) | A live user-mode target | `connection_string` |
 | [`kernel-triage`](#kernel-triage) | A live kernel target | `connection_string` |
+| [`investigate`](#investigate) | Any dump, together with the user in the viewer | `dump_path` |
 
 ## dump-triage
 
@@ -61,3 +62,16 @@ broke into, then follows the evidence with `!process`, `!running`, and driver st
 The whole machine is halted while the session is open, so the prompt treats releasing it
 (`close_kd_session` with `resume: true`) as a required final step rather than cleanup.
 [Debug a kernel target](../scenarios/kernel-debugging.md) is the manual equivalent.
+
+## investigate
+
+Open a dump of any kind (Windows user or kernel, Linux core or vmcore), show it in the
+[dump viewer](../scenarios/dump-viewer.md) with [`open_viewer`](tools.md#open_viewer), and
+investigate it with the user: the model checks each claim with a command, moves the viewer to
+the evidence, and records it with [`viewer_note`](tools.md#viewer_note), marked as read from the
+dump, read from the code, or inferred. When the user points at something ("this frame"), the
+model reads it with [`viewer_state`](tools.md#viewer_state).
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `dump_path` | no | Path to the dump. When omitted, the model asks. |

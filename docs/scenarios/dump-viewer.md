@@ -24,6 +24,31 @@ The kind of dump is read from its first bytes, and the matching debugger runs be
 - **Reports**: the debugger's automatic analysis (`!analyze -v` on Windows) and common reports: locks, heaps, handles, processes, what each CPU was running, the kernel log, blocked tasks.
 - **Modules** and **Console**: the module list, and any debugger command.
 
+## Investigate with Claude
+
+Connect the MCP server to Claude Desktop or VS Code (see [Client configuration](../reference/clients.md)),
+then ask:
+
+```text
+Open C:\dumps\app.dmp in the viewer and find out why it crashed. Source is in C:\src\app.
+```
+
+The model opens the dump and calls [`open_viewer`](../reference/tools.md#open_viewer). From then on
+the page and the model share one debugger:
+
+- Every command the model runs shows under **Claude**, with its output.
+- The model moves the page to the thread, frame, address or report it is talking about.
+- Each finding appears under **Claude** marked as read from the dump, read from the code, or
+  inferred, with links to the evidence.
+- Ask about what is on screen ("why is this frame here?") and the model reads what you are looking at.
+
+The [`investigate`](../reference/prompts.md#investigate) prompt sets up this way of working.
+
+## Without Python
+
+`mcp-windbg.exe` is the same program as one file. Drop a dump on it, or double-click it and pick
+one. Windows dumps still need Microsoft's debugger: `winget install Microsoft.WinDbg`.
+
 ## WinDbg commands on Linux dumps
 
 On a Linux core or vmcore the console also reads WinDbg commands and runs them as gdb or drgn:

@@ -522,6 +522,13 @@ PROMPT_SPECS = {
         "argument_description": "Path to the Windows crash dump file to analyze (optional - will prompt if not provided)",
         "label": "Dump file to analyze",
     },
+    "investigate": {
+        "title": "Investigate in the Viewer",
+        "description": "Open a dump (Windows or Linux, user or kernel) in the dump viewer and investigate it with the user, showing the evidence for every finding on screen",
+        "argument": "dump_path",
+        "argument_description": "Path to the crash dump (optional - will prompt if not provided)",
+        "label": "Dump file to investigate",
+    },
     "remote-triage": {
         "title": "Live Target Investigation",
         "description": "Investigate a live user-mode target through a cdb debugging server: break in, orient, and track down a hang or crash",
