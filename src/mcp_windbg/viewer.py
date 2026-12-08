@@ -23,6 +23,7 @@ import secrets
 import socketserver
 import string
 import threading
+import time
 import urllib.parse
 import webbrowser
 from pathlib import Path
@@ -50,6 +51,51 @@ def _rows(data: bytes, base: int, missing: Sequence[int] = ()) -> Dict[str, Any]
     return {"address": f"0x{base:x}", "bytes": data.hex(), "length": len(data)}
 
 
+# --- the page and Claude ------------------------------------------------------------------
+
+class Hub:
+    """What passes between the page and an assistant driving it through the MCP server:
+    events for the page (show this, a finding, a command the assistant ran), the
+    assistant's findings, and what the person is looking at now."""
+
+    KEEP = 500
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.events: List[Dict[str, Any]] = []
+        self.seq = 0
+        self.notes: List[Dict[str, Any]] = []
+        self.state: Dict[str, Any] = {}
+
+    def post(self, kind: str, **data: Any) -> int:
+        with self.cond:
+            self.seq += 1
+            self.events.append({"seq": self.seq, "type": kind, "time": time.time(), **data})
+            del self.events[:-self.KEEP]
+            self.cond.notify_all()
+            return self.seq
+
+    def since(self, seq: int, wait: float = 0) -> Dict[str, Any]:
+        with self.cond:
+            if wait and self.seq <= seq:
+                self.cond.wait(wait)
+            return {"seq": self.seq, "events": [e for e in self.events if e["seq"] > seq]}
+
+    def note(self, **note: Any) -> Dict[str, Any]:
+        with self.cond:
+            note = {"id": len(self.notes) + 1, **note}
+            self.notes.append(note)
+        self.post("note", note=note)
+        return note
+
+    def set_state(self, state: Dict[str, Any]) -> None:
+        with self.cond:
+            allowed = {"view", "thread", "thread_title", "frame", "function", "source", "address", "report",
+                       "selection", "console"}
+            self.state = {k: v for k, v in state.items() if k in allowed}
+            self.state["at"] = time.time()
+
+
 # --- backends ---------------------------------------------------------------------------
 
 class Backend:
@@ -64,6 +110,10 @@ class Backend:
         self.symbols = symbols
         self.lock = threading.RLock()
         self._map: Optional[Dict[str, Any]] = None
+        self.hub = Hub()
+        # A session handed in belongs to whoever opened it (the MCP server): the viewer
+        # uses it but never closes or replaces it.
+        self.shared = False
 
     # Every backend gives these.
     def crash_map(self) -> Dict[str, Any]:
@@ -230,12 +280,14 @@ _KD_REPORTS = [
 class WindowsBackend(Backend):
     """cdb (user-mode) or kd (kernel) over a Windows dump."""
 
-    def __init__(self, dump, source_dirs=(), symbols=None, kernel=False):
+    def __init__(self, dump, source_dirs=(), symbols=None, kernel=False, session=None, triage=None):
         super().__init__(dump, source_dirs, symbols)
         self.kernel = kernel
         self.kind = "kd" if kernel else "cdb"
         self.platform = "windows-kernel" if kernel else "windows-user"
-        self.session = self._open()
+        self.shared = session is not None
+        self.session = session if session is not None else self._open()
+        self._triage = triage
         self._picture: Optional[Dict[str, Any]] = None
         self._lines_on = False
         self.REPORTS = _KD_REPORTS if kernel else _CDB_REPORTS
@@ -253,6 +305,8 @@ class WindowsBackend(Backend):
             try:
                 return self._run(command, timeout)
             except DebuggerExitedError:
+                if self.shared:
+                    raise
                 # An extension can take the debugger down on a damaged dump. The dump is still
                 # there: open it again, so one bad command does not end the whole viewer.
                 self.close()
@@ -282,8 +336,10 @@ class WindowsBackend(Backend):
                 self._picture = kernel_triage.picture(k, report)
                 self._map = crash_map.build_picture_model(self._picture, source_dirs=self.source_dirs)
             else:
-                with self.lock:
-                    triage = tt.run_triage(self.session, 600)
+                triage = self._triage
+                if triage is None:
+                    with self.lock:
+                        triage = tt.run_triage(self.session, 600)
                 self._map = crash_map.build_model(triage, source_dirs=self.source_dirs)
         return self._map
 
@@ -386,6 +442,8 @@ class WindowsBackend(Backend):
         return "\n".join(self.run(text))
 
     def close(self):
+        if self.shared:
+            return
         try:
             self.session.shutdown()
         except Exception:
@@ -396,10 +454,12 @@ class GdbBackend(Backend):
     kind = "gdb"
     platform = "linux-core"
 
-    def __init__(self, dump, source_dirs=(), symbols=None, executable=None):
+    def __init__(self, dump, source_dirs=(), symbols=None, executable=None, session=None):
         super().__init__(dump, source_dirs, symbols)
         from .gdb_session import GDBSession
-        self.session = GDBSession(dump, executable=executable, solib_search_path=symbols, timeout=600)
+        self.shared = session is not None
+        self.session = session if session is not None else \
+            GDBSession(dump, executable=executable, solib_search_path=symbols, timeout=600)
 
     REPORTS = [
         {"id": "analyze", "title": "Automatic analysis", "about": "The triage, then the signal, the faulting "
@@ -621,17 +681,19 @@ class GdbBackend(Backend):
         return "\n".join(self.run(text))
 
     def close(self):
-        self.session.shutdown()
+        if not self.shared:
+            self.session.shutdown()
 
 
 class DrgnBackend(Backend):
     kind = "drgn"
     platform = "linux-kernel"
 
-    def __init__(self, dump, source_dirs=(), symbols=None, vmlinux=None):
+    def __init__(self, dump, source_dirs=(), symbols=None, vmlinux=None, session=None):
         super().__init__(dump, source_dirs, symbols)
         from .vmcore_triage import VmcoreSession
-        self.session = VmcoreSession(dump, vmlinux)
+        self.shared = session is not None
+        self.session = session if session is not None else VmcoreSession(dump, vmlinux)
         self.prog = self.session.prog
 
     def crash_map(self):
@@ -1023,12 +1085,26 @@ def detect(dump: str) -> str:
     raise ValueError(f"{dump}: not a dump this viewer knows (Windows .dmp, Linux core, vmcore)")
 
 
+MS_SYMBOLS = "https://msdl.microsoft.com/download/symbols"
+
+
+def windows_symbols(symbols: Optional[str]) -> str:
+    """The person's symbol folders, then Microsoft's symbol server through a local cache,
+    unless they already named a server or set _NT_SYMBOL_PATH. Without Windows' own
+    symbols the stacks through ntdll and nt are guesses."""
+    given = [p for p in (symbols or "").split(";") if p]
+    if any(p.lower().startswith(("srv*", "symsrv*", "cache*")) for p in given) or os.environ.get("_NT_SYMBOL_PATH"):
+        return ";".join(given)
+    cache = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "mcp-windbg" / "symbols"
+    return ";".join(given + [f"srv*{cache}*{MS_SYMBOLS}"])
+
+
 def open_backend(dump: str, kind: Optional[str] = None, source_dirs: Sequence[str] = (),
                  symbols: Optional[str] = None, executable: Optional[str] = None,
                  vmlinux: Optional[str] = None) -> Backend:
     kind = kind or detect(dump)
     if kind in ("cdb", "kd"):
-        return WindowsBackend(dump, source_dirs, symbols, kernel=kind == "kd")
+        return WindowsBackend(dump, source_dirs, windows_symbols(symbols), kernel=kind == "kd")
     if kind == "gdb":
         return GdbBackend(dump, source_dirs, symbols, executable)
     if kind == "drgn":
@@ -1120,6 +1196,14 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 return self._json(b.reports())
             if url.path == "/api/report":
                 return self._json({"output": b.report(arg("id"))})
+            if url.path == "/api/events":
+                wait = min(float(arg("wait", "0")), 25.0)
+                return self._json(b.hub.since(int(arg("since", "0")), wait))
+            if url.path == "/api/notes":
+                return self._json(b.hub.notes)
+            if url.path == "/api/state" and body is not None:
+                b.hub.set_state(body)
+                return self._json({"ok": True})
             if url.path == "/api/command" and body is not None:
                 return self._json(b.console(str(body.get("command", ""))))
             return self._send(404, b"not found", "text/plain")

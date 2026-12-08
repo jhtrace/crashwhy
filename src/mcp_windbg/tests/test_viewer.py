@@ -233,3 +233,10 @@ def test_windows_backend_reopens_a_debugger_that_exited(monkeypatch):
     assert b.run("!flaky") == ["ran !flaky"]  # reopened once, then it worked
     assert "twice" in b.run("!crash")[0]
     assert b.run("k") == ["ran k"]
+
+
+def test_windows_symbols_add_microsoft_server(monkeypatch):
+    monkeypatch.delenv("_NT_SYMBOL_PATH", raising=False)
+    path = viewer.windows_symbols(r"C:\build\pdb")
+    assert path.startswith("C:\\build\\pdb;srv*") and path.endswith(viewer.MS_SYMBOLS)
+    assert viewer.windows_symbols("srv*C:\\s*https://example") == "srv*C:\\s*https://example"
