@@ -1,0 +1,1005 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Crash map</title>
+<style>
+:root {
+  color-scheme: light;
+  --bg: #f6f6f4;
+  --panel: #ffffff;
+  --text: #191919;
+  --muted: #666666;
+  --line: #e2e2de;
+  --code-bg: #f1f1ee;
+  --dump: #0b8fb0;
+  --code: #6a5ae0;
+  --inferred: #d9730d;
+  --ai: #c03b8a;
+  --hit: #fff3c4;
+  /* The map sits on its own dark backdrop in both themes. */
+  --bad: #d23c4b;
+  --bad-bg: #fde8ea;
+  --warn-bg: #fff1e0;
+  --chip: #f1f1ee;
+  --user-side: #eef6fb;
+  --kernel-side: #f3f0fb;
+  --map-bg: #070a14;
+  --map-glow: #16203d;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #111214;
+    --panel: #1a1b1e;
+    --text: #ececec;
+    --muted: #9c9c9c;
+    --line: #2c2d31;
+    --code-bg: #222327;
+    --dump: #3cc8e6;
+    --code: #9a8cff;
+    --inferred: #ffa040;
+    --ai: #ff6fbf;
+    --hit: #4a3f12;
+    --bad: #ff6b78;
+    --bad-bg: #3a1a1e;
+    --warn-bg: #3a2a14;
+    --chip: #242529;
+    --user-side: #16222b;
+    --kernel-side: #1f1b2c;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+main { max-width: 1440px; margin: 0 auto; padding: 20px 16px 48px; }
+h1 { font-size: 21px; margin: 0 0 2px; }
+h2 { font-size: 15px; margin: 0 0 8px; }
+code { font: 12.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+.muted { color: var(--muted); }
+.top { display: flex; flex-wrap: wrap; gap: 8px 24px; align-items: flex-end; justify-content: space-between; margin-bottom: 14px; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 13px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.swatch { width: 22px; height: 0; border-top: 3px solid; display: inline-block; }
+.swatch.dashed { border-top-style: dashed; }
+.layout { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 16px; align-items: start; }
+@media (max-width: 960px) { .layout { grid-template-columns: minmax(0, 1fr); } }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+.map {
+  position: relative; border-radius: 10px; overflow: hidden;
+  background: radial-gradient(ellipse at 50% 30%, var(--map-glow), var(--map-bg) 70%);
+  height: min(72vh, 760px); min-height: 380px; touch-action: none;
+}
+.map canvas { display: block; width: 100%; height: 100%; cursor: grab; }
+.map canvas.dragging { cursor: grabbing; }
+.toolbar { position: absolute; top: 10px; left: 10px; display: flex; gap: 6px; flex-wrap: wrap; }
+.toolbar button, .controls button {
+  font: inherit; font-size: 13px; padding: 4px 10px; border-radius: 6px; cursor: pointer;
+  border: 1px solid rgba(255,255,255,0.18); background: rgba(20,26,46,0.85); color: #e4e9f7;
+}
+.toolbar button.on { background: #e4e9f7; color: #0b1020; }
+.tip {
+  position: absolute; pointer-events: none; display: none; max-width: 340px; z-index: 2;
+  background: rgba(10,14,28,0.95); color: #e4e9f7; border: 1px solid rgba(255,255,255,0.15);
+  border-radius: 6px; padding: 6px 8px; font-size: 12px;
+}
+.story { position: sticky; top: 12px; display: flex; flex-direction: column; gap: 12px; }
+.step-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.badge { font-size: 11.5px; font-weight: 600; padding: 1px 8px; border-radius: 999px; border: 1.5px solid; white-space: nowrap; }
+.badge.dump { color: var(--dump); border-color: var(--dump); }
+.badge.code { color: var(--code); border-color: var(--code); }
+.badge.inferred { color: var(--inferred); border-color: var(--inferred); border-style: dashed; }
+.badge.ai { color: var(--ai); border-color: var(--ai); border-style: dashed; }
+.step-title { font-weight: 600; font-size: 13px; color: var(--muted); }
+.step-text { font-size: 14.5px; margin: 4px 0 8px; }
+.controls { display: flex; gap: 6px; align-items: center; }
+.controls button { background: var(--panel); color: var(--text); border-color: var(--line); }
+.controls .count { margin-left: auto; font-size: 12px; color: var(--muted); }
+ol.steps { margin: 0; padding: 0; list-style: none; max-height: 42vh; overflow: auto; position: relative; }
+ol.steps li {
+  display: grid; grid-template-columns: 22px 1fr; gap: 6px; padding: 6px 6px; border-radius: 6px;
+  cursor: pointer; font-size: 13px; border-left: 3px solid transparent;
+}
+ol.steps li:hover { background: var(--code-bg); }
+ol.steps li.on { background: var(--code-bg); }
+ol.steps li.dump { border-left-color: var(--dump); }
+ol.steps li.code { border-left-color: var(--code); }
+ol.steps li.inferred { border-left: 3px dashed var(--inferred); }
+ol.steps li.ai { border-left: 3px dashed var(--ai); }
+ol.steps .n { color: var(--muted); font-variant-numeric: tabular-nums; }
+ol.steps .t { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+pre.src {
+  margin: 6px 0 0; padding: 6px 0; background: var(--code-bg); border-radius: 6px; overflow-x: auto;
+  font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+pre.src div { padding: 0 10px; white-space: pre; }
+pre.src div.hit { background: var(--hit); }
+pre.src div.near { background: color-mix(in srgb, var(--hit) 40%, transparent); }
+pre.src .ln { display: inline-block; width: 3.2em; color: var(--muted); user-select: none; }
+.srcname { font-size: 12px; color: var(--muted); margin-top: 6px; overflow-wrap: anywhere; }
+.detail dl { margin: 6px 0 0; display: grid; grid-template-columns: max-content 1fr; gap: 2px 10px; font-size: 13px; }
+.detail dt { color: var(--muted); }
+.detail dd { margin: 0; overflow-wrap: anywhere; }
+.detail ul { margin: 4px 0 0; padding-left: 18px; font-size: 13px; }
+.below { margin-top: 16px; display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+.note { font-size: 12.5px; color: var(--muted); }
+.overview { margin-bottom: 16px; }
+.verdict { display: flex; gap: 10px; align-items: flex-start; font-size: 15px; margin-bottom: 12px; }
+.verdict .pin { flex: none; margin-top: 4px; width: 12px; height: 12px; border-radius: 50%; background: var(--bad); box-shadow: 0 0 0 4px var(--bad-bg); }
+.os { display: grid; gap: 8px; }
+.layer { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 10px; align-items: start; }
+@media (max-width: 700px) { .layer { grid-template-columns: minmax(0, 1fr); } }
+.layer.kernel { background: var(--kernel-side); }
+.layer.user { background: var(--user-side); }
+.layer.absent { background: transparent; border-style: dashed; color: var(--muted); }
+.layer.hot { border-color: var(--bad); border-width: 2px; }
+.layer .name { font-weight: 600; font-size: 13px; }
+.layer .name small { display: block; font-weight: 400; color: var(--muted); }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.chips .group { font-size: 11.5px; color: var(--muted); margin: 0 2px 0 6px; }
+.chips .group:first-child { margin-left: 0; }
+.chip { font: inherit; font-size: 12.5px; padding: 2px 9px; border-radius: 999px; border: 1.5px solid var(--line); background: var(--panel); color: var(--text); cursor: pointer; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.chip.yours { border-color: var(--dump); }
+.chip.vendor { border-color: var(--code); }
+.chip.system { color: var(--muted); }
+.chip.quiet { color: var(--muted); border-style: dashed; }
+.chip.involved { background: var(--warn-bg); border-color: var(--inferred); }
+.chip.hot { background: var(--bad-bg); border-color: var(--bad); font-weight: 600; }
+.chip.lit { outline: 2px solid var(--inferred); outline-offset: 1px; }
+.chip .tag { font-size: 11px; font-weight: 600; color: var(--bad); margin-left: 4px; }
+.memory svg { width: 100%; max-width: 920px; height: auto; display: block; }
+.memory .cap { font-size: 13.5px; margin: 6px 0 0; }
+</style>
+</head>
+<body>
+<main>
+  <div class="top">
+    <div>
+      <h1 id="title">Crash map</h1>
+      <div class="muted" id="subtitle"></div>
+    </div>
+    <div class="legend">
+      <span><i class="swatch" style="border-color: var(--dump)"></i>Read from the dump</span>
+      <span><i class="swatch" style="border-color: var(--code)"></i>Read from the code</span>
+      <span><i class="swatch dashed" style="border-color: var(--inferred)"></i>Inferred, check it</span>
+      <span id="legend-ai" hidden><i class="swatch dashed" style="border-color: var(--ai)"></i>AI's reasoning</span>
+    </div>
+  </div>
+
+  <section class="panel overview" id="overview">
+    <div class="verdict" id="verdict" hidden><span class="pin"></span><div id="verdict-text"></div></div>
+    <div class="os" id="os"></div>
+  </section>
+  <section class="panel memory" id="memory" hidden style="margin-bottom:16px">
+    <h2 id="memory-title">Memory</h2>
+    <div id="memory-svg"></div>
+    <p class="cap" id="memory-cap"></p>
+  </section>
+
+  <div class="layout">
+    <div>
+      <div class="map" id="map">
+        <canvas id="canvas"></canvas>
+        <div class="toolbar">
+          <button id="b2d" class="on">2D</button>
+          <button id="b3d">3D</button>
+          <button id="bfit">Whole map</button>
+          <button id="bbg">Quiet threads</button>
+        </div>
+        <div class="tip" id="tip"></div>
+      </div>
+      <div class="note" id="hint" style="margin-top:6px">Each column is a thread group: the frame it is stopped in is at the top. Click a frame or an object for details. Drag to move, scroll to zoom.</div>
+      <div class="below">
+        <div class="panel detail" id="detail">
+          <h2>Details</h2>
+          <div class="muted">Click a frame or an object on the map.</div>
+        </div>
+        <div class="panel" id="about">
+          <h2>How to read this</h2>
+          <p class="note">A dump is one moment: where every thread was when it was taken. Solid lines and blue or violet steps are read from the dump or from the program's code. Orange dashed steps are the reasoning that joins them into an order of events; they are the part to check against your source.</p>
+          <div id="warnings"></div>
+        </div>
+      </div>
+    </div>
+
+    <aside class="story">
+      <div class="panel">
+        <div class="step-head">
+          <span class="step-title" id="step-title">Story</span>
+          <span class="badge" id="step-badge"></span>
+        </div>
+        <div class="step-text" id="step-text"></div>
+        <div id="step-src"></div>
+        <div class="controls" style="margin-top: 10px">
+          <button id="prev" aria-label="Previous step">&#9664;</button>
+          <button id="play">Play</button>
+          <button id="next" aria-label="Next step">&#9654;</button>
+          <span class="count" id="count"></span>
+        </div>
+      </div>
+      <div class="panel">
+        <h2>Steps</h2>
+        <ol class="steps" id="steps"></ol>
+      </div>
+    </aside>
+  </div>
+</main>
+
+<script type="application/json" id="data">{"title": "fuzz_pkcs15init, SIGABRT", "platform": "linux-core", "thread_count": 1, "group_count": 1, "user_modules": ["fuzz_pkcs15init"], "third_party": [], "findings": ["**Heap corruption detected by glibc** (\"free(): invalid next size (fast)\") in `pgp_free_blob (card-openpgp.c:1144)`. glibc checks a block only when it is freed or reused, so the code that broke it ran earlier."], "warnings": [], "towers": [{"id": "t0", "threads": [1], "title": "thread 1", "label": "got SIGABRT", "state": "got SIGABRT", "score": 100, "event": true, "row": 0, "notes": [], "frames": [{"pos": 0, "name": "libc.so.6!raise", "short": "raise", "user": false, "module": "libc.so.6", "id": "t0f0"}, {"pos": 1, "name": "4 system frames", "short": "4 system frames", "user": false, "fold": ["abort", "libc.so.6+0x6ac3e", "libc.so.6+0x72ccc", "libc.so.6+0x7457c"], "module": "libc.so.6", "id": "t0f1"}, {"pos": 5, "name": "pgp_free_blob", "short": "pgp_free_blob", "user": true, "module": "fuzz_pkcs15init", "source": "/src/opensc/src/libopensc/card-openpgp.c:1144", "ret": true, "id": "t0f5"}, {"pos": 6, "name": "pgp_free_blobs", "short": "pgp_free_blobs", "user": true, "module": "fuzz_pkcs15init", "source": "/src/opensc/src/libopensc/card-openpgp.c:1165", "ret": true, "repeat": 3, "id": "t0f6"}, {"pos": 9, "name": "pgp_finish", "short": "pgp_finish", "user": true, "module": "fuzz_pkcs15init", "source": "/src/opensc/src/libopensc/card-openpgp.c:951", "ret": true, "id": "t0f9"}, {"pos": 10, "name": "sc_disconnect_card", "short": "sc_disconnect_card", "user": true, "module": "fuzz_pkcs15init", "source": "/src/opensc/src/libopensc/card.c:417", "ret": true, "id": "t0f10"}, {"pos": 11, "name": "LLVMFuzzerTestOneInput", "short": "LLVMFuzzerTestOneInput", "user": true, "module": "fuzz_pkcs15init", "source": "/src/opensc/src/tests/fuzzing/fuzz_pkcs15init.c:364", "ret": true, "id": "t0f11"}, {"pos": 12, "name": "ExecuteCallback", "short": "ExecuteCallback", "user": true, "module": "fuzz_pkcs15init", "source": "/src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611", "ret": true, "id": "t0f12"}, {"pos": 13, "name": "RunOneTest", "short": "RunOneTest", "user": true, "module": "fuzz_pkcs15init", "source": "/src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324", "ret": true, "id": "t0f13"}, {"pos": 14, "name": "FuzzerDriver", "short": "FuzzerDriver", "user": true, "module": "fuzz_pkcs15init", "source": "/src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860", "ret": true, "id": "t0f14"}, {"pos": 15, "name": "main", "short": "main", "user": true, "module": "fuzz_pkcs15init", "source": "/src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20", "ret": true, "id": "t0f15"}], "crash": "t0f5"}], "objects": [], "links": [], "steps": [{"evidence": "dump", "title": "What the dump shows", "text": "Thread 1 got SIGABRT in pgp_free_blob (card-openpgp.c:1144).", "frames": ["t0f5"], "objects": [], "links": [], "towers": ["t0"], "source": "/src/opensc/src/libopensc/card-openpgp.c:1144"}, {"evidence": "dump", "title": "What the dump shows", "text": "Glibc said: \"free(): invalid next size (fast)\".", "frames": [], "objects": [], "links": [], "towers": [], "source": null}, {"evidence": "inferred", "title": "Most likely cause", "text": "**Heap corruption detected by glibc** (\"free(): invalid next size (fast)\") in `pgp_free_blob (card-openpgp.c:1144)`. glibc checks a block only when it is freed or reused, so the code that broke it ran earlier.", "frames": ["t0f5"], "objects": [], "links": [], "towers": ["t0"], "source": "card-openpgp.c:1144"}], "sources": {}, "system": {"platform": "linux-core", "process": {"name": "fuzz_pkcs15init", "pid": 20341}, "kernel_in_dump": false, "user_in_dump": true, "modules": [{"name": "fuzz_pkcs15init", "kind": "yours", "side": "user", "towers": ["t0"], "hot": true, "involved": true}, {"name": "libc.so.6", "kind": "system", "side": "user", "towers": ["t0"], "hot": false, "involved": false}], "threads": [{"tower": "t0", "title": "thread 1", "label": "got SIGABRT", "event": true, "row": 0, "count": 1}], "hot": {"tower": "t0", "frame": "t0f5", "module": "fuzz_pkcs15init", "side": "user", "towers": ["t0"]}, "verdict": "**Heap corruption detected by glibc** (\"free(): invalid next size (fast)\") in `pgp_free_blob (card-openpgp.c:1144)`. glibc checks a block only when it is freed or reused, so the code that broke it ran earlier."}, "memory": null}</script>
+<script>
+"use strict";
+const D = JSON.parse(document.getElementById("data").textContent);
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? "" : s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+// Full source paths are long; the step text names just the file and line.
+const shortPaths = s => String(s == null ? "" : s).replace(/(?:[A-Za-z]:)?(?:[\\/][^\s()\\/:]+)+[\\/]([^\s()\\/:]+:\d+)/g, "$1");
+// WinDbg writes 64-bit addresses as ffff9781`d55b4000; that backtick is not markup.
+const rich = s => esc(shortPaths(String(s == null ? "" : s).replace(/\b([0-9a-fA-F]{8})`([0-9a-fA-F]{8})\b/g, "$1$2"))).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>");
+const KIND_LABEL = { dump: "Dump", code: "Code", inferred: "Inferred", ai: "AI" };
+
+// ---- Colors on the dark map ----
+const MAP = {
+  dump: "#48d6f0", code: "#a698ff", inferred: "#ffa040", ai: "#ff6fbf",
+  user: [72, 214, 240], system: [92, 104, 140], fold: [60, 68, 96], crash: [255, 95, 109],
+  text: "#e4e9f7", muted: "rgba(228,233,247,0.55)",
+  object: { pointer: [80, 220, 170], buffer: [80, 220, 170], "critical section": [255, 180, 84],
+            "SRW lock": [255, 180, 84], lock: [255, 180, 84], handle: [255, 210, 120], variable: [80, 220, 170],
+            function: [170, 160, 255], other: [180, 190, 220] },
+};
+
+// ---- Header ----
+$("title").textContent = D.title;
+$("subtitle").textContent = `${D.thread_count} threads in ${D.group_count} groups` +
+  (D.user_modules && D.user_modules.length ? `. Your code: ${D.user_modules.slice(0, 4).join(", ")}` : "");
+document.title = "Crash map: " + D.title;
+if (D.steps.some(s => s.evidence === "ai")) $("legend-ai").hidden = false;
+if (D.towers.some(t => t.row === 1)) {
+  const quiet = D.towers.filter(t => t.row === 1).reduce((n, t) => n + t.threads.length, 0);
+  $("bbg").textContent = `Quiet threads (${quiet})`;
+} else $("bbg").hidden = true;
+if (D.warnings && D.warnings.length) {
+  $("warnings").innerHTML = "<h2 style='margin-top:10px'>Limits</h2><ul class='note'>" +
+    D.warnings.map(w => `<li>${rich(w)}</li>`).join("") + "</ul>";
+}
+
+// ---- Sources ----
+function parseRef(ref) {
+  const m = /^(.*):(\d+)$/.exec(ref || "");
+  return m ? { path: m[1], line: +m[2] } : null;
+}
+function baseName(path) { return path.split(/[\\/]/).pop(); }
+// Source lines that are exact (an instruction the code analysis found, or the
+// faulting frame) versus return points read off a stack.
+const exactRefs = new Set(), retRefs = new Set();
+for (const o of D.objects) for (const t of o.touchers || []) for (const s of Object.values(t.sources || {})) exactRefs.add(s);
+for (const t of D.towers) for (const f of t.frames) if (f.source) (f.ret ? retRefs : exactRefs).add(f.source);
+function snippet(ref) {
+  const r = parseRef(ref);
+  if (!r) return "";
+  const ret = retRefs.has(ref) && !exactRefs.has(ref);
+  const file = D.sources[r.path];
+  const name = `<div class="srcname">${esc(baseName(r.path))}:${r.line} <span title="${esc(r.path)}">(${esc(r.path)})</span></div>`;
+  if (!file || file[r.line] === undefined) return name + `<div class="note">Source not found on this machine: point the tool at your source folder to see the line.</div>`;
+  const rows = [];
+  let call = 0;
+  if (ret) for (let n = r.line - 1; n >= r.line - 3; n--) if (file[n] !== undefined && file[n].trim()) { call = n; break; }
+  for (let n = r.line - 4; n <= r.line + 3; n++) {
+    if (file[n] === undefined) continue;
+    const cls = ret ? (n === call ? "hit" : n === r.line ? "near" : "") : (n === r.line ? "hit" : "");
+    rows.push(`<div class="${cls}"><span class="ln">${n}</span>${esc(file[n])}</div>`);
+  }
+  const note = ret ? `<div class="note">A stack frame records where the call returns to (line ${r.line}); the call itself is usually the line above, highlighted.</div>` : "";
+  return name + `<pre class="src">${rows.join("")}</pre>` + note;
+}
+
+// ---- World layout ----
+const W = 176, H = 30, DEPTH = 56, GAP = 64, BACK = 720;
+const towers = D.towers;
+const frameById = {}, towerById = {}, objById = {};
+const front = towers.filter(t => t.row === 0), back = towers.filter(t => t.row === 1);
+function placeRow(row, z, spacing) {
+  const width = (row.length - 1) * spacing;
+  row.forEach((t, i) => {
+    t.x = -width / 2 + i * spacing; t.z = z;
+    const n = t.frames.length;
+    t.frames.forEach((f, k) => {
+      const level = n - 1 - k;               // innermost frame on top
+      f.tower = t; f.level = level;
+      f.x = t.x; f.z = z; f.y0 = -level * H; f.y1 = -(level + 1) * H + 3;
+      frameById[f.id] = f;
+    });
+    t.height = n * H;
+    towerById[t.id] = t;
+  });
+}
+placeRow(front, 0, W + GAP);
+placeRow(back, BACK, W + GAP * 0.6);
+const tallest = Math.max(H * 4, ...front.map(t => t.height));
+// Objects float above the towers, near the frames they join.
+const objects = D.objects;
+objects.forEach(o => {
+  objById[o.id] = o;
+  const xs = D.links.filter(l => l.to === o.id && frameById[l.from]).map(l => frameById[l.from].x);
+  o.x = xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0;
+  o.y = -tallest - 120; o.z = 0;
+});
+objects.sort((a, b) => a.x - b.x);
+for (let i = 1; i < objects.length; i++) {
+  if (objects[i].x - objects[i - 1].x < 230) objects[i].x = objects[i - 1].x + 230;
+}
+if (objects.length) {
+  const shift = (objects[0].x + objects[objects.length - 1].x) / 2 - (objects.length > 1 ? 0 : objects[0].x);
+  if (objects.length > 1) objects.forEach(o => (o.x -= shift * 0.5));
+}
+
+// ---- Camera ----
+const canvas = $("canvas"), ctx = canvas.getContext("2d");
+const view = { yaw: 0, pitch: 0, zoom: 1, panX: 0, panY: 0, focus: { x: 0, y: -tallest / 2, z: 0 }, threeD: false, persp: 0 };
+const goal = { yaw: 0, pitch: 0, zoom: 1, panX: 0, panY: 0, focus: { x: 0, y: -tallest / 2, z: 0 }, persp: 0 };
+let showBack = false;
+let size = { w: 800, h: 600 };
+
+function resize() {
+  const ratio = window.devicePixelRatio || 1;
+  size = { w: canvas.clientWidth, h: canvas.clientHeight };
+  canvas.width = size.w * ratio; canvas.height = size.h * ratio;
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  dirty = true;
+}
+function project(x, y, z) {
+  const f = view.focus;
+  const dx = x - f.x, dy = y - f.y, dz = z - f.z;
+  const cy = Math.cos(view.yaw), sy = Math.sin(view.yaw);
+  const cp = Math.cos(view.pitch), sp = Math.sin(view.pitch);
+  const x1 = dx * cy - dz * sy, z1 = dx * sy + dz * cy;
+  const y1 = dy * cp - z1 * sp, z2 = dy * sp + z1 * cp;
+  const p = 1 + view.persp * (1400 / (1400 + z2) - 1);
+  const s = p * view.zoom;
+  return { x: size.w / 2 + view.panX + x1 * s, y: size.h / 2 + view.panY + y1 * s, d: z2, s };
+}
+
+// Fit the camera to world points.
+function fitTo(points, keepAngles) {
+  if (!points.length) return;
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  for (const p of points) {
+    minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]);
+    minY = Math.min(minY, p[1]); maxY = Math.max(maxY, p[1]);
+    minZ = Math.min(minZ, p[2]); maxZ = Math.max(maxZ, p[2]);
+  }
+  goal.focus = { x: (minX + maxX) / 2, y: (minY + maxY) / 2, z: view.threeD ? (minZ + maxZ) / 2 : 0 };
+  const spanX = (maxX - minX) + W + 80, spanY = (maxY - minY) + 160;
+  goal.zoom = Math.max(0.18, Math.min(1.6, Math.min(size.w / spanX, size.h / spanY) * (view.threeD ? 0.8 : 0.95)));
+  goal.panX = goal.panY = 0;
+  if (!keepAngles && view.threeD) { goal.yaw = -0.55; goal.pitch = 0.38; }
+  dirty = true;
+}
+function allPoints() {
+  const pts = [];
+  for (const t of towers) {
+    if (t.row === 1 && !showBack) continue;
+    pts.push([t.x - W / 2, 0, t.z], [t.x + W / 2, -t.height, t.z]);
+  }
+  for (const o of objects) pts.push([o.x, o.y - 30, o.z]);
+  return pts;
+}
+function fitAll() { fitTo(allPoints()); }
+
+function stepPoints(step) {
+  const pts = [];
+  for (const id of step.frames) {
+    const f = frameById[id]; if (!f) continue;
+    pts.push([f.x - W / 2, f.y0, f.z], [f.x + W / 2, f.y1, f.z]);
+  }
+  for (const id of step.objects) { const o = objById[id]; if (o) pts.push([o.x - 90, o.y - 30, o.z], [o.x + 90, o.y + 30, o.z]); }
+  for (const id of step.links || []) {
+    const l = D.links.find(k => k.id === id); if (!l) continue;
+    const f = frameById[l.from], o = objById[l.to];
+    if (f) pts.push([f.x, f.y1, f.z]); if (o) pts.push([o.x, o.y, o.z]);
+  }
+  if (!pts.length) for (const id of step.towers) {
+    const t = towerById[id]; if (t) pts.push([t.x - W / 2, 0, t.z], [t.x + W / 2, -t.height, t.z]);
+  }
+  return pts;
+}
+
+// ---- State ----
+let current = -1, selected = null, hover = null, dirty = true, playing = null, dash = 0;
+
+function lit() {
+  const s = current >= 0 ? D.steps[current] : spot;
+  if (!s) return null;
+  return { frames: new Set(s.frames), objects: new Set(s.objects), links: new Set(s.links), towers: new Set(s.towers), evidence: s.evidence };
+}
+
+// ---- Drawing ----
+function rgba(c, a) { return `rgba(${c[0]},${c[1]},${c[2]},${a})`; }
+function shade(c, k) { return [Math.round(c[0] * k), Math.round(c[1] * k), Math.round(c[2] * k)]; }
+
+function boxFaces(f) {
+  const x0 = f.x - W / 2, x1 = f.x + W / 2, y0 = f.y0, y1 = f.y1;
+  const z0 = f.z - DEPTH / 2, z1 = f.z + DEPTH / 2;
+  const P = (x, y, z) => project(x, y, z);
+  const v = {
+    a: P(x0, y0, z0), b: P(x1, y0, z0), c: P(x1, y1, z0), d: P(x0, y1, z0),
+    e: P(x0, y0, z1), g: P(x1, y0, z1), h: P(x1, y1, z1), i: P(x0, y1, z1),
+  };
+  return {
+    front: [v.a, v.b, v.c, v.d], back: [v.g, v.e, v.i, v.h],
+    top: [v.d, v.c, v.h, v.i], bottom: [v.e, v.g, v.b, v.a],
+    left: [v.e, v.a, v.d, v.i], right: [v.b, v.g, v.h, v.c],
+    depth: (v.a.d + v.h.d) / 2, scale: v.a.s,
+  };
+}
+function facing(poly) {
+  let area = 0;
+  for (let i = 0; i < poly.length; i++) {
+    const p = poly[i], q = poly[(i + 1) % poly.length];
+    area += p.x * q.y - q.x * p.y;
+  }
+  return area < 0;
+}
+function fillPoly(poly, fill, stroke, width, dashed) {
+  ctx.beginPath();
+  poly.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)));
+  ctx.closePath();
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.setLineDash(dashed ? [6, 4] : []); ctx.lineWidth = width || 1; ctx.strokeStyle = stroke; ctx.stroke(); ctx.setLineDash([]); }
+}
+function fitText(text, max) {
+  if (ctx.measureText(text).width <= max) return text;
+  let lo = 0, hi = text.length;
+  while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (ctx.measureText(text.slice(0, mid) + "...").width <= max) lo = mid; else hi = mid - 1; }
+  return text.slice(0, lo) + "...";
+}
+
+function frameColor(f) {
+  if (f.fold) return MAP.fold;
+  if (f.tower.crash === f.id) return MAP.crash;
+  return f.user ? MAP.user : MAP.system;
+}
+
+function caption(t, L) {
+  const anyLit = !!L;
+  const p = project(t.x, 8, t.z);
+  if (p.s < 0.2) return;
+  const isLit = L && L.towers.has(t.id);
+  const alpha = anyLit ? (isLit ? 1 : 0.3) : (t.row === 1 ? 0.5 : 0.95);
+  const fs = Math.max(9, Math.min(13, 13 * p.s));
+  ctx.textAlign = "center"; ctx.textBaseline = "top";
+  ctx.font = `600 ${fs}px system-ui, sans-serif`;
+  ctx.fillStyle = t.event ? `rgba(255,120,130,${alpha})` : `rgba(228,233,247,${alpha})`;
+  const maxw = (W + GAP * 0.8) * p.s;
+  ctx.fillText(fitText(t.title, maxw), p.x, p.y);
+  ctx.font = `${fs * 0.9}px system-ui, sans-serif`;
+  ctx.fillStyle = `rgba(228,233,247,${alpha * 0.6})`;
+  ctx.fillText(fitText(t.label, maxw), p.x, p.y + fs * 1.3);
+}
+
+function draw() {
+  ctx.clearRect(0, 0, size.w, size.h);
+  const L = lit();
+  const anyLit = !!L;
+  const hits = [];
+
+  // Ground line under each row.
+  for (const t of towers) {
+    if (t.row === 1 && !showBack) continue;
+    const a = project(t.x - W / 2 - 10, 2, t.z), b = project(t.x + W / 2 + 10, 2, t.z);
+    ctx.strokeStyle = "rgba(228,233,247,0.15)"; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+  }
+
+  // Boxes, far first.
+  const boxes = [];
+  for (const t of towers) {
+    if (t.row === 1 && !showBack) continue;
+    for (const f of t.frames) boxes.push({ f, faces: boxFaces(f) });
+  }
+  boxes.sort((p, q) => q.faces.depth - p.faces.depth);
+  const captioned = new Set();
+  for (const { f, faces } of boxes) {
+    const isLit = L && L.frames.has(f.id);
+    const inTower = L && L.towers.has(f.tower.id);
+    const isSel = selected && selected.type === "frame" && selected.item === f;
+    let alpha = anyLit ? (isLit ? 1 : inTower ? 0.55 : 0.18) : (f.tower.row === 1 ? 0.45 : 0.9);
+    if (isSel) alpha = 1;
+    const base = frameColor(f);
+    const fill = rgba(shade(base, f.user || f.tower.crash === f.id ? 0.55 : 0.75), alpha * 0.9);
+    const edge = isLit ? MAP[L.evidence] : isSel ? "#ffffff" : rgba(base, alpha * 0.9);
+    const lw = isLit || isSel ? 2.4 : 1;
+    if (view.persp > 0.01 || Math.abs(view.yaw) > 0.01 || Math.abs(view.pitch) > 0.01) {
+      for (const name of ["back", "bottom", "left", "right", "top"]) {
+        const poly = faces[name];
+        if (!facing(poly)) continue;
+        const k = name === "top" ? 1.15 : name === "right" || name === "left" ? 0.7 : 0.6;
+        fillPoly(poly, rgba(shade(base, (f.user ? 0.55 : 0.75) * k), alpha * 0.9), rgba(base, alpha * 0.35), 1);
+      }
+    }
+    fillPoly(faces.front, fill, edge, lw, isLit && (L.evidence === "inferred" || L.evidence === "ai"));
+    // Text on the front face.
+    const fr = faces.front;
+    const wpx = Math.hypot(fr[1].x - fr[0].x, fr[1].y - fr[0].y);
+    const hpx = Math.hypot(fr[3].x - fr[0].x, fr[3].y - fr[0].y);
+    if (hpx > 13 && wpx > 50) {
+      const cx = (fr[0].x + fr[2].x) / 2, cy = (fr[0].y + fr[2].y) / 2;
+      const fs = Math.min(13, hpx * 0.42);
+      ctx.font = `${f.user ? "600 " : ""}${fs}px ui-monospace, Menlo, Consolas, monospace`;
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillStyle = `rgba(228,233,247,${Math.max(alpha, 0.25)})`;
+      let label = f.repeat ? `${f.short} x${f.repeat}` : f.short;
+      const src = f.source ? baseName(f.source) : "";
+      if (src && hpx > 24) {
+        ctx.fillText(fitText(label, wpx - 10), cx, cy - fs * 0.45);
+        ctx.font = `${fs * 0.82}px ui-monospace, Menlo, Consolas, monospace`;
+        ctx.fillStyle = `rgba(228,233,247,${Math.max(alpha * 0.65, 0.2)})`;
+        ctx.fillText(fitText(src, wpx - 10), cx, cy + fs * 0.6);
+      } else {
+        ctx.fillText(fitText(label, wpx - 10), cx, cy);
+      }
+    }
+    hits.push({ type: "frame", item: f, poly: faces.front, depth: faces.depth });
+    if (f.level === 0 && !captioned.has(f.tower.id)) { captioned.add(f.tower.id); caption(f.tower, L); }
+  }
+
+  // Links.
+  for (const l of D.links) {
+    const f = frameById[l.from], o = objById[l.to];
+    if (!f || !o) continue;
+    if (f.tower.row === 1 && !showBack) continue;
+    const isLit = L && L.links.has(l.id);
+    const selHit = selected && ((selected.type === "frame" && selected.item === f) || (selected.type === "object" && selected.item === o));
+    const a = project(f.x + W / 2 - 14, (f.y0 + f.y1) / 2, f.z);
+    const b = project(o.x, o.y + 22, o.z);
+    const alpha = isLit || selHit ? 1 : anyLit ? 0.1 : 0.5;
+    ctx.strokeStyle = l.evidence === "dump" ? MAP.dump : MAP.code;
+    ctx.globalAlpha = alpha;
+    ctx.lineWidth = isLit || selHit ? 2.6 : 1.4;
+    ctx.setLineDash(isLit ? [10, 6] : []);
+    ctx.lineDashOffset = isLit ? -dash : 0;
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    const mx = (a.x + b.x) / 2 + 40 * view.zoom, my = Math.min(a.y, b.y) - 20 * view.zoom;
+    ctx.quadraticCurveTo(mx, my, b.x, b.y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.beginPath(); ctx.arc(a.x, a.y, 3.5, 0, Math.PI * 2); ctx.fillStyle = ctx.strokeStyle; ctx.fill();
+    if ((isLit || selHit) && view.zoom > 0.3) {
+      ctx.font = "12px system-ui, sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "bottom";
+      const tt = 0.38, lx = (1 - tt) ** 2 * a.x + 2 * (1 - tt) * tt * mx + tt * tt * b.x, ly = (1 - tt) ** 2 * a.y + 2 * (1 - tt) * tt * my + tt * tt * b.y;
+      const w = ctx.measureText(l.kind).width + 10;
+      ctx.fillStyle = "rgba(7,10,20,0.85)"; ctx.fillRect(lx - w / 2, ly - 17, w, 16);
+      ctx.fillStyle = ctx.strokeStyle = l.evidence === "dump" ? MAP.dump : MAP.code;
+      ctx.fillText(l.kind, lx, ly - 2);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // Objects.
+  for (const o of objects) {
+    const p = project(o.x, o.y, o.z);
+    const isLit = L && L.objects.has(o.id);
+    const isSel = selected && selected.type === "object" && selected.item === o;
+    const color = MAP.object[o.kind] || MAP.object.other;
+    const alpha = anyLit ? (isLit ? 1 : 0.25) : 0.95;
+    const s = Math.max(0.35, p.s);
+    ctx.font = `600 ${13 * s}px ui-monospace, Menlo, Consolas, monospace`;
+    const w = Math.max(120 * s, ctx.measureText(o.short).width + 26 * s), h = 44 * s;
+    const poly = [{ x: p.x - w / 2, y: p.y - h / 2 }, { x: p.x + w / 2, y: p.y - h / 2 }, { x: p.x + w / 2, y: p.y + h / 2 }, { x: p.x - w / 2, y: p.y + h / 2 }];
+    ctx.globalAlpha = alpha;
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(poly[0].x, poly[0].y, w, h, 10 * s); else ctx.rect(poly[0].x, poly[0].y, w, h);
+    ctx.fillStyle = rgba(shade(color, 0.28), 0.95); ctx.fill();
+    ctx.lineWidth = isLit || isSel ? 2.6 : 1.4;
+    ctx.strokeStyle = isLit ? MAP[L.evidence] : isSel ? "#fff" : rgba(color, 0.9);
+    ctx.setLineDash(isLit && (L.evidence === "inferred" || L.evidence === "ai") ? [6, 4] : []);
+    ctx.stroke(); ctx.setLineDash([]);
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillStyle = rgba(color, 1);
+    ctx.fillText(o.short, p.x, p.y - 6 * s);
+    ctx.font = `${10.5 * s}px system-ui, sans-serif`;
+    ctx.fillStyle = "rgba(228,233,247,0.7)";
+    ctx.fillText(o.kind + (o.capacity ? `, ${o.capacity} bytes` : ""), p.x, p.y + 10 * s);
+    ctx.globalAlpha = 1;
+    hits.push({ type: "object", item: o, poly, depth: -1e9 });
+  }
+  hitList = hits;
+}
+let hitList = [];
+
+function inside(poly, x, y) {
+  let c = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[i], b = poly[j];
+    if ((a.y > y) !== (b.y > y) && x < (b.x - a.x) * (y - a.y) / (b.y - a.y) + a.x) c = !c;
+  }
+  return c;
+}
+function hitAt(x, y) {
+  let best = null;
+  for (const h of hitList) if (inside(h.poly, x, y) && (!best || h.depth <= best.depth)) best = h;
+  return best;
+}
+
+// ---- Animation loop ----
+function approach() {
+  let moving = false;
+  const k = 0.14;
+  for (const key of ["yaw", "pitch", "zoom", "panX", "panY", "persp"]) {
+    const d = goal[key] - view[key];
+    if (Math.abs(d) > (key === "zoom" ? 0.0005 : 0.05) * (key === "yaw" || key === "pitch" || key === "persp" ? 0.02 : 1)) { view[key] += d * k; moving = true; }
+    else view[key] = goal[key];
+  }
+  for (const axis of ["x", "y", "z"]) {
+    const d = goal.focus[axis] - view.focus[axis];
+    if (Math.abs(d) > 0.3) { view.focus[axis] += d * k; moving = true; } else view.focus[axis] = goal.focus[axis];
+  }
+  return moving;
+}
+function frame() {
+  const moving = approach();
+  const animated = current >= 0 && D.steps[current] && D.steps[current].links.length;
+  if (animated) dash = (dash + 0.6) % 1000;
+  if (moving || animated || dirty) { draw(); dirty = false; }
+  requestAnimationFrame(frame);
+}
+
+// ---- Story ----
+function renderSteps() {
+  $("steps").innerHTML = D.steps.map((s, i) =>
+    `<li class="${s.evidence}${i === current ? " on" : ""}" data-i="${i}"><span class="n">${i + 1}</span><span class="t">${rich(s.text)}</span></li>`).join("");
+  for (const li of $("steps").children) li.onclick = () => { stopPlay(); go(+li.dataset.i); };
+}
+function go(i) {
+  if (!D.steps.length) return;
+  current = Math.max(0, Math.min(D.steps.length - 1, i));
+  spot = null;
+  const s = D.steps[current];
+  markOverview(s);
+  $("step-title").textContent = s.title || "Step";
+  const badge = $("step-badge");
+  badge.className = "badge " + s.evidence;
+  badge.textContent = KIND_LABEL[s.evidence] || s.evidence;
+  $("step-text").innerHTML = rich(s.text);
+  $("step-src").innerHTML = s.source ? snippet(s.source) : "";
+  $("count").textContent = `${current + 1} / ${D.steps.length}`;
+  renderSteps();
+  const li = $("steps").children[current];
+  // Scroll the list, never the page.
+  const list = $("steps");
+  if (li) {
+    if (li.offsetTop < list.scrollTop) list.scrollTop = li.offsetTop;
+    else if (li.offsetTop + li.offsetHeight > list.scrollTop + list.clientHeight) list.scrollTop = li.offsetTop + li.offsetHeight - list.clientHeight;
+  }
+  const pts = stepPoints(s);
+  if (pts.length) fitTo(pts, true); else fitAll();
+  goal.zoom = Math.min(goal.zoom, 1.25);
+  dirty = true;
+}
+function stopPlay() { if (playing) { clearInterval(playing); playing = null; $("play").textContent = "Play"; } }
+$("prev").onclick = () => { stopPlay(); go(current - 1); };
+$("next").onclick = () => { stopPlay(); go(current + 1); };
+$("play").onclick = () => {
+  if (playing) return stopPlay();
+  if (current >= D.steps.length - 1) go(0); else go(current + 1);
+  $("play").textContent = "Pause";
+  playing = setInterval(() => { if (current >= D.steps.length - 1) stopPlay(); else go(current + 1); }, 3800);
+};
+document.addEventListener("keydown", e => {
+  if (e.target.closest && e.target.closest("input,textarea")) return;
+  if (e.key === "ArrowRight" || e.key === "ArrowDown") { stopPlay(); go(current + 1); e.preventDefault(); }
+  if (e.key === "ArrowLeft" || e.key === "ArrowUp") { stopPlay(); go(current - 1); e.preventDefault(); }
+});
+
+// ---- Inside the dump viewer: hand threads and addresses to it ----
+const EMBEDDED = window.parent !== window;
+function threadId(t) {
+  if (t.threads && t.threads.length) return String(t.threads[0]);
+  const m = /thread ([0-9a-f`]{8,})/i.exec(t.title || "");
+  if (m) return m[1].replace("`", "");
+  return t.event || /faulting|bug check/i.test(t.title || "") ? "fault" : null;
+}
+function openInViewer(t, f) {
+  const id = threadId(t);
+  if (id != null) window.parent.postMessage({ type: "thread", thread: id, function: f ? f.short : null }, location.origin);
+}
+if (EMBEDDED) document.addEventListener("click", e => {
+  const c = e.target.closest && e.target.closest("code");
+  if (!c) return;
+  const m = /^(?:0x)?([0-9a-f]{8}`?[0-9a-f]{8}|[0-9a-f]{6,16})$/i.exec(c.textContent.trim());
+  if (m) window.parent.postMessage({ type: "memory", address: "0x" + m[1].replace("`", "") }, location.origin);
+});
+
+// ---- Details ----
+function showDetail(h) {
+  selected = h; dirty = true;
+  const el = $("detail");
+  if (!h) { el.innerHTML = "<h2>Details</h2><div class='muted'>Click a frame or an object on the map.</div>"; return; }
+  if (h.type === "frame") {
+    const f = h.item, t = f.tower;
+    let html = `<h2><code>${esc(f.name)}</code></h2><dl>
+      <dt>Thread</dt><dd>${esc(t.title)}: ${esc(t.label)}${t.cpu_ms ? `, ${t.cpu_ms} ms CPU` : ""}</dd>
+      <dt>Frame</dt><dd>${f.level + 1} of ${t.frames.length} from the bottom${f.repeat ? `, repeated ${f.repeat} times (recursion)` : ""}</dd>
+      <dt>Yours</dt><dd>${f.user ? "yes" : "no (system or other module)"}</dd></dl>`;
+    if (f.fold) html += `<ul>${f.fold.map(n => `<li><code>${esc(n)}</code></li>`).join("")}</ul>`;
+    if (f.vars && f.vars.length) html += `<h2 style="margin-top:10px">Variables</h2><pre class="src">${f.vars.map(v => `<div>${esc(v)}</div>`).join("")}</pre>`;
+    const ls = D.links.filter(l => l.from === f.id);
+    if (ls.length) html += `<h2 style="margin-top:10px">Touches</h2><ul>${ls.map(l => `<li>${esc(l.text)} <span class="muted">(${l.evidence === "dump" ? "dump" : "code"})</span></li>`).join("")}</ul>`;
+    if (t.notes && t.notes.length) html += `<ul>${t.notes.map(n => `<li>${rich(n)}</li>`).join("")}</ul>`;
+    if (f.source) html += snippet(f.source);
+    if (EMBEDDED) html += `<button class="open-thread" style="margin-top:10px;font:inherit;font-size:13px;padding:4px 12px;border-radius:6px;border:1px solid var(--line);background:var(--panel);color:var(--text);cursor:pointer">Open this thread: every frame and its variables</button>`;
+    el.innerHTML = html;
+    const ob = el.querySelector(".open-thread");
+    if (ob) ob.onclick = () => openInViewer(t, f);
+  } else {
+    const o = h.item;
+    let html = `<h2><code>${esc(o.label)}</code></h2><dl><dt>Kind</dt><dd>${esc(o.kind)}${o.capacity ? `, ${o.capacity} bytes` : ""}</dd>
+      ${o.why ? `<dt>Why here</dt><dd>${esc(o.why)}</dd>` : ""}${o.address ? `<dt>Address</dt><dd><code>${esc(o.address)}</code></dd>` : ""}</dl>`;
+    if (o.touchers && o.touchers.length) {
+      html += `<h2 style="margin-top:10px">Code that touches it</h2><ul>` + o.touchers.map(t =>
+        `<li><code>${esc(t.function)}</code>: ${esc(t.actions.join(", "))}${Object.values(t.sources || {}).length ? ` <span class="muted">(${esc(Object.values(t.sources).map(baseName).join(", "))})</span>` : ""}${t.threads && t.threads.length ? `, threads ${esc(t.threads.join(", "))} inside now` : ""}</li>`).join("") + "</ul>";
+      const first = o.touchers.map(t => Object.values(t.sources || {})[0]).find(Boolean);
+      if (first) html += snippet(first);
+    }
+    if (o.facts && o.facts.length) html += `<ul>${o.facts.map(f => `<li>${rich(f)}</li>`).join("")}</ul>`;
+    el.innerHTML = html;
+  }
+}
+
+// ---- Input ----
+let drag = null, pinch = null;
+canvas.addEventListener("pointerdown", e => {
+  canvas.setPointerCapture(e.pointerId);
+  drag = { x: e.offsetX, y: e.offsetY, moved: false, pan: !view.threeD || e.shiftKey || e.button === 2 };
+  canvas.classList.add("dragging");
+});
+canvas.addEventListener("pointermove", e => {
+  if (drag) {
+    const dx = e.offsetX - drag.x, dy = e.offsetY - drag.y;
+    if (Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true;
+    if (drag.pan) { view.panX += dx; view.panY += dy; goal.panX = view.panX; goal.panY = view.panY; }
+    else {
+      view.yaw = goal.yaw = view.yaw + dx * 0.008;
+      view.pitch = goal.pitch = Math.max(-0.2, Math.min(1.2, view.pitch + dy * 0.006));
+    }
+    drag.x = e.offsetX; drag.y = e.offsetY; dirty = true;
+    $("tip").style.display = "none";
+    return;
+  }
+  const h = hitAt(e.offsetX, e.offsetY);
+  const tip = $("tip");
+  if (h) {
+    const text = h.type === "frame"
+      ? `<b>${esc(h.item.short)}</b>${h.item.source ? `<br>${esc(baseName(h.item.source))}` : ""}<br><span style="opacity:.7">${esc(h.item.tower.title)}</span>`
+      : `<b>${esc(h.item.label)}</b><br>${esc(h.item.kind)}`;
+    tip.innerHTML = text; tip.style.display = "block";
+    tip.style.left = Math.min(e.offsetX + 14, size.w - 240) + "px"; tip.style.top = (e.offsetY + 14) + "px";
+    canvas.style.cursor = "pointer";
+  } else { tip.style.display = "none"; canvas.style.cursor = ""; }
+});
+function endDrag(e) {
+  if (drag && !drag.moved) {
+    const h = hitAt(e.offsetX, e.offsetY);
+    showDetail(h);
+  }
+  drag = null; canvas.classList.remove("dragging");
+}
+canvas.addEventListener("pointerup", endDrag);
+canvas.addEventListener("pointercancel", () => { drag = null; canvas.classList.remove("dragging"); });
+canvas.addEventListener("pointerleave", () => ($("tip").style.display = "none"));
+canvas.addEventListener("contextmenu", e => e.preventDefault());
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  const k = Math.exp(-e.deltaY * 0.0015);
+  const z = Math.max(0.1, Math.min(4, view.zoom * k));
+  // Zoom about the pointer.
+  const cx = e.offsetX - size.w / 2 - view.panX, cy = e.offsetY - size.h / 2 - view.panY;
+  view.panX -= cx * (z / view.zoom - 1); view.panY -= cy * (z / view.zoom - 1);
+  view.zoom = goal.zoom = z; goal.panX = view.panX; goal.panY = view.panY; dirty = true;
+}, { passive: false });
+
+function setMode(three) {
+  view.threeD = three;
+  $("b2d").classList.toggle("on", !three); $("b3d").classList.toggle("on", three);
+  goal.persp = three ? 1 : 0;
+  goal.yaw = three ? -0.55 : 0; goal.pitch = three ? 0.38 : 0;
+  if (current >= 0) { const pts = stepPoints(D.steps[current]); pts.length ? fitTo(pts, true) : fitAll(); }
+  else fitAll();
+  $("hint").textContent = three
+    ? "3D: drag to turn, shift-drag to move, scroll to zoom. Quiet threads (when shown) stand in the back row."
+    : "Each column is a thread group: the frame it is stopped in is at the top. Click a frame or an object for details. Drag to move, scroll to zoom.";
+}
+$("b2d").onclick = () => setMode(false);
+$("b3d").onclick = () => setMode(true);
+$("bfit").onclick = () => { stopPlay(); current = -1; spot = null; markOverview(null); renderSteps(); fitAll(); };
+$("bbg").onclick = () => { showBack = !showBack; $("bbg").classList.toggle("on", showBack); fitAll(); };
+
+// ---- Overview: the whole system, and where the problem sits ----
+const SYS = D.system || null;
+const PLATFORM = { "windows-user": "Windows", "windows-kernel": "Windows", "linux-core": "Linux", "linux-kernel": "Linux" };
+function towerChipLabel(t) {
+  const tw = towerById[t.tower];
+  return `${t.title}${t.count > 1 && !/^threads? /.test(t.title) ? ` (${t.count})` : ""}`;
+}
+function renderOverview() {
+  if (!SYS) { $("overview").hidden = true; return; }
+  if (SYS.verdict) { $("verdict").hidden = false; $("verdict-text").innerHTML = rich(SYS.verdict); }
+  const os = PLATFORM[SYS.platform] || "";
+  const hotTowers = new Set((SYS.hot && SYS.hot.towers) || []);
+  const mods = SYS.modules || [];
+  const chip = (m) => {
+    const cls = ["chip", m.kind, m.hot ? "hot" : m.involved || m.crashed ? "involved" : "", m.towers.length ? "" : "quiet"].join(" ");
+    const tip = `${m.name}: ${m.kind === "yours" ? "your code" : m.kind === "vendor" ? "another vendor's module" : "system module"}` +
+      (m.towers.length ? `, on ${m.towers.length} stack${m.towers.length > 1 ? "s" : ""}` : ", on no stack shown");
+    return `<button class="${cls}" data-mod="${esc(m.name)}" title="${esc(tip)}">${esc(m.name)}${m.hot ? '<span class="tag">problem</span>' : m.crashed ? '<span class="tag">crashed in</span>' : ""}</button>`;
+  };
+  const groups = side => {
+    const list = mods.filter(m => (m.side || "user") === side);
+    const parts = [["yours", "Your code"], ["vendor", "Other vendors"], ["system", "System, on these stacks"]]
+      .map(([k, label]) => { const xs = list.filter(m => m.kind === k); return xs.length ? `<span class="group">${label}</span>` + xs.map(chip).join("") : ""; });
+    return parts.join("");
+  };
+  const threads = (SYS.threads || []).filter(t => t.row === 0 || hotTowers.has(t.tower));
+  const quiet = (SYS.threads || []).filter(t => t.row !== 0 && !hotTowers.has(t.tower));
+  const threadChips = threads.map(t => {
+    const hot = t.event || (hotTowers.has(t.tower) && !SYS.hot.tower);
+    const cls = ["chip", hot ? "hot" : hotTowers.has(t.tower) ? "involved" : ""].join(" ");
+    return `<button class="${cls}" data-tower="${esc(t.tower)}" title="${esc(t.label)}">${esc(towerChipLabel(t))}${t.event ? '<span class="tag">crashed</span>' : ""}</button>`;
+  }).join("") + (quiet.length ? `<button class="chip quiet" id="quiet-chip">${quiet.reduce((n, t) => n + t.count, 0)} quiet threads</button>` : "");
+  const hotSide = SYS.hot ? SYS.hot.side : "user";
+  const kernelHot = hotSide === "kernel";
+  let html = "";
+  const kernelMods = groups("kernel");
+  if (SYS.kernel_in_dump) {
+    html += `<div class="layer kernel${kernelHot ? " hot" : ""}"><div class="name">${os} kernel<small>kernel mode</small></div><div class="chips">${kernelMods || '<span class="muted">no module named</span>'}</div></div>`;
+    html += `<div class="layer kernel${kernelHot ? " hot" : ""}"><div class="name">Threads in the dump<small>${SYS.platform === "linux-kernel" ? "tasks" : "the stacks the triage read"}</small></div><div class="chips">${threadChips}</div></div>`;
+    html += `<div class="layer absent"><div class="name">User mode<small>processes</small></div><div class="note">Not drawn: a kernel dump holds the kernel's side of the story.</div></div>`;
+  } else {
+    const proc = SYS.process ? `${SYS.process.name}${SYS.process.pid ? ` (pid ${SYS.process.pid})` : ""}` : "The process";
+    html += `<div class="layer absent"><div class="name">${os} kernel<small>kernel mode</small></div><div class="note">Not in this dump: a user-mode dump holds one process. If the cause is in a driver, a kernel dump is needed.</div></div>`;
+    html += `<div class="layer user${!kernelHot ? " hot" : ""}"><div class="name">${esc(proc)}<small>modules loaded</small></div><div class="chips">${groups("user")}</div></div>`;
+    html += `<div class="layer user"><div class="name">Threads<small>${SYS.threads.reduce((n, t) => n + t.count, 0)} in the dump</small></div><div class="chips">${threadChips}</div></div>`;
+  }
+  $("os").innerHTML = html;
+  for (const b of $("os").querySelectorAll("[data-tower]")) b.onclick = () => spotlight({ towers: [b.dataset.tower] });
+  for (const b of $("os").querySelectorAll("[data-mod]")) b.onclick = () => {
+    const m = mods.find(x => x.name === b.dataset.mod);
+    if (m && m.towers.length) {
+      const frames = [];
+      for (const id of m.towers) for (const f of towerById[id].frames) if (f.module === m.name && !f.fold) frames.push(f.id);
+      spotlight({ towers: m.towers, frames });
+    }
+  };
+  const q = $("quiet-chip");
+  if (q) q.onclick = () => { if (!showBack) $("bbg").click(); spotlight({ towers: quiet.map(t => t.tower) }); };
+}
+let spot = null;
+function spotlight(s) {
+  stopPlay();
+  spot = { frames: s.frames || [], objects: [], links: [], towers: s.towers || [], evidence: "dump" };
+  current = -1; renderSteps(); markOverview(spot);
+  const back = spot.towers.some(id => towerById[id] && towerById[id].row === 1);
+  if (back && !showBack) $("bbg").click();
+  const pts = stepPoints(spot);
+  if (pts.length) fitTo(pts, true);
+  $("map").scrollIntoView({ block: "nearest", behavior: "smooth" });
+  dirty = true;
+}
+function markOverview(s) {
+  const towersLit = new Set(s ? s.towers : []);
+  const modsLit = new Set();
+  if (s) for (const id of s.frames) { const f = frameById[id]; if (f && f.module) modsLit.add(f.module); }
+  for (const b of $("os").querySelectorAll("[data-tower]")) b.classList.toggle("lit", towersLit.has(b.dataset.tower));
+  for (const b of $("os").querySelectorAll("[data-mod]")) b.classList.toggle("lit", modsLit.has(b.dataset.mod));
+}
+
+// ---- Memory, drawn as memory ----
+const SVGNS = "http://www.w3.org/2000/svg";
+function hexAdd(base, off) {
+  try { return "0x" + (BigInt(base) + BigInt(off)).toString(16); } catch (e) { return ""; }
+}
+function renderMemory() {
+  const M = D.memory;
+  if (!M) return;
+  const css = getComputedStyle(document.documentElement);
+  const col = n => css.getPropertyValue(n).trim();
+  const C = { text: col("--text"), muted: col("--muted"), line: col("--line"), block: col("--dump"), bad: col("--bad"),
+    badBg: col("--bad-bg"), write: col("--inferred"), chip: col("--chip"), panel: col("--panel") };
+  let svg = "", cap = "", title = "";
+  const T = (x, y, s, o = {}) => `<text x="${x}" y="${y}" font-size="${o.size || 13}" fill="${o.fill || C.text}" text-anchor="${o.anchor || "start"}" font-family="${o.mono ? "ui-monospace, Menlo, Consolas, monospace" : "system-ui, sans-serif"}"${o.bold ? ' font-weight="600"' : ""}>${esc(s)}</text>`;
+  if (M.kind === "overrun") {
+    const pool = /kernel/.test((D.system || {}).platform || "") && /windows/.test((D.system || {}).platform || "");
+    const heap = pool ? "pool" : /linux-kernel/.test((D.system || {}).platform || "") ? "slab" : "heap";
+    title = `Memory around the damaged ${heap} block`;
+    const end = Math.max(M.next.offset + M.next.size, M.write.offset + M.write.size + 8);
+    const L = 30, R = 970, x = o => L + (o / end) * (R - L);
+    const y = 70, h = 54;
+    svg += `<defs><pattern id="hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="8" height="8" fill="${C.badBg}"/><line x1="0" y1="0" x2="0" y2="8" stroke="${C.bad}" stroke-width="3"/></pattern>
+      <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="${C.write}"/></marker></defs>`;
+    const cell = (c, fill, stroke, dashed) => `<rect x="${x(c.offset)}" y="${y}" width="${Math.max(6, x(c.offset + c.size) - x(c.offset))}" height="${h}" rx="4" fill="${fill}" stroke="${stroke}" stroke-width="2"${dashed ? ' stroke-dasharray="6 4"' : ""}/>`;
+    svg += cell(M.block, C.chip, C.block) + cell(M.header, "url(#hatch)", C.bad) + cell(M.next, C.chip, C.line, true);
+    svg += T(x(M.block.offset) + 8, y - 26, M.block.label, { bold: true });
+    svg += T(x(M.block.offset) + 8, y - 9, `${M.block.size} bytes`, { fill: C.muted, size: 12 });
+    svg += T(x(M.header.offset) + (x(M.header.offset + M.header.size) - x(M.header.offset)) / 2, y - 26, M.header.label + (M.header.damaged ? ", damaged" : ""), { bold: true, fill: C.bad, anchor: "middle" });
+    svg += T(x(M.header.offset) + (x(M.header.offset + M.header.size) - x(M.header.offset)) / 2, y - 9, `${M.header.size} bytes`, { fill: C.muted, size: 12, anchor: "middle" });
+    svg += T(x(M.next.offset) + 8, y + h / 2 + 5, M.next.label, { fill: C.muted });
+    svg += T(x(0), y + h + 18, M.base, { mono: true, size: 11.5, fill: C.muted });
+    svg += T(x(M.header.offset), y + h + 18, M.header.address || hexAdd(M.base, M.header.offset), { mono: true, size: 11.5, fill: C.muted, anchor: "middle" });
+    const wy = y + h + 44, wx0 = x(M.write.offset), wx1 = x(M.write.offset + M.write.size);
+    const dashed = M.write.evidence !== "dump";
+    svg += `<line x1="${wx0}" y1="${wy}" x2="${wx1}" y2="${wy}" stroke="${C.write}" stroke-width="4"${dashed ? ' stroke-dasharray="10 6"' : ""} marker-end="url(#arrow)"/>`;
+    svg += `<line x1="${x(M.header.offset)}" y1="${y}" x2="${x(M.header.offset)}" y2="${wy + 10}" stroke="${C.bad}" stroke-width="1.5" stroke-dasharray="3 3"/>`;
+    svg += T(wx0, wy + 24, `${M.write.label}: ${M.write.at_least ? "at least " : ""}${M.write.size} bytes`, { fill: C.write, bold: true });
+    if (M.write.text) svg += T(wx0, wy + 44, `"${M.write.text.length > 90 ? M.write.text.slice(0, 90) + "…" : M.write.text}"`, { mono: true, size: 12, fill: C.muted });
+    const over = M.write.offset + M.write.size - M.header.offset;
+    svg = `<svg viewBox="0 0 1000 ${wy + 60}" role="img" aria-label="${esc(title)}">${svg}</svg>`;
+    cap = `The block holds ${M.block.size} bytes. ${M.write.evidence === "dump" ? "The bytes found in memory" : "The write"} run${M.write.evidence === "dump" ? "" : "s"} ${over > 0 ? `${M.write.at_least ? "at least " : ""}${over} bytes` : ""} past its end, over the next block's header (red). The ${heap} reads that header only later, when a block is freed or allocated, which is why the crash is somewhere else.`;
+  } else if (M.kind === "null") {
+    title = "Memory the faulting read went to";
+    const addr = parseInt(M.address, 16);
+    const span = Math.max(64, Math.ceil((addr + 16) / 16) * 16);
+    const L = 300, R = 970, x = o => L + (o / span) * (R - L);
+    const y = 60, h = 50;
+    svg += `<defs><pattern id="hatch2" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="8" height="8" fill="${C.chip}"/><line x1="0" y1="0" x2="0" y2="8" stroke="${C.line}" stroke-width="3"/></pattern>
+      <marker id="arrow2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="${C.text}"/></marker></defs>`;
+    svg += `<rect x="20" y="${y}" width="200" height="${h}" rx="6" fill="${C.panel}" stroke="${C.block}" stroke-width="2"/>`;
+    svg += T(30, y - 10, M.pointer ? `pointer ${M.pointer}` : "the pointer", { bold: true });
+    svg += T(120, y + h / 2 + 5, "0x0  (null)", { mono: true, anchor: "middle", fill: C.bad, bold: true });
+    svg += `<line x1="220" y1="${y + h / 2}" x2="${L - 6}" y2="${y + h / 2}" stroke="${C.text}" stroke-width="1.5" marker-end="url(#arrow2)"/>`;
+    svg += `<rect x="${L}" y="${y}" width="${R - L}" height="${h}" rx="4" fill="url(#hatch2)" stroke="${C.line}" stroke-width="2"/>`;
+    svg += T(L + 8, y - 10, "Address 0 onward: page 0, never mapped", { bold: true });
+    svg += T(L, y + h + 18, "0x0", { mono: true, size: 11.5, fill: C.muted });
+    svg += T(R, y + h + 18, "0x" + span.toString(16) + " …", { mono: true, size: 11.5, fill: C.muted, anchor: "end" });
+    const mx = x(addr);
+    svg += `<line x1="${mx}" y1="${y - 2}" x2="${mx}" y2="${y + h + 26}" stroke="${C.bad}" stroke-width="3"/>`;
+    svg += `<circle cx="${mx}" cy="${y + h / 2}" r="7" fill="${C.bad}"/>`;
+    svg += T(Math.min(mx, R - 260), y + h + 44, `${M.function ? M.function + " " : ""}${M.access || "read"}s ${M.address} (field at +${M.address})`, { fill: C.bad, bold: true });
+    svg = `<svg viewBox="0 0 1000 ${y + h + 60}" role="img" aria-label="${esc(title)}">${svg}</svg>`;
+    cap = `${M.pointer ? M.pointer : "The pointer"} is null, so the field at offset ${M.address} sits at address ${M.address}, inside page 0. Nothing is ever mapped there, so the ${M.access || "read"} faults.`;
+  } else return;
+  $("memory").hidden = false;
+  $("memory-title").textContent = title;
+  $("memory-svg").innerHTML = svg;
+  $("memory-cap").textContent = cap;
+}
+
+window.addEventListener("resize", resize);
+resize();
+// In 2D the quiet towers stand to the right of the main row.
+(function placeBackFor2D() {
+  if (!back.length) return;
+  const right = front.length ? front[front.length - 1].x + W + GAP * 2 : 0;
+  back.forEach((t, i) => {
+    t.x2d = right + i * (W + GAP * 0.6);
+  });
+})();
+const backPos3D = back.map(t => t.x);
+function rowShift() {
+  // Blend the back row between its 2D spot (beside the main row) and its 3D spot (behind it).
+  const k = view.persp;
+  back.forEach((t, i) => {
+    const x = t.x2d * (1 - k) + backPos3D[i] * k, z = BACK * k;
+    t.x = x; t.z = z;
+    for (const f of t.frames) { f.x = x; f.z = z; }
+  });
+}
+const baseDraw = draw;
+draw = function () { rowShift(); baseDraw(); };
+rowShift();
+fitAll();
+view.zoom = goal.zoom; view.focus = { ...goal.focus };
+renderOverview();
+renderMemory();
+window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", renderMemory);
+renderSteps();
+if (D.steps.length) go(0);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
