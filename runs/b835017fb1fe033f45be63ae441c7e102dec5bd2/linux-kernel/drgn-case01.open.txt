@@ -1,0 +1,41 @@
+session_id: drgn-665f2833
+
+Opened drgn session for kernel dump /tmp/kcases/case01/vmcore. Use session_id `drgn-665f2833` with run_drgn_command and close_vmcore_session.
+
+Kernel image: /tmp/kcases/case01/vmlinux
+Modules: contosoflt.ko, fabnet.ko, fabplug.ko
+
+### Triage: Linux 6.8.12, Kernel panic - not syncing: softlockup: hung tasks
+
+Kernel log: `watchdog: BUG: soft lockup - CPU#1 stuck for 8s! [fab_queue:86]`
+Panicking task: `fab_queue` (pid 86)
+
+### Most likely cause
+- **Spin lock taken again on the same CPU by a timer callback (softirq):** `fab_queue` (pid 86) on CPU 1 holds `g_q_lock` in `enqueue_burst` (fabnet.c:559); a timer callback (softirq) ran on top of it on that CPU, and `q_timer_fn` (fabnet.c:547) spins on the same lock. It can never get it: the holder cannot run until the handler returns. Take `g_q_lock` with spin_lock_bh() (softirq) or spin_lock_irqsave() (hard interrupt) in `enqueue_burst`, so the handler cannot run while it is held (`g_q_lock` is used by `enqueue_burst` (fabnet.c:556), `enqueue_burst` (fabnet.c:561), `q_timer_fn` (fabnet.c:547), `q_timer_fn` (fabnet.c:549)).
+
+Your modules (debug info): fabnet, fabplug
+Other modules (not yours, no debug info): contosoflt
+
+### Tasks worth a look
+`fab_queue` (pid 86), spins on `g_q_lock` it already holds:
+  #0 iowrite8
+  #1 pvpanic_send_event
+  #2 pvpanic_panic_notify
+  #3 notifier_call_chain
+  #4 atomic_notifier_call_chain
+  #5 panic
+  #6 watchdog_timer_fn
+  #7 __run_hrtimer
+  #8 __hrtimer_run_queues
+  #9 hrtimer_interrupt
+  #10 local_apic_timer_interrupt
+  #11 __sysvec_apic_timer_interrupt
+  #12 instr_sysvec_apic_timer_interrupt
+  #13 sysvec_apic_timer_interrupt
+  ... 25 more
+
+### Next
+- `run_drgn_command` runs drgn Python against this dump (`prog`, helpers imported), for example `print(prog['g_name'])` or `for t in for_each_task(prog): ...`; `dmesg()` is the kernel log's last 80 lines (`dmesg(0)` all of it).
+
+### Next
+Start from the triage above: it reads the stacks, the locks, the slab objects and the code of your modules, and names the source lines to check. `run_drgn_command` runs drgn Python against the dump; `triage_threads` runs the triage again.
