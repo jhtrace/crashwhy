@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every thread's stack with variables and source, memory with the damaged parts
   colored, modules, and a debugger console. It works on Windows user-mode and
   kernel dumps, Linux cores and Linux vmcores, with cdb, kd, gdb or drgn behind it.
+  Each frame shows its registers and disassembly, a Reports tab runs the
+  debugger's automatic analysis and common reports, and on Linux dumps the
+  console also takes WinDbg commands (`k`, `r`, `u`, `db`, `dt`, `lm`, ...).
 - `draw_crash_map` writes a session's triage as one offline HTML page, for
   every kind of dump: Windows user-mode (mini or full), Windows kernel, Linux
   core and Linux vmcore. At the top, the whole system in layers (kernel,
