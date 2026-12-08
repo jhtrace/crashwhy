@@ -195,3 +195,45 @@ jobs:
         git add -f runs
         git commit -qm "crash maps $GITHUB_SHA" || true
         for i in 1 2 3 4; do git push origin crash-map-results && break; sleep 5; git pull --rebase origin crash-map-results; done
+
+  # Every push that passes all the checks above becomes a download: a GitHub release
+  # carrying the exe, marked latest, so
+  # https://github.com/jhtrace/mcp-windbg/releases/latest/download/mcp-windbg.exe
+  # always serves the newest build that passed.
+  release:
+    needs: [linux-core, linux-kernel, windows-user, windows-kernel, exe]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/download-artifact@v4
+      with: { name: mcp-windbg-exe, path: rel }
+    - name: Publish the release
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        version=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -1)
+        tag="viewer-$(date -u +%Y%m%d)-${GITHUB_RUN_NUMBER}"
+        cd rel
+        [ -f NOTICE.txt ] || cp ../eval/crash-map/release-notice.txt NOTICE.txt
+        sha256sum mcp-windbg.exe > mcp-windbg.exe.sha256
+        subject=$(git -C .. log -1 --format=%s)
+        cat > notes.md <<NOTES
+        Build ${GITHUB_RUN_NUMBER} of the dump viewer, from \`${GITHUB_SHA:0:8}\` (${subject}).
+        Package version ${version}. Every check passed on Windows user-mode and kernel dumps,
+        Linux cores and Linux vmcores, and on this exe itself.
+
+        **Use it**
+        - Double-click \`mcp-windbg.exe\` and pick a dump, or drop a dump on it. The viewer opens in your browser.
+        - To let Claude drive it, put the exe's path as the MCP server \`command\` in Claude Desktop
+          (\`%APPDATA%\\Claude\\claude_desktop_config.json\`) or VS Code (\`.vscode/mcp.json\`).
+
+        Windows will warn that the file is from an unknown publisher: it is not code-signed yet.
+        Check it against \`mcp-windbg.exe.sha256\`. See NOTICE.txt for what the exe contains.
+        NOTES
+        sed -i 's/^        //' notes.md
+        gh release create "$tag" mcp-windbg.exe mcp-windbg.exe.sha256 NOTICE.txt \
+          --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+          --title "Dump viewer build ${GITHUB_RUN_NUMBER} ($(date -u +%Y-%m-%d))" \
+          --notes-file notes.md --latest
