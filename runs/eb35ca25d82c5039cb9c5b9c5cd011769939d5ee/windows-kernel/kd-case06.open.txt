@@ -1,0 +1,135 @@
+session_id: kd-d47e5817
+
+Opened kd session for kernel dump D:\kcases\case06\case06.dmp. Use session_id `kd-d47e5817` with run_kd_command and close_kd_session.
+
+### Kernel Target Information
+```
+1: kd> Windows 10 Kernel Version 20348 MP (4 procs) Free x64
+Product: Server, suite: TerminalServer SingleUserTS
+Edition build lab: 20348.1.amd64fre.fe_release.210507-1500
+Kernel base = 0xfffff801`14200000 PsLoadedModuleList = 0xfffff801`14e33e10
+Debug session time: Wed Dec  2 15:39:26.089 2026 (UTC + 0:00)
+System Uptime: 0 days 0:00:35.882
+```
+
+### Crash Analysis
+```
+1: kd> *******************************************************************************
+*                                                                             *
+*                        Bugcheck Analysis                                    *
+*                                                                             *
+*******************************************************************************
+
+PAGE_FAULT_IN_NONPAGED_AREA (50)
+Invalid system memory was referenced.  This cannot be protected by try-except.
+Typically the address is just plain bad or it is pointing at freed memory.
+Arguments:
+Arg1: ffff80f9000019b0, memory referenced.
+Arg2: 0000000000000000, X64: bit 0 set if the fault was due to a not-present PTE.
+	bit 1 is set if the fault was due to a write, clear if a read.
+	bit 3 is set if the processor decided the fault was due to a corrupted PTE.
+	bit 4 is set if the fault was due to attempted execute of a no-execute PTE.
+	- ARM64: bit 1 is set if the fault was due to a write, clear if a read.
+	bit 3 is set if the fault was due to attempted execute of a no-execute PTE.
+Arg3: fffff80114565d64, If non-zero, the instruction address which referenced the bad memory
+	address.
+Arg4: 0000000000000002, (reserved)
+
+Debugging Details:
+------------------
+
+
+KEY_VALUES_STRING: 1
+
+    Key  : AV.Type
+    Value: Read
+
+    Key  : Analysis.CPU.mSec
+    Value: 2030
+
+    Key  : Analysis.Elapsed.mSec
+    Value: 3516
+
+    Key  : Analysis.IO.Other.Mb
+    Value: 0
+
+    Key  : Analysis.IO.Read.Mb
+    Value: 0
+
+    Key  : Analysis.IO.Write.Mb
+    Value: 0
+
+    Key  : Analysis.Init.CPU.mSec
+    Value: 249
+
+    Key  : Analysis.Init.Elapsed.mSec
+    Value: 371
+
+    Key  : Analysis.Memory.CommitPeak.Mb
+    Value: 85
+
+    Key  : Bugcheck.Code.KiBugCheckData
+    Value: 0x50
+
+    Key  : Bugcheck.Code.LegacyAPI
+    Value: 0x50
+
+    Key  : Failure.Bucket
+    Value: AV_R_(null)_fabnet!TrimCache
+
+    Key  : Failure.Hash
+    Value: {4d3fa21a-8681-8b27-4274-ad705dd72435}
+
+    Key  : WER.OS.Branch
+    Value: fe_release
+
+    Key  : WER.OS.Version
+    Value: 10.0.20348.1
+
+
+BUGCHECK_CODE:  50
+
+BUGCHECK_P1: ffff80f9000019b0
+
+BUGCHECK_P2: 0
+
+BUGCHECK_P3: fffff80114565d64
+
+BUGCHECK_P4: 2
+
+FILE_IN_CAB:  case06.dmp
+
+READ_ADDRESS: fffff80114f0f3d0: Unable to get MiVisibleState
+c0000005 Exception in ext.analyze debugger extension.
+      PC: 00007ffa`5eaf06e5  VA: 00007ffa`5ed5e000  R/W: 1  Parameter: 00000000`00000000
+```
+
+### Triage
+Arguments: ffff80f9`000019b0 00000000`00000000 fffff801`14565d64 00000000`00000002 (minidump)
+Drivers: WDFLDR (yours: its PDB is here), Wdf01000 (yours: its PDB is here), fabnet (yours: its PDB is here)
+
+### A pool block's header was overwritten before it was freed
+**Fix the copy that overruns the block in front of the freed one (below), not the free.**
+
+- `fabnet!TrimCache` (fabnet.c:98) frees ffffc002`423173c0 (from `fabnet!g_meta+0x10`, tag 'FMet'), but the 16-byte pool header in front of it holds `0000000000000...` instead of its tag, so the free walks bad pointers and faults. The free is where the damage was found, not where it was done.
+- The text in that header continues the block in front of it, which starts at ffffc002`42317370 and holds 0x40 bytes: `FABNET-RX-FRAME:SENSOR-0042-TEMPERATURE-READING-21.5C-OK-00000000000000000000` is 78 bytes with its terminator, 14 past the end of that block. Its own header is text too, so the same overrun happened to the block before it: every block of this kind overruns its neighbour.
+- That text is `fabnet!g_banner` in fabnet: `fabnet!ReceiveThread` (fabnet.c:89) passes it as argument 2 to `fabnet!BuildFrame`. Read that callee: it copies the text into the block without bounding it to the block's size.
+- Fix: bound that copy to the block's size (0x40 bytes here) or allocate for the longest text. Driver Verifier with special pool on your driver stops at the overrunning write itself.
+
+### Stack (yours marked `>`)
+      00 nt!KeBugCheckEx
+      01 nt!MiSystemFault+0xa07
+      02 nt!MmAccessFault+0x2ee
+      03 nt!KiPageFault+0x335
+      04 nt!ExFreeHeapPool+0x1c4
+      05 nt!ExFreePool+0x9
+    > 06 fabnet!TrimCache+0x2e  [fabnet.c:99]
+    > 07 fabnet!CacheJanitor+0x21  [fabnet.c:107]
+      08 nt!PspSystemThreadStartup+0x55
+      09 nt!KiStartSystemThread+0x28
+
+### Next
+Commands that show the evidence: `!pool ffffc002`423173c0`, `db ffffc002`423172c0 L110`, `!analyze -v`.
+
+### Next
+Start from the triage above: it reads past the module `!analyze` blames (the pool block whose overrun a free tripped on, a lock held across a pageable call, a pointer your driver handed another driver and where it was released, a changed bit in loaded code, the lock cycle in a hang dump) and names the source lines to check. `triage_threads` runs it again.
