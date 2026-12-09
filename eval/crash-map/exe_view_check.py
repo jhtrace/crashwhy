@@ -43,7 +43,7 @@ if url:
     text = json.dumps(analyze)
     row["analyze_ok"] = "FAILURE_BUCKET" in text or "STACK_TEXT" in text
     page = urllib.request.urlopen(urllib.request.Request(url), timeout=60).read().decode("utf-8")
-    row["page_ok"] = "Dump viewer" in page
+    row["page_ok"] = "crashwhy" in page
 proc.kill()
 row["ok"] = bool(url) and row.get("threads", 0) > 0 and row.get("page_ok", False) and row.get("analyze_ok", False)
 print(json.dumps(row))
