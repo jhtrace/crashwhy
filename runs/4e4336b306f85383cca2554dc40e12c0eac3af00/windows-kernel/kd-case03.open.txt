@@ -1,0 +1,129 @@
+session_id: kd-b970697d
+
+Opened kd session for kernel dump D:\kcases\case03\case03.dmp. Use session_id `kd-b970697d` with run_kd_command and close_kd_session.
+
+### Kernel Target Information
+```
+3: kd> Windows 10 Kernel Version 20348 MP (4 procs) Free x64
+Product: Server, suite: TerminalServer SingleUserTS
+Edition build lab: 20348.1.amd64fre.fe_release.210507-1500
+Kernel base = 0xfffff805`5aa00000 PsLoadedModuleList = 0xfffff805`5b633e10
+Debug session time: Wed Dec  2 15:40:46.637 2026 (UTC + 0:00)
+System Uptime: 0 days 0:00:56.426
+```
+
+### Crash Analysis
+```
+3: kd> *******************************************************************************
+*                                                                             *
+*                        Bugcheck Analysis                                    *
+*                                                                             *
+*******************************************************************************
+
+IRQL_NOT_LESS_OR_EQUAL (a)
+An attempt was made to access a pageable (or completely invalid) address at an
+interrupt request level (IRQL) that is too high.  This is usually
+caused by drivers using improper addresses.
+If a kernel debugger is available get the stack backtrace.
+Arguments:
+Arg1: ffff8280b76d5042, memory referenced
+Arg2: 0000000000000002, IRQL
+Arg3: 0000000000000001, bitfield :
+	bit 0 : value 0 = read operation, 1 = write operation
+	bit 3 : value 0 = not an execute operation, 1 = execute operation (only on chips which support this level of status)
+Arg4: fffff8055ad62396, address which referenced memory
+
+Debugging Details:
+------------------
+
+
+KEY_VALUES_STRING: 1
+
+    Key  : Analysis.CPU.mSec
+    Value: 2249
+
+    Key  : Analysis.Elapsed.mSec
+    Value: 3988
+
+    Key  : Analysis.IO.Other.Mb
+    Value: 0
+
+    Key  : Analysis.IO.Read.Mb
+    Value: 0
+
+    Key  : Analysis.IO.Write.Mb
+    Value: 0
+
+    Key  : Analysis.Init.CPU.mSec
+    Value: 311
+
+    Key  : Analysis.Init.Elapsed.mSec
+    Value: 407
+
+    Key  : Analysis.Memory.CommitPeak.Mb
+    Value: 84
+
+    Key  : Bugcheck.Code.KiBugCheckData
+    Value: 0xa
+
+    Key  : Bugcheck.Code.LegacyAPI
+    Value: 0xa
+
+    Key  : Failure.Bucket
+    Value: AV_fabnet!LogEvent
+
+    Key  : Failure.Hash
+    Value: {873ee0b3-0ec5-fddb-7aa0-3aa67058e7a2}
+
+    Key  : WER.OS.Branch
+    Value: fe_release
+
+    Key  : WER.OS.Version
+    Value: 10.0.20348.1
+
+
+BUGCHECK_CODE:  a
+
+BUGCHECK_P1: ffff8280b76d5042
+
+BUGCHECK_P2: 2
+
+BUGCHECK_P3: 1
+
+BUGCHECK_P4: fffff8055ad62396
+
+FILE_IN_CAB:  case03.dmp
+
+WRITE_ADDRESS: fffff8055b70f3d0: Unable to get MiVisibleState
+c0000005 Exception in ext.analyze debugger extension.
+      PC: 00007ffb`d03b06e5  VA: 00007ffb`d061e000  R/W: 1  Parameter: 00000000`00000000
+```
+
+### Triage
+Arguments: ffff8280`b76d5042 00000000`00000002 00000000`00000001 fffff805`5ad62396 (minidump)
+Drivers: fabnet (yours: its PDB is here)
+
+### Pageable memory touched at DISPATCH_LEVEL (IRQL 2)
+**Fix `fabnet!DrainQueue`: it calls into pageable code while it holds a spin lock.**
+
+- `fabnet!DrainQueue` takes the spin lock `fabnet!g_queueLock` (`KeAcquireSpinLockRaiseToDpc`, fabnet.c:124) and, still holding it, calls `fabnet!LogEvent` (fabnet.c:128). That raises IRQL to DISPATCH_LEVEL for everything it calls.
+- `fabnet!LogEvent` (fabnet.c:116) allocates paged pool (`ExAllocatePoolWithTag` with pool type 0x1), which can fault, and a fault cannot be served at DISPATCH_LEVEL.
+- Fix: in `fabnet!DrainQueue`, release the lock before that call (copy what you need out first), or make the callee safe at DISPATCH_LEVEL (non-paged pool: `ExAllocatePool2(POOL_FLAG_NON_PAGED, ...)`).
+
+### Stack (yours marked `>`)
+      00 nt!KeBugCheckEx
+      01 nt!KiBugCheckDispatch+0x69
+      02 nt!KiPageFault+0x440
+      03 nt!ExAllocateHeapPool+0x2e6
+      04 nt!ExAllocatePoolWithTag+0x64
+    > 05 fabnet!LogEvent+0x25  [fabnet.c:116]
+    > 06 fabnet!DrainQueue+0x32  [fabnet.c:129]
+    > 07 fabnet!QueueWorker+0x21  [fabnet.c:138]
+      08 nt!PspSystemThreadStartup+0x55
+      09 nt!KiStartSystemThread+0x28
+
+### Next
+Commands that show the evidence: `uf fabnet!DrainQueue`, `uf fabnet!LogEvent`, `!analyze -v`.
+
+### Next
+Start from the triage above: it reads past the module `!analyze` blames (the pool block whose overrun a free tripped on, a lock held across a pageable call, a pointer your driver handed another driver and where it was released, a changed bit in loaded code, the lock cycle in a hang dump) and names the source lines to check. `triage_threads` runs it again.
