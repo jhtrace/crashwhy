@@ -70,9 +70,10 @@ def test_every_view_reads_the_real_dump(name, kernel):
 
         modules = _get(base, "/api/modules", token)
         assert modules and all(m["name"] for m in modules)
-        start = next(m["start"] for m in modules if m["start"])
-        memory = _get(base, f"/api/memory?address={start}&length=64", token)
-        assert memory["bytes"] and "about" in memory
+        # The stack is in every dump, mini or full; module images are not in a minidump.
+        sp = next(m.group(1) for r in registers for m in [re.search(r"\b[re]sp=([0-9a-f`]+)", r)] if m)
+        memory = _get(base, f"/api/memory?address=0x{sp.replace('`', '')}&length=64", token)
+        assert memory["bytes"] and memory["about"]
 
         assert _get(base, "/api/command", token, data={"command": "? 1+1"})["output"].strip()
         assert isinstance(_get(base, "/api/map", token), dict)
