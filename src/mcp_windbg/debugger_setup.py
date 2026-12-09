@@ -2,7 +2,7 @@
 
 Windows dumps are read by ``cdb.exe`` and ``kd.exe``. Microsoft lets programs
 redistribute the debug engine DLLs but not the extensions that carry ``!analyze``
-and the kernel commands, so mcp-windbg cannot ship a full debugger inside itself.
+and the kernel commands, so crashwhy cannot ship a full debugger inside itself.
 What it can do is install WinDbg from Microsoft, with the person's say-so, the first
 time a Windows dump needs it: ``winget install Microsoft.WinDbg``, after which the
 ``cdbX64.exe`` and ``kdX64.exe`` aliases are on the default search paths.
@@ -19,12 +19,12 @@ from typing import Optional
 DOWNLOAD_PAGE = "https://aka.ms/windbg/download"
 
 INSTALL_HINT = ("Windows dumps need Microsoft's debugger (WinDbg). Install it once with "
-                "`mcp-windbg install-debugger` (or double-click mcp-windbg.exe), or "
+                "`crashwhy install-debugger` (or double-click crashwhy.exe), or "
                 "`winget install Microsoft.WinDbg`.")
 
 
 def debugger_path(kernel: bool = False) -> Optional[str]:
-    """The cdb.exe (or kd.exe) mcp-windbg would use, or None."""
+    """The cdb.exe (or kd.exe) crashwhy would use, or None."""
     from .debug_session import find_executable
     if kernel:
         from .kd_session import DEFAULT_KD_PATHS
@@ -50,7 +50,7 @@ def install(ask: bool = True) -> bool:
         print(f"Microsoft's debugger is installed: {debugger_path()}")
         return True
     print("Windows dumps are read by Microsoft's debugger (WinDbg), which is not installed.\n"
-          "mcp-windbg can install it now from Microsoft with winget. It takes a minute or two\n"
+          "crashwhy can install it now from Microsoft with winget. It takes a minute or two\n"
           "and needs the internet. Installing it means accepting Microsoft's license terms for\n"
           "WinDbg, which winget shows.", flush=True)
     if ask:
@@ -84,6 +84,6 @@ def install(ask: bool = True) -> bool:
 
 
 def main(argv=None) -> int:
-    """`mcp-windbg install-debugger [--yes]`."""
+    """`crashwhy install-debugger [--yes]`."""
     argv = list(sys.argv[2:] if argv is None else argv)
     return 0 if install(ask="--yes" not in argv and "-y" not in argv) else 1

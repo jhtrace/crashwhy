@@ -1,10 +1,10 @@
 # Explore a dump in the browser
 
-`mcp-windbg view` opens a dump in a local browser page, so you can look around it yourself:
+`crashwhy view` opens a dump in a local browser page, so you can look around it yourself:
 the crash map, every thread's stack, memory, modules, and a debugger console.
 
 ```bash
-mcp-windbg view C:\dumps\app.dmp --source-dir C:\src\app
+crashwhy view C:\dumps\app.dmp --source-dir C:\src\app
 ```
 
 The kind of dump is read from its first bytes, and the matching debugger runs behind the page:
@@ -46,13 +46,13 @@ The [`investigate`](../reference/prompts.md#investigate) prompt sets up this way
 
 ## Without Python
 
-`mcp-windbg.exe` is the same program as one file. Download the newest build from
-[the latest release](https://github.com/jhtrace/mcp-windbg/releases/latest/download/mcp-windbg.exe).
+`crashwhy.exe` is the same program as one file. Download the newest build from
+[the latest release](https://github.com/jhtrace/crashwhy/releases/latest/download/crashwhy.exe).
 Drop a dump on it, or double-click it and pick one.
 
 Windows dumps are read by Microsoft's debugger (WinDbg). When it is missing, the exe offers to
 install it from Microsoft with winget the first time you open a Windows dump; press Enter to
-accept. `mcp-windbg install-debugger` does the same on its own. Microsoft allows the debug
+accept. `crashwhy install-debugger` does the same on its own. Microsoft allows the debug
 engine to be redistributed but not the extensions that carry `!analyze` and the kernel commands,
 which is why the exe installs WinDbg instead of carrying it.
 

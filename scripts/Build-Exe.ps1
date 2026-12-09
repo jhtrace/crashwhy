@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Build a self-contained mcp-windbg.exe with PyInstaller.
+    Build a self-contained crashwhy.exe with PyInstaller.
 
 .DESCRIPTION
     Freezes this checkout into one console executable that carries its own Python
@@ -25,7 +25,7 @@
                        antivirus, and a debugging tool starts out suspicious enough.
 
 .PARAMETER OutputPath
-    Directory to write mcp-windbg.exe to. Defaults to dist/ in the repo root.
+    Directory to write crashwhy.exe to. Defaults to dist/ in the repo root.
 
 .PARAMETER Verify
     After the build, run the end-to-end scenario suite against the binary that was
@@ -35,7 +35,7 @@
 
 .EXAMPLE
     pwsh scripts/Build-Exe.ps1
-    Build dist/mcp-windbg.exe.
+    Build dist/crashwhy.exe.
 
 .EXAMPLE
     pwsh scripts/Build-Exe.ps1 -Verify
@@ -59,7 +59,7 @@ if (-not $versionMatch) {
     throw "Could not find version in pyproject.toml"
 }
 $version = $versionMatch.Matches[0].Groups[1].Value
-Write-Host "INFO: building mcp-windbg.exe $version" -ForegroundColor Cyan
+Write-Host "INFO: building crashwhy.exe $version" -ForegroundColor Cyan
 
 $workPath = Join-Path $repo "build"
 New-Item -ItemType Directory -Force -Path $workPath | Out-Null
@@ -82,14 +82,14 @@ VSVersionInfo(
   ),
   kids=[
     StringFileInfo([StringTable('040904B0', [
-      StringStruct('CompanyName', 'Sven Scharmentke'),
-      StringStruct('Comments', 'Signed by Liasoft GmbH, which sponsors the code signing certificate.'),
-      StringStruct('FileDescription', 'MCP server for Windows crash dump analysis and WinDbg debugging'),
+      StringStruct('CompanyName', 'jhtrace'),
+      StringStruct('Comments', 'Based on mcp-windbg by Sven Scharmentke (MIT).'),
+      StringStruct('FileDescription', 'crashwhy: visual crash dump viewer and MCP server'),
       StringStruct('FileVersion', '$version'),
-      StringStruct('InternalName', 'mcp-windbg'),
-      StringStruct('LegalCopyright', 'Copyright (c) 2025 Sven Scharmentke. MIT License.'),
-      StringStruct('OriginalFilename', 'mcp-windbg.exe'),
-      StringStruct('ProductName', 'mcp-windbg'),
+      StringStruct('InternalName', 'crashwhy'),
+      StringStruct('LegalCopyright', 'Copyright (c) 2025 Sven Scharmentke, 2026 jhtrace. MIT License.'),
+      StringStruct('OriginalFilename', 'crashwhy.exe'),
+      StringStruct('ProductName', 'crashwhy'),
       StringStruct('ProductVersion', '$version')])]),
     VarFileInfo([VarStruct('Translation', [1033, 1200])])
   ]
@@ -99,7 +99,7 @@ VSVersionInfo(
 $promptsData = "{0};mcp_windbg/prompts" -f (Join-Path $repo "src\mcp_windbg\prompts\*.prompt.md")
 # draw_crash_map reads its page template through Path(__file__).parent too.
 $crashMapData = "{0};mcp_windbg" -f (Join-Path $repo "src\mcp_windbg\crash_map.html")
-# So does the dump viewer (`mcp-windbg view`), and it imports viewer.py lazily.
+# So does the dump viewer (`crashwhy view`), and it imports viewer.py lazily.
 $viewerData = "{0};mcp_windbg" -f (Join-Path $repo "src\mcp_windbg\viewer.html")
 
 $pyinstallerArgs = @(
@@ -107,7 +107,7 @@ $pyinstallerArgs = @(
     "--onefile"
     "--console"
     "--noupx"
-    "--name", "mcp-windbg"
+    "--name", "crashwhy"
     "--paths", (Join-Path $repo "src")
     "--add-data", $promptsData
     "--add-data", $crashMapData
@@ -134,7 +134,7 @@ finally {
     Pop-Location
 }
 
-$exe = Join-Path $OutputPath "mcp-windbg.exe"
+$exe = Join-Path $OutputPath "crashwhy.exe"
 if (-not (Test-Path $exe)) {
     throw "pyinstaller reported success but $exe does not exist"
 }

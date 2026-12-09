@@ -1,6 +1,6 @@
 """The dump viewer: open a dump and look through it in a browser.
 
-    mcp-windbg view <dump> [--source-dir DIR] [--port N]
+    crashwhy view <dump> [--source-dir DIR] [--port N]
 
 One debugger session stays open behind a small HTTP server on 127.0.0.1. The page starts on
 the crash map (the whole system, where the problem sits, memory, the story) and lets a person
@@ -1288,7 +1288,7 @@ def pick_dump() -> Optional[str]:
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
     import argparse
-    p = argparse.ArgumentParser(prog="mcp-windbg view", description="Open a crash dump in the browser.")
+    p = argparse.ArgumentParser(prog="crashwhy view", description="Open a crash dump in the browser.")
     p.add_argument("dump", help="A Windows .dmp (user or kernel), a Linux core, or a Linux vmcore")
     p.add_argument("--kind", choices=["cdb", "kd", "gdb", "drgn"], help="Override what the file is")
     p.add_argument("--source-dir", action="append", default=[], help="Folder with the source (repeatable)")

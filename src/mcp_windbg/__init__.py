@@ -21,7 +21,7 @@ def main():
     import sys
 
     if len(sys.argv) > 1 and sys.argv[1] == "view":
-        # `mcp-windbg view <dump>`: the dump viewer in the browser, not the MCP server.
+        # `crashwhy view <dump>`: the dump viewer in the browser, not the MCP server.
         from .viewer import main as view
         return view(sys.argv[2:])
 
@@ -32,7 +32,7 @@ def main():
 
     import os
     if len(sys.argv) == 2 and not sys.argv[1].startswith("-") and os.path.isfile(sys.argv[1]):
-        # A dump dropped on mcp-windbg.exe, or "Open with": show it in the viewer.
+        # A dump dropped on crashwhy.exe, or "Open with": show it in the viewer.
         from .viewer import main as view
         return view(sys.argv[1:])
 
@@ -42,7 +42,7 @@ def main():
         dump = pick_dump()
         if dump:
             return view([dump])
-        print("No dump chosen. Drag a dump onto mcp-windbg.exe, or run: mcp-windbg view <dump>")
+        print("No dump chosen. Drag a dump onto crashwhy.exe, or run: crashwhy view <dump>")
         return None
 
     parser = argparse.ArgumentParser(

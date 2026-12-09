@@ -1222,7 +1222,7 @@ def _create_server(
         )]
 
     return Server(
-        "mcp-windbg",
+        "crashwhy",
         on_list_tools=on_list_tools,
         on_call_tool=on_call_tool,
         on_list_prompts=on_list_prompts,
