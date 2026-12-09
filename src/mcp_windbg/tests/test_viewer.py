@@ -273,3 +273,48 @@ def test_shared_session_is_not_closed_by_the_viewer():
     b = viewer.WindowsBackend("x.dmp", session=Session())
     b.close()
     assert not Session.closed
+
+
+def test_view_command_opens_and_serves(monkeypatch, capsys):
+    backend = FakeBackend()
+    served = {}
+    monkeypatch.setattr(viewer, "open_backend", lambda *a: backend)
+    monkeypatch.setattr(viewer, "serve", lambda b, port, browser: served.update(b=b, port=port, browser=browser))
+    viewer.main(["/tmp/core", "--kind", "gdb", "--port", "0", "--no-browser"])
+    assert served == {"b": backend, "port": 0, "browser": False}
+    assert "Opening /tmp/core" in capsys.readouterr().out
+
+
+def test_view_command_says_why_a_dump_did_not_open(monkeypatch, capsys):
+    def fail(*a):
+        raise RuntimeError("Could not find cdb.exe")
+    monkeypatch.setattr(viewer, "open_backend", fail)
+    with pytest.raises(SystemExit) as e:
+        viewer.main(["missing.dmp", "--kind", "cdb"])
+    assert e.value.code == 1
+    out = capsys.readouterr().out
+    assert "Could not open the dump: Could not find cdb.exe" in out and "winget" in out
+
+
+def test_serve_prints_the_address_and_closes_on_ctrl_c(monkeypatch, capsys):
+    class Interrupted:
+        def wait(self):
+            raise KeyboardInterrupt
+    backend = FakeBackend()
+    import threading
+    from types import SimpleNamespace
+    # Only the viewer's own wait is interrupted; the HTTP server keeps real threading.
+    monkeypatch.setattr(viewer, "threading", SimpleNamespace(Thread=threading.Thread, Event=Interrupted))
+    viewer.serve(backend, 0, open_browser=False)
+    assert "/?t=" in capsys.readouterr().out and backend.closed
+
+
+def test_pick_dump_asks_when_there_is_no_dialog(monkeypatch):
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setattr("builtins.input", lambda prompt: ' "C:\\dumps\\app.dmp" ')
+    assert viewer.pick_dump() == "C:\\dumps\\app.dmp"
+
+    def eof(prompt):
+        raise EOFError
+    monkeypatch.setattr("builtins.input", eof)
+    assert viewer.pick_dump() is None
