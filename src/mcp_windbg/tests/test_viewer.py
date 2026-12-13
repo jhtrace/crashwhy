@@ -482,3 +482,82 @@ def test_windows_stack_comes_from_the_triage_at_once():
     assert stack[0]["function"] == "app!Crash" and stack[0]["user"] and session.sent == []
     b.stack("3", full=True)
     assert any("~3kn" in c for c in session.sent)
+
+
+# --- the analysis windows: address boxes, Watch, code and pointers at an address ----------
+
+def test_address_boxes_take_hex_and_reject_the_rest_by_default(running):
+    backend, base, token, _ = running
+    assert _get(base, "/api/address?expr=7fb7`84000bc0", token) == {"address": "0x7fb784000bc0"}
+    code, body = _err(base, "/api/address?expr=@rsp", token)
+    assert code == 500 and "not an address" in body["error"]
+    assert _get(base, "/api/memory?address=0x1000&length=16", token)["address"] == "0x1000"
+
+
+def test_watch_code_and_pointers_endpoints(running):
+    backend, base, token, _ = running
+    rows = _get(base, "/api/watch", token, {"thread": "1", "frame": 0, "exprs": ["i", "this->n"]})
+    assert [r["expr"] for r in rows] == ["i", "this->n"] and all("error" in r for r in rows)
+    code = _get(base, "/api/code?address=0x401000&count=8", token)
+    assert code["address"] == "0x401000" and backend.commands[-1] == "u 401000 L8"
+    ptrs = _get(base, "/api/pointers?address=0x2000&count=4", token)
+    assert ptrs["address"] == "0x2000" and backend.commands[-1] == "dps 2000 L4"
+
+
+class _CdbSession:
+    """Answers the commands the Windows backend sends, by prefix."""
+
+    def __init__(self, answers):
+        self.answers, self.sent = answers, []
+
+    def send_command(self, command, timeout=None):
+        self.sent.append(command)
+        for prefix, lines in self.answers.items():
+            if command.startswith(prefix):
+                return list(lines)
+        return []
+
+
+def test_windows_watch_and_expressions_run_in_the_selected_frame():
+    session = _CdbSession({
+        "dx -r1 count": ["count            : 3 [Type: int]"],
+        "dx -r1 nope": ["Error: Unable to bind name 'nope'"],
+        "? @rsp": ["Evaluate expression: 181193934568 = 0000002a`1bcff6e8"],
+        "? junk": ["Couldn't resolve error at 'junk'"],
+    })
+    b = viewer.WindowsBackend("x.dmp", session=session)
+    rows = b.watch("2", 1, ["count", "nope", "a; .shell"])
+    assert rows[0] == {"expr": "count", "value": "count            : 3 [Type: int]"}
+    assert rows[1] == {"expr": "nope", "error": "Unable to bind name 'nope'"}
+    assert "without ;" in rows[2]["error"]
+    assert "~2s; .frame 0n1" in session.sent and not any(".shell" in c for c in session.sent)
+    assert b.address_of("@rsp", "2", 1) == 0x2a1bcff6e8
+    assert b.address_of("0x10") == 0x10
+    with pytest.raises(ValueError, match="junk"):
+        b.address_of("junk", "2", 1)
+    with pytest.raises(ValueError):
+        b.address_of("1; .shell calc")
+
+
+def test_gdb_watch_reads_and_never_assigns():
+    b = viewer.GdbBackend.__new__(viewer.GdbBackend)
+    viewer.Backend.__init__(b, "/tmp/core")
+    sent = []
+
+    def run(command, timeout=600):
+        sent.append(command)
+        if command == "print count":
+            return ["$1 = 3"]
+        if command == "print $rsp":
+            return ["$2 = (void *) 0x7ffd1000"]
+        if command.startswith("p/x"):
+            return ["$3 = 0x7ffd1000"]
+        return ["No symbol \"nope\" in current context."]
+    b.run = run
+    rows = b.watch("1", 0, ["count", "@rsp", "nope", "x = 1", "a == b"])
+    assert rows[0]["value"] == "3" and rows[1]["value"] == "(void *) 0x7ffd1000"
+    assert rows[2]["error"].startswith("No symbol") and "assignments" in rows[3]["error"]
+    assert "print a == b" in sent and not any("x = 1" in c for c in sent)
+    assert b.address_of("@rsp", "1", 0) == 0x7ffd1000
+    with pytest.raises(ValueError):
+        b.address_of("$rsp = 0")

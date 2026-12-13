@@ -18,6 +18,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Disassembly, Source, Memory, Modules, Reports, Notes, Claude) under a ribbon;
   windows can be regrouped and split by dragging tabs, resized, closed, reopened
   and maximized, and the layout is kept between runs.
+- Watch and Script windows: expressions read again in every selected frame, and
+  a list of debugger commands run in order. The Memory and Disassembly address
+  boxes take registers, symbols and (on Windows) any `?` expression, worked out
+  in the selected frame; Disassembly can leave the frame for any address;
+  Memory can show pointers with their symbols; registers show as a grid; and
+  the Home ribbon runs common commands in one click.
+- Frame windows read from the debugger only while on screen, and keep what
+  they read per frame, so hidden windows cost nothing and revisiting a frame is
+  instant.
 - Clicking a Windows user-mode thread shows its stack at once from what the
   triage already read, instead of asking the debugger again; a slow request
   shows how long it has been waiting rather than a still "Reading..." line.
