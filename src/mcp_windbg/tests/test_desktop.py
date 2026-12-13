@@ -256,3 +256,24 @@ def test_the_smoke_check_builds_the_window_and_quits(app, tmp_path, monkeypatch)
     from mcp_windbg import desktop
     monkeypatch.setattr("PySide6.QtCore.QSettings", lambda *a: QSettings(str(tmp_path / "s.ini"), QSettings.IniFormat))
     assert desktop.main(["--smoke"]) == 0
+
+
+def test_notes_typed_just_before_closing_are_kept(make, tmp_path):
+    w, _ = opened_window(make, tmp_path)
+    w.notes.setPlainText("typed a moment ago")   # the autosave has not fired yet
+    assert w.notes_timer.isActive()
+    dump = w.backend.dump
+    w.close_dump()
+    settle(w, lambda: w.backend is None)
+    w.open_dump(dump)
+    settle(w, lambda: w.frame is not None)
+    assert w.ws.user_notes() == "typed a moment ago"
+
+
+def test_nothing_is_asked_of_a_dump_while_it_is_being_replaced(make, tmp_path):
+    w, first = opened_window(make, tmp_path)
+    (tmp_path / "other").write_bytes(b"x")
+    w.open_dump(str(tmp_path / "other"))
+    w.run_command("k")                       # clicked while the new dump is opening
+    settle(w, lambda: w.backend is not first and w.frame is not None)
+    assert "k" not in first.commands

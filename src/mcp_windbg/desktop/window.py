@@ -655,9 +655,15 @@ class MainWindow(QMainWindow):
 
     def run(self, fn: Callable[[], Any], done: Callable[[Any], None],
             error: Optional[Callable[[Exception], None]] = None) -> None:
-        """Ask the open dump something; drop the answer if the dump changed meanwhile."""
+        """Ask the open dump something; drop the answer if the dump changed meanwhile.
+
+        While a dump is being opened or closed nothing new is asked: it would queue behind the
+        switch and run on a debugger that the switch has closed. A question queued before the
+        switch is skipped on the worker, not only its answer dropped."""
+        if self.opening:
+            return
         gen = self.gen
-        self.jobs.submit(fn, lambda r: gen == self.gen and done(r),
+        self.jobs.submit(lambda: fn() if gen == self.gen else None, lambda r: gen == self.gen and done(r),
                          lambda e: gen == self.gen and (error or self._error)(e))
 
     def _error(self, e: Exception) -> None:
@@ -692,10 +698,19 @@ class MainWindow(QMainWindow):
         if dlg.exec() == QDialog.Accepted and dlg.options()["path"]:
             self.open_dump(**dlg.options())
 
+    def _leaving(self) -> None:
+        """Before the open dump is replaced or closed: keep the notes typed into it (the
+        autosave may not have fired yet), and stop every question still queued for it."""
+        if self.notes_timer.isActive():
+            self.notes_timer.stop()
+            self._save_notes()
+        self.gen += 1
+        self.opening = True
+
     def open_dump(self, path: str, kind=None, source_dirs=(), symbols=None, executable=None, vmlinux=None) -> None:
         if self.opening or not path:
             return
-        self.opening = True
+        self._leaving()
         started = time.monotonic()
         name = Path(path).name
         self.st_dump.setText(f"Opening {name}...")
@@ -742,9 +757,18 @@ class MainWindow(QMainWindow):
                                                             + debugger_setup.DOWNLOAD_PAGE))
 
     def close_dump(self) -> None:
-        if self.ws.backend is None or self.ws.fixed:
+        if self.ws.backend is None or self.ws.fixed or self.opening:
             return
-        self.jobs.submit(self.ws.close, lambda _: self._opened())
+        self._leaving()
+
+        def done(_):
+            self.opening = False
+            self._opened()
+
+        def failed(e: Exception):
+            self.opening = False
+            self._error(e)
+        self.jobs.submit(self.ws.close, done, failed)
 
     def _clear(self) -> None:
         self.gen += 1
