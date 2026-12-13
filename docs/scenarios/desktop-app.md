@@ -52,6 +52,15 @@ Only the panes on screen read from the debugger, and what they read is kept per 
 clicking back to a frame is instant. A debugger command in Command, or a script, makes those
 panes read again.
 
+The 3D [crash map](../reference/tools.md#draw_crash_map) opens in your browser from **Crash map**
+on the Home tab, or the link at the top of Analysis, once the analysis has finished. It is a
+WebGL page, so the app hands it to the browser rather than carrying a browser engine of its own.
+
+Memory shows the bytes as soon as the debugger reads them, then what the address is (the symbol
+and module). **Region** adds what the debugger knows of the memory region (`!address` on Windows:
+heap, stack, image, protection). It is a button of its own because on a full dump its first use
+walks the whole address space, which takes a minute or more; after that it is quick.
+
 | Key | Does |
 | :-- | :--- |
 | Ctrl+O | Open a dump |

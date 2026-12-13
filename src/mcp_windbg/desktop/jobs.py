@@ -54,12 +54,15 @@ class Jobs(QObject):
         self.aside_ids: set = set()
 
     def submit(self, fn: Callable[[], Any], on_done: Callable[[Any], None],
-               on_error: Optional[Callable[[Exception], None]] = None, aside: bool = False) -> int:
+               on_error: Optional[Callable[[Exception], None]] = None, aside: bool = False,
+               urgent: bool = False) -> int:
+        """``urgent``: something the person just asked for (memory, a command) goes ahead of
+        the frame panes still queued, instead of waiting behind them."""
         job_id = next(self.ids)
         self.pending[job_id] = (on_done, on_error, time.monotonic())
         if aside:
             self.aside_ids.add(job_id)
-        (self.aside if aside else self.pool).start(_Task(job_id, fn, self.relay))
+        (self.aside if aside else self.pool).start(_Task(job_id, fn, self.relay), 10 if urgent else 0)
         self._report()
         return job_id
 

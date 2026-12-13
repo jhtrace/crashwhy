@@ -40,8 +40,8 @@ class FakeBackend(viewer.Backend):
     def memory(self, address, length):
         return viewer._rows(bytes(range(min(length, 64))), address)
 
-    def describe(self, address):
-        return [f"about 0x{address:x}"]
+    def describe(self, address, deep=False):
+        return [f"about 0x{address:x}"] + (["region: heap"] if deep else [])
 
     def modules(self):
         return [{"name": "fabd", "kind": "yours", "start": "", "end": "", "symbols": ""}]
@@ -601,3 +601,16 @@ def test_windows_triage_aside_runs_on_a_debugger_of_its_own(monkeypatch):
     assert b.crash_map_aside()["title"] == "TRIAGE"
     assert seen == [aside] and aside.closed and b.crash_map()["title"] == "TRIAGE"
     assert not any("kn" in c for c in main.sent)   # the main debugger was never asked
+
+
+def test_windows_describe_leaves_the_address_space_walk_until_asked():
+    session = _CdbSession({
+        "ln ": ["(00007ff6`a1b21a00)   app!TrimCache+0x4c"],
+        "lm a ": ["start             end                 module name",
+                  "00007ff6`a1b20000 00007ff6`a1b40000   app        (private pdb symbols)"],
+        "!address": ["Usage: Stack"],
+    })
+    b = viewer.WindowsBackend("x.dmp", session=session)
+    quick = b.describe(0x7ff6a1b21a4c)
+    assert "in module app" in quick and not any(c.startswith("!address") for c in session.sent)
+    assert "Usage: Stack" in b.describe(0x7ff6a1b21a4c, deep=True)

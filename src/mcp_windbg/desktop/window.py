@@ -169,6 +169,7 @@ class MainWindow(QMainWindow):
         self.drawn: Dict[str, Any] = {}
         self.reports_list: List[Dict[str, str]] = []
         self.mem_at: Optional[str] = None
+        self.mem_shown = None             # (address, bytes, marks, length) on screen in Memory
         self.mem_history: List[str] = []
         self.history: List[str] = []
         self.hpos = 0
@@ -382,7 +383,8 @@ class MainWindow(QMainWindow):
         row.addWidget(QLabel("Bytes"))
         row.addWidget(self.mem_len)
         row.addWidget(self.mem_fmt)
-        for text, slot in (("Show", lambda: self.show_memory(self.mem_addr.text())), ("\u2190", self._mem_back),
+        for text, slot in (("Show", lambda: self.show_memory(self.mem_addr.text())), ("Region", self._mem_region),
+                           ("\u2190", self._mem_back),
                            ("\u2191", lambda: self._mem_step(-1)), ("\u2193", lambda: self._mem_step(1))):
             b = QPushButton(text)
             b.setMaximumWidth(60 if len(text) > 1 else 32)
@@ -579,6 +581,8 @@ class MainWindow(QMainWindow):
                    dump_tool("Close", "close", self.close_dump)),
             _group("Investigate", dump_tool("Faulting\nthread", "bolt", self.faulting_thread,
                                             "The thread the dump was written for"),
+                   dump_tool("Crash\nmap", "map", self.show_crash_map,
+                             "The 3D crash map of the analysis, in your browser"),
                    [dump_tool("Analysis", "map", lambda: self.show_pane("analysis"), big=False),
                     dump_tool("Automatic analysis", "analyze", lambda: self.open_report("analyze"), big=False),
                     dump_tool("Command", "command", self._focus_command, big=False)]),
@@ -655,7 +659,8 @@ class MainWindow(QMainWindow):
     # ---- running things --------------------------------------------------------------------
 
     def run(self, fn: Callable[[], Any], done: Callable[[Any], None],
-            error: Optional[Callable[[Exception], None]] = None, aside: bool = False) -> None:
+            error: Optional[Callable[[Exception], None]] = None, aside: bool = False,
+            urgent: bool = False) -> None:
         """Ask the open dump something; drop the answer if the dump changed meanwhile.
 
         While a dump is being opened or closed nothing new is asked: it would queue behind the
@@ -665,7 +670,7 @@ class MainWindow(QMainWindow):
             return
         gen = self.gen
         self.jobs.submit(lambda: fn() if gen == self.gen else None, lambda r: gen == self.gen and done(r),
-                         lambda e: gen == self.gen and (error or self._error)(e), aside=aside)
+                         lambda e: gen == self.gen and (error or self._error)(e), aside=aside, urgent=urgent)
 
     def _error(self, e: Exception) -> None:
         self.statusBar().showMessage(f"{type(e).__name__}: {e}", 8000)
@@ -781,7 +786,7 @@ class MainWindow(QMainWindow):
         self.model, self.threads, self.frames, self.cache, self.drawn = {}, [], [], {}, {}
         self.thread = self.frame = None
         self.modules, self.reports_list, self.report_cache = None, [], {}
-        self.mem_at, self.mem_history = None, []
+        self.mem_at, self.mem_history, self.mem_shown = None, [], None
         for w in (self.analysis, self.locals_view, self.regs_view, self.asm_view, self.src_view, self.mem_view,
                   self.report_view):
             w.clear()
@@ -860,6 +865,8 @@ class MainWindow(QMainWindow):
                 "(on a large dump, minutes the first time, while symbols download).</p>")
             return
         parts = [f"<h2 style='margin:4px 0'>{esc(m.get('title', ''))}</h2>",
+                 "<div><a href='crashmap:'>Open the 3D crash map</a> "
+                 "<span style='color:gray'>(in your browser)</span></div>",
                  f"<div style='color:gray'>{m.get('thread_count', '?')} threads in {m.get('group_count', '?')} "
                  f"groups. Your code: {esc(', '.join(m.get('user_modules') or []) or 'none found')}</div>",
                  "<div style='margin:6px 0'>" + "  ".join(
@@ -991,7 +998,8 @@ class MainWindow(QMainWindow):
         dock = self.docks[name]
         return dock.isVisible() and not dock.visibleRegion().isEmpty() if not dock.isFloating() else dock.isVisible()
 
-    def _cached(self, key: tuple, fn: Callable[[], Any], done: Callable[[Any], None], error=None) -> None:
+    def _cached(self, key: tuple, fn: Callable[[], Any], done: Callable[[Any], None], error=None,
+                urgent: bool = False) -> None:
         if key in self.cache:
             done(self.cache[key])
             return
@@ -999,7 +1007,7 @@ class MainWindow(QMainWindow):
         def keep(r):
             self.cache[key] = r
             done(r)
-        self.run(fn, keep, error)
+        self.run(fn, keep, error, urgent=urgent)
 
     def _load_frame_pane(self, name: str, force: bool = False) -> None:
         if self.backend is None or self.frame is None:
@@ -1025,8 +1033,10 @@ class MainWindow(QMainWindow):
                          lambda e: self.locals_view.note(str(e), True))
         elif name == "registers":
             self.regs_view.note("Reading registers...")
+            # Registers are one `r`: ahead of Locals, whose `dv` can wait on a symbol download.
             self._cached(key + ("regs",), lambda: b.registers(thread, f["n"]),
-                         lambda r: fresh() and self._draw_registers(r), lambda e: self.regs_view.note(str(e), True))
+                         lambda r: fresh() and self._draw_registers(r), lambda e: self.regs_view.note(str(e), True),
+                         urgent=True)
         elif name == "disassembly":
             if not self.asm_follow.isChecked():
                 self.drawn.pop(name, None)
@@ -1176,12 +1186,15 @@ class MainWindow(QMainWindow):
         model_memory = self.model.get("memory")
         self.mem_view.note("Reading memory...")
 
+        # The bytes first, on their own: one `db`, answered at once. What the address is
+        # (`ln`, `lm`) follows in a second, shorter question, and the region (`!address`, a
+        # walk of the whole address space that takes a minute on a full dump) only from the
+        # Region button.
         def work():
             address = b.address_of(text, thread, frame)
             if pointers:
                 return address, b.pointers_at(address, max(1, length // 8)), None, None
-            mem = b.memory(address, length)
-            return address, mem, b.describe(address), viewer.marks(model_memory, address, length)
+            return address, b.memory(address, length), None, viewer.marks(model_memory, address, length)
 
         def draw(r):
             address, data, about, marks = r
@@ -1196,8 +1209,28 @@ class MainWindow(QMainWindow):
                 self.mem_view.show_html(f"<div style='color:gray'>Pointer-sized values from {resolved}, with the "
                                         f"symbol each points at.</div>" + pre(data))
                 return
-            self._draw_hex(address, bytes.fromhex(data["bytes"]), about or [], marks or [], length)
-        self.run(work, draw, lambda e: self.mem_view.note(str(e), True))
+            self.mem_shown = (address, bytes.fromhex(data["bytes"]), marks or [], length)
+            self._draw_hex(*self.mem_shown[:2], [], self.mem_shown[2], length)
+            self._mem_about(address, deep=False)
+        self.run(work, draw, lambda e: self.mem_view.note(str(e), True), urgent=True)
+
+    def _mem_about(self, address: int, deep: bool) -> None:
+        b = self.backend
+
+        def draw(about):
+            if self.mem_shown and self.mem_shown[0] == address:
+                a, data, marks, length = self.mem_shown
+                self._draw_hex(a, data, about or [], marks, length)
+        self.run(lambda: b.describe(address, deep=deep), draw, lambda e: None, urgent=True)
+
+    def _mem_region(self) -> None:
+        """What the debugger knows of the region (Windows `!address`): slow the first time on a
+        full dump, so only on request."""
+        if self.backend is None or not self.mem_shown:
+            return
+        self.statusBar().showMessage("Reading the region (!address): the first time on a full dump, this walks the "
+                                     "whole address space", 8000)
+        self._mem_about(self.mem_shown[0], deep=True)
 
     def _draw_hex(self, base: int, data: bytes, about: List[str], marks: List[Dict[str, Any]], length: int) -> None:
         dark = hit_color() != HIT
@@ -1346,7 +1379,7 @@ class MainWindow(QMainWindow):
             if refresh:
                 self._frame_windows_stale()
         self.run(lambda: b.console(cmd), done,
-                 lambda e: self.console_out.append(f"<span style='color:{BAD}'>{esc(e)}</span>"))
+                 lambda e: self.console_out.append(f"<span style='color:{BAD}'>{esc(e)}</span>"), urgent=True)
 
     def _frame_windows_stale(self) -> None:
         """A command can change what the frame windows show (.reload, .sympath): read them again."""
@@ -1392,6 +1425,28 @@ class MainWindow(QMainWindow):
             self.open_thread(value)
         elif kind == "report":
             self.open_report(value)
+        elif kind == "crashmap":
+            self.show_crash_map()
+
+    def show_crash_map(self) -> None:
+        """The 3D crash map, in the browser: it is a WebGL page, and drawing it in the window
+        would mean shipping Qt's web engine (a browser of its own, ~150 MB) for one view. The
+        page is written once per analysis and opened as a local file; nothing is served."""
+        if self.backend is None:
+            return
+        if self.analysing or not self.model.get("title"):
+            self.statusBar().showMessage("The crash map opens once the analysis has finished.", 6000)
+            return
+        import tempfile
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        from .. import crash_map
+        folder = Path(tempfile.gettempdir()) / "crashwhy"
+        folder.mkdir(parents=True, exist_ok=True)
+        page = folder / f"crash-map-{Path(self.backend.dump).stem}.html"
+        page.write_text(crash_map.render_html(self.model), encoding="utf-8")
+        self.crash_map_page = page
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(page)))
 
     def _focus_command(self) -> None:
         self.show_pane("command", focus=False)

@@ -11,8 +11,8 @@
                     starts at once because nothing is unpacked.
       --windowed    No console window behind the app. desktop.main() sends output
                     nowhere when there is no console.
-      --exclude     The browser viewer's page and the MCP prompts are not used by the
-                    window, and Qt's modules the window does not import are left out.
+      --exclude     Qt's modules the window does not import are left out. Of the data
+                    files only crash_map.html is laid down, for the Crash map button.
 
     The build is then run once with --smoke, offscreen: it builds the whole window and
     quits. A frozen build that is missing a Qt plugin or a module fails here.
@@ -90,6 +90,8 @@ $pyinstallerArgs = @(
     "--hidden-import", "mcp_windbg.cdb_session"
     "--hidden-import", "mcp_windbg.kd_session"
     "--hidden-import", "PySide6.QtSvg"
+    # Crash map: the 3D page is written from this template and opened in the browser.
+    "--add-data", ("{0};mcp_windbg" -f (Join-Path $repo "src\mcp_windbg\crash_map.html"))
     "--exclude-module", "tkinter"
     "--exclude-module", "PySide6.QtNetwork"
     "--exclude-module", "PySide6.QtQml"

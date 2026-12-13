@@ -155,7 +155,9 @@ class Backend:
     def memory(self, address: int, length: int) -> Dict[str, Any]:
         raise NotImplementedError
 
-    def describe(self, address: int) -> List[str]:
+    def describe(self, address: int, deep: bool = False) -> List[str]:
+        """What an address is. Quick by default; ``deep`` adds what costs the debugger a
+        walk of the whole address space (Windows ``!address``), only when asked for."""
         raise NotImplementedError
 
     def modules(self) -> List[Dict[str, Any]]:
@@ -548,8 +550,15 @@ class WindowsBackend(Backend):
         data = _db_bytes(self.run(f"db {address:x} L{length:x}"))
         return _rows(data, address)
 
-    def describe(self, address):
+    def describe(self, address, deep=False):
+        # ln and lm answer at once. !address builds a map of the whole address space on its
+        # first use, which on a full dump takes a minute or more, so it waits to be asked
+        # (Memory's Region button, or `what` at the prompt); !pool and !pte the same.
         out = [line for line in self.run(f"ln {address:x}") if line.strip()][:4]
+        mod = [line for line in self.run(f"lm a {address:x}") if re.match(r"^[0-9a-f`]{8,17}\s", line.strip(), re.I)]
+        out += [f"in module {line.split()[2]}" for line in mod[:1] if len(line.split()) > 2]
+        if not deep:
+            return out or ["Not in any module: stack, heap or other data. Region tells which."]
         if self.kernel:
             out += [line for line in self.run(f"!pool {address:x} 2") if line.strip()][:12]
             out += [line for line in self.run(f"!pte {address:x}") if line.strip()][:8]
@@ -706,7 +715,7 @@ class GdbBackend(Backend):
                 if not m:
                     return {"output": f"Could not read {target} as an address."}
                 target = m.group(1)
-            return {"output": "\n".join(self.describe(_addr(target))), "ran": f"what {target} is"}
+            return {"output": "\n".join(self.describe(_addr(target), deep=True)), "ran": f"what {target} is"}
         cmds = vc.to_gdb(req)
         return {"output": "\n".join(self.command(c) for c in cmds), "ran": "; ".join(cmds)}
 
@@ -801,7 +810,7 @@ class GdbBackend(Backend):
             self._segs = (segs, files, stacks)
         return self._segs
 
-    def describe(self, address):
+    def describe(self, address, deep=False):
         out = [line.strip() for line in self.run(f"info symbol 0x{address:x}")
                if line.strip() and not line.startswith("No symbol")]
         segs, files, stacks = self._segments()
@@ -944,7 +953,7 @@ class DrgnBackend(Backend):
                 pos += chunk
         return _rows(bytes(data), address)
 
-    def describe(self, address):
+    def describe(self, address, deep=False):
         out = []
         with self.lock:
             try:
@@ -1198,7 +1207,7 @@ class DrgnBackend(Backend):
             return "\n".join(f"{m['start']:>20}  {m['name']}" for m in self.modules()
                              if not req.text or req.text in m["name"])
         if v in ("symbol", "address"):
-            return "\n".join(self.describe(self._value(req.address)))
+            return "\n".join(self.describe(self._value(req.address), deep=True))
         if v == "find_symbols":
             import fnmatch
             names = sorted({s.name for s in self.prog.symbols() if fnmatch.fnmatch(s.name, req.text)})

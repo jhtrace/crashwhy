@@ -308,3 +308,39 @@ def test_the_dump_opens_before_the_analysis_and_the_analysis_follows(make, tmp_p
     gate.set()
     settle(w, lambda: not w.analysing)
     assert "Analyzing" not in w.analysis.toPlainText() and w.model.get("title")
+
+
+def test_memory_shows_bytes_first_and_the_region_only_when_asked(make, tmp_path):
+    w, backend = opened_window(make, tmp_path)
+    asked = []
+    real = backend.describe
+    backend.describe = lambda address, deep=False: asked.append(deep) or real(address, deep)
+    w.show_memory("0x1000")
+    settle(w, lambda: "about 0x1000" in w.mem_view.toPlainText())
+    assert asked == [False] and "region" not in w.mem_view.toPlainText()
+    w._mem_region()
+    settle(w, lambda: "region: heap" in w.mem_view.toPlainText())
+    assert asked == [False, True]
+
+
+def test_what_the_person_asks_goes_ahead_of_queued_frame_panes(app):
+    from mcp_windbg.desktop.jobs import Jobs
+    import threading
+    jobs, order, gate = Jobs(), [], threading.Event()
+    jobs.submit(lambda: gate.wait(5), lambda r: None)          # the worker is busy
+    for n in range(3):
+        jobs.submit(lambda n=n: order.append(f"pane {n}"), lambda r: None)
+    jobs.submit(lambda: order.append("memory"), lambda r: None, urgent=True)
+    gate.set()
+    jobs.wait(5000)
+    assert order[0] == "memory"
+
+
+def test_the_crash_map_opens_in_the_browser_once_analysed(make, tmp_path, monkeypatch):
+    opened_urls = []
+    monkeypatch.setattr("PySide6.QtGui.QDesktopServices.openUrl", lambda url: opened_urls.append(url))
+    w, _ = opened_window(make, tmp_path)
+    settle(w, lambda: not w.analysing)
+    assert "Open the 3D crash map" in w.analysis.toPlainText()
+    w._link("crashmap:")
+    assert len(opened_urls) == 1 and w.crash_map_page.read_text(encoding="utf-8").startswith("<!")
