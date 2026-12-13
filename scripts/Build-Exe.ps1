@@ -100,7 +100,7 @@ $promptsData = "{0};mcp_windbg/prompts" -f (Join-Path $repo "src\mcp_windbg\prom
 # draw_crash_map reads its page template through Path(__file__).parent too.
 $crashMapData = "{0};mcp_windbg" -f (Join-Path $repo "src\mcp_windbg\crash_map.html")
 # So does the dump viewer (`crashwhy view`), and it imports viewer.py lazily.
-$viewerData = "{0};mcp_windbg" -f (Join-Path $repo "src\mcp_windbg\viewer.html")
+$viewerData = "{0};mcp_windbg/viewer_ui" -f (Join-Path $repo "src\mcp_windbg\viewer_ui")
 
 $pyinstallerArgs = @(
     "--noconfirm"

@@ -32,7 +32,20 @@ from typing import Any, Dict, List, Optional, Sequence
 from . import crash_map
 from . import thread_triage as tt
 
-PAGE = Path(__file__).with_name("viewer.html")
+UI = Path(__file__).with_name("viewer_ui")
+#: The page's scripts, one file per part, run in this order as one script.
+UI_SCRIPTS = ["core", "icons", "dock", "prefs", "ribbon", "file", "keyboard", "panes", "threads", "frame", "watch",
+              "script", "memory", "reports", "modules", "command", "notes", "state", "claude", "main"]
+
+
+def page_html() -> str:
+    """The page as one document: the stylesheet and the scripts inlined, so it needs no other
+    request and its Content-Security-Policy can stay inline-only."""
+    html = (UI / "index.html").read_text(encoding="utf-8")
+    css = (UI / "viewer.css").read_text(encoding="utf-8")
+    js = "\n".join(f"// --- {name}.js\n" + (UI / "js" / f"{name}.js").read_text(encoding="utf-8")
+                   for name in UI_SCRIPTS)
+    return html.replace("/*@css*/", css, 1).replace("/*@js*/", js, 1)
 MAX_MEMORY = 4096
 MAX_FRAMES = 200
 _SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".c++", ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp",
@@ -1504,7 +1517,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         try:
             # What works with no dump open: the page, the workspace and File > Open.
             if url.path == "/":
-                html = PAGE.read_text(encoding="utf-8").replace("__TOKEN__", self.token)
+                html = page_html().replace("__TOKEN__", self.token)
                 return self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
             if url.path == "/api/info":
                 return self._json(ws.info())

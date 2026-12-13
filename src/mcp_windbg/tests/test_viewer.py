@@ -561,3 +561,10 @@ def test_gdb_watch_reads_and_never_assigns():
     assert b.address_of("@rsp", "1", 0) == 0x7ffd1000
     with pytest.raises(ValueError):
         b.address_of("$rsp = 0")
+
+
+def test_the_page_is_built_from_every_ui_file():
+    names = {p.stem for p in (viewer.UI / "js").glob("*.js")}
+    assert names == set(viewer.UI_SCRIPTS), "a script in viewer_ui/js is missing from UI_SCRIPTS, or the reverse"
+    html = viewer.page_html()
+    assert "/*@css*/" not in html and "/*@js*/" not in html and html.count("<script>") == 1
