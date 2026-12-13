@@ -25,6 +25,15 @@ def main():
         from .viewer import main as view
         return view(sys.argv[2:])
 
+    if len(sys.argv) > 1 and sys.argv[1] == "gui":
+        # `crashwhy gui [dump]`: the desktop app (needs the gui extra: PySide6).
+        try:
+            from .desktop import main as gui
+        except ImportError as e:
+            raise SystemExit(f"The desktop app needs Qt: pip install 'crashwhy[gui]' ({e}). "
+                             "Or use the installer, or `crashwhy view` for the browser viewer.")
+        raise SystemExit(gui(sys.argv[2:]))
+
     if len(sys.argv) > 1 and sys.argv[1] == "install-debugger":
         # Install Microsoft's debugger (WinDbg) with winget, for Windows dumps.
         from .debugger_setup import main as install_debugger

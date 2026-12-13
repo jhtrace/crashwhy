@@ -62,6 +62,17 @@ Two consequences of freezing worth knowing:
   it. A filter script that needs more than the exe happens to carry wants the pip or uvx
   install instead.
 
+### Desktop app and installer
+
+`scripts/Build-Desktop.ps1` freezes `src/mcp_windbg/desktop` into a windowed one-folder build,
+`dist/crashwhy-desktop/`, then runs it once with `--smoke` (offscreen: build the window, quit 0).
+`-Installer` packs that folder and `dist/crashwhy.exe` into `dist/crashwhy-setup-<version>.exe`
+with Inno Setup (`scripts/installer/crashwhy.iss`), so run `Build-Exe.ps1` first. The `desktop`
+job in `build-and-test.yml` does exactly that. `crashwhy.exe` excludes PySide6 on purpose.
+
+The desktop tests (`tests/test_desktop.py`) drive the window offscreen against a fake backend
+and need the `gui` group; they skip where Qt cannot load (on bare Linux, install `libegl1`).
+
 ### Coverage
 
 The code under test runs in **two** processes, and both must be measured or the number lies:
@@ -125,10 +136,12 @@ src/mcp_windbg/
   server_api.py      Tool param models + list_tools + packaged prompt handlers
   cdb_session.py     CDBSession: spawns cdb.exe, sends commands, reads output
   filter_script.py   --filter-script loader and tool content hooks
+  viewer.py          dump viewer backends + local HTTP server; viewer_ui/ is its page (one file per pane)
+  desktop/           `crashwhy gui`: the same viewer as a native Qt window (PySide6, `gui` group)
   prompts/           prompt templates (dump-triage.prompt.md)
   tests/             e2e harness: e2e/ (runner + harness), scenarios/*.yaml, dumps/
 scripts/             check-version-consistency.ps1, validate-server-schema.py, Format-Docs.ps1,
-                     Switch-McpWindbg.ps1, Build-Exe.ps1
+                     Switch-McpWindbg.ps1, Build-Exe.ps1, Build-Desktop.ps1 (+ installer/crashwhy.iss)
 examples/            small C++ programs that crash, for generating test dumps
 docs/                MkDocs user guide (Material), deployed to GitHub Pages
 .github/workflows/   ci.yml -> build-and-test.yml (tests), publish-mcp.yml (PyPI on v* tags),

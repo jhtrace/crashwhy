@@ -2,7 +2,8 @@
 
 `crashwhy view` opens a debugger-style workspace in a local browser page, so you can look
 around a dump yourself: the crash map, every thread's stack, memory, modules, and a debugger
-command window, each in its own window you can arrange.
+command window, each in its own window you can arrange. For the same windows without a browser,
+use the [desktop app](desktop-app.md).
 
 ```bash
 crashwhy view                                          # start empty, then File > Open

@@ -115,6 +115,11 @@ $pyinstallerArgs = @(
     "--hidden-import", "mcp_windbg.viewer"
     "--hidden-import", "mcp_windbg.viewer_commands"
     "--hidden-import", "mcp_windbg.debugger_setup"
+    # `crashwhy gui` imports the desktop app lazily, and the dist group has Qt in it for
+    # Build-Desktop.ps1. The console exe stays small: the desktop app ships on its own.
+    "--exclude-module", "mcp_windbg.desktop"
+    "--exclude-module", "PySide6"
+    "--exclude-module", "shiboken6"
     "--version-file", $versionFile
     "--icon", (Join-Path $repo "assets\mcp-windbg.ico")
     "--distpath", $OutputPath

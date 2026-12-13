@@ -101,6 +101,18 @@ re-reading raw debugger output.
 
 ## Install
 
+### Windows (installer, desktop app)
+
+1. Download `crashwhy-setup-<version>.exe` from the
+   [latest release](https://github.com/jhtrace/crashwhy/releases/latest) and run it. It installs
+   for your user only, with no admin prompt.
+2. Start **crashwhy** from the Start menu, or double-click a `.dmp` file.
+
+This is a native Windows program, not a browser page: the same windows (Analysis, Command,
+Threads, Stack, Locals, Watch, Registers, Disassembly, Source, Memory, Modules, Reports,
+Script, Notes) dock, tab and float the way a desktop debugger's do, and the layout is kept
+between runs. It also installs `crashwhy.exe`, the command-line server below, for AI clients.
+
 ### Windows (one file)
 
 1. Download [`crashwhy.exe`](https://github.com/jhtrace/crashwhy/releases/latest/download/crashwhy.exe).

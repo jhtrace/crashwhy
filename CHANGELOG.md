@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A native desktop app, `crashwhy gui` (or `crashwhy-desktop.exe`), and a Windows
+  installer that carries it. It is a Qt window with no browser behind it: the
+  viewer's windows (Analysis, Command, Threads, Stack, Locals, Watch,
+  Registers, Disassembly, Source, Memory, Modules, Reports, Script, Notes) are
+  docked panes under a ribbon that tab, split, float and keep their layout. The
+  debugger works on a background thread, so the window never waits on it, and
+  frame panes read only while on screen. The installer is per user (no admin
+  prompt), adds a Start menu entry, can make crashwhy open `.dmp` files, and
+  also installs `crashwhy.exe`. Install from source with the `gui` extra.
 - The viewer is now a debugger-style workspace. It starts without a dump
   (`crashwhy view` with no file, or double-clicking the exe) and opens one from
   **File > Open**: a path, a folder browser, or the recent list, with source and
