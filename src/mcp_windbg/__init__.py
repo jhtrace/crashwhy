@@ -37,13 +37,10 @@ def main():
         return view(sys.argv[1:])
 
     if len(sys.argv) == 1 and sys.stdin is not None and sys.stdin.isatty():
-        # Double-clicked: a person, not an MCP client (which talks over a pipe). Ask for a dump.
-        from .viewer import pick_dump, main as view
-        dump = pick_dump()
-        if dump:
-            return view([dump])
-        print("No dump chosen. Drag a dump onto crashwhy.exe, or run: crashwhy view <dump>")
-        return None
+        # Double-clicked: a person, not an MCP client (which talks over a pipe). Start the
+        # workspace empty; File > Open in the page picks the dump.
+        from .viewer import main as view
+        return view([])
 
     parser = argparse.ArgumentParser(
         description="Give a model the ability to analyze Windows crash dumps with WinDbg/CDB"

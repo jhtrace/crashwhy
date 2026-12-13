@@ -1,11 +1,18 @@
 # Explore a dump in the browser
 
-`crashwhy view` opens a dump in a local browser page, so you can look around it yourself:
-the crash map, every thread's stack, memory, modules, and a debugger console.
+`crashwhy view` opens a debugger-style workspace in a local browser page, so you can look
+around a dump yourself: the crash map, every thread's stack, memory, modules, and a debugger
+command window, each in its own window you can arrange.
 
 ```bash
-crashwhy view C:\dumps\app.dmp --source-dir C:\src\app
+crashwhy view                                          # start empty, then File > Open
+crashwhy view C:\dumps\app.dmp --source-dir C:\src\app   # open this dump straight away
 ```
+
+Started without a dump, the page opens on **File > Open**: type or paste a path, browse the
+folders on this machine, or pick one of the recent dumps (each reopens with the source and
+symbol options it had). Opening another dump later replaces the one that is open, and
+**File > Close dump** returns to the empty workspace.
 
 The kind of dump is read from its first bytes, and the matching debugger runs behind the page:
 
@@ -18,11 +25,26 @@ The kind of dump is read from its first bytes, and the matching debugger runs be
 
 ## What is on the page
 
-- **Overview**: the [crash map](../reference/tools.md#draw_crash_map), with the module and threads the cause points at in red. Click a thread or an address to open it in the other tabs.
-- **Threads**: each thread's stack. Click a frame for its variables, source lines, registers and the disassembly around it.
+A ribbon (File, Home, View, Memory, Analysis) sits over a set of docked windows that are all
+visible at once:
+
+- **Crash map**: the [crash map](../reference/tools.md#draw_crash_map), with the module and threads the cause points at in red. Click a thread or an address to open it in the other windows.
+- **Threads** and **Stack**: every thread, and the stack of the one you pick. The stack comes from the triage's own read, so it shows at once; **Read the whole stack** asks the debugger for every frame.
+- **Locals**, **Registers**, **Disassembly** and **Source**: the selected frame, updated as you click frames.
 - **Memory**: bytes at any address, what that address is (module, heap, stack, pool), and the damaged parts the triage found, colored.
 - **Reports**: the debugger's automatic analysis (`!analyze -v` on Windows) and common reports: locks, heaps, handles, processes, what each CPU was running, the kernel log, blocked tasks.
-- **Modules** and **Console**: the module list, and any debugger command.
+- **Modules** and **Command**: the module list, and any debugger command at a prompt.
+- **Notes**: your own notes on the dump, kept across runs.
+
+Arrange the windows the way you like:
+
+- Drag a tab into the middle of another window to put them together, or onto an edge to split that window.
+- Drag the gaps between windows to resize them.
+- Close a window with its `x`; reopen it from the **View** ribbon.
+- Maximize a window with its square button, by double-clicking its tab bar, or with `Ctrl+Shift+M`.
+
+The layout and theme are kept for the next run; **Reset layout** puts every window back.
+`Ctrl+O` opens a dump, `F6` goes to the command prompt, and `Ctrl+G` to a memory address.
 
 ## Investigate with Claude
 
@@ -48,7 +70,8 @@ The [`investigate`](../reference/prompts.md#investigate) prompt sets up this way
 
 `crashwhy.exe` is the same program as one file. Download the newest build from
 [the latest release](https://github.com/jhtrace/crashwhy/releases/latest/download/crashwhy.exe).
-Drop a dump on it, or double-click it and pick one.
+Double-click it to start the workspace and open a dump from **File > Open**, or drop a dump on
+it to open that dump straight away.
 
 Windows dumps are read by Microsoft's debugger (WinDbg). When it is missing, the exe offers to
 install it from Microsoft with winget the first time you open a Windows dump; press Enter to
@@ -68,6 +91,7 @@ Going, stepping and breakpoints (`g`, `p`, `t`, `bp`) do not apply to a dump; th
 
 | Option | Meaning |
 | :----- | :------ |
+| (no dump) | Start with an empty workspace and open a dump from the page. |
 | `--kind cdb\|kd\|gdb\|drgn` | Override the detected dump kind. |
 | `--source-dir DIR` | Where your source lives. Repeat for more folders. |
 | `--symbols PATH` | Symbol path (Windows) or shared library folder (Linux core). |
@@ -78,4 +102,5 @@ Going, stepping and breakpoints (`g`, `p`, `t`, `bp`) do not apply to a dump; th
 
 !!! note
     The page listens on `127.0.0.1` only, and its address carries a random token. It shows
-    source files only, never other files on the machine.
+    source files only, never other files on the machine. The Open dialog lists folder and file
+    names to pick a dump from; it does not read their contents.
