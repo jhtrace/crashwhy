@@ -1159,7 +1159,7 @@ class Workspace:
     KEEP_RECENT = 12
 
     def __init__(self, backend: Optional[Backend] = None, fixed: bool = False, opener=None,
-                 recent_file: Optional[Path] = None):
+                 recent_file: Optional[Path] = None, options: Optional[Dict[str, Any]] = None):
         self.backend = backend
         self.fixed = fixed
         self.opener = opener or open_backend
@@ -1168,7 +1168,8 @@ class Workspace:
         self.opening: Optional[str] = None
         self.generation = 0
         if backend is not None and not fixed:
-            self._remember(backend.dump)
+            # What it was opened with (kind, source, symbols...), so Recent reopens it the same way.
+            self._remember(backend.dump, **(options or {}))
 
     def require(self) -> Backend:
         if self.backend is None:
@@ -1584,4 +1585,6 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         if sys.stdin is not None and sys.stdin.isatty():
             input("\nPress Enter to close.")
         raise SystemExit(1)
-    serve(backend, a.port, not a.no_browser)
+    options = {"kind": a.kind, "source_dirs": a.source_dir, "symbols": a.symbols, "executable": a.executable,
+               "vmlinux": a.vmlinux}
+    serve(Workspace(backend, options=options), a.port, not a.no_browser)

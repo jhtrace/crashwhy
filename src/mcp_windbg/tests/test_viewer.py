@@ -287,8 +287,11 @@ def test_view_command_opens_and_serves(monkeypatch, capsys):
     served = {}
     monkeypatch.setattr(viewer, "open_backend", lambda *a: backend)
     monkeypatch.setattr(viewer, "serve", lambda b, port, browser: served.update(b=b, port=port, browser=browser))
-    viewer.main(["/tmp/core", "--kind", "gdb", "--port", "0", "--no-browser"])
-    assert served == {"b": backend, "port": 0, "browser": False}
+    viewer.main(["/tmp/core", "--kind", "gdb", "--source-dir", "/src", "--port", "0", "--no-browser"])
+    ws = served.pop("b")
+    assert ws.backend is backend and served == {"port": 0, "browser": False}
+    # Recent reopens it with what the command line gave.
+    assert ws.recent()[0]["kind"] == "gdb" and ws.recent()[0]["source_dirs"] == ["/src"]
     assert "Opening /tmp/core" in capsys.readouterr().out
 
 
