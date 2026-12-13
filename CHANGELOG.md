@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The viewer is now a debugger-style workspace. It starts without a dump
+  (`crashwhy view` with no file, or double-clicking the exe) and opens one from
+  **File > Open**: a path, a folder browser, or the recent list, with source and
+  symbol options kept per dump. Opening another dump replaces the open one, and
+  **File > Close dump** empties the workspace. The tabs became docked windows on
+  screen together (Crash map, Command, Threads, Stack, Locals, Registers,
+  Disassembly, Source, Memory, Modules, Reports, Notes, Claude) under a ribbon;
+  windows can be regrouped and split by dragging tabs, resized, closed, reopened
+  and maximized, and the layout is kept between runs.
+- Clicking a Windows user-mode thread shows its stack at once from what the
+  triage already read, instead of asking the debugger again; a slow request
+  shows how long it has been waiting rather than a still "Reading..." line.
+
 - `mcp-windbg view <dump>` opens a dump in a local browser page: the crash map,
   every thread's stack with variables and source, memory with the damaged parts
   colored, modules, and a debugger console. It works on Windows user-mode and

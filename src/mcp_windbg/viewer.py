@@ -122,7 +122,8 @@ class Backend:
     def threads(self) -> List[Dict[str, Any]]:
         raise NotImplementedError
 
-    def stack(self, thread: str) -> List[Dict[str, Any]]:
+    def stack(self, thread: str, full: bool = False) -> List[Dict[str, Any]]:
+        """``full``: read the whole stack again, not what the triage kept."""
         raise NotImplementedError
 
     def variables(self, thread: str, frame: int) -> List[str]:
@@ -340,6 +341,7 @@ class WindowsBackend(Backend):
                 if triage is None:
                     with self.lock:
                         triage = tt.run_triage(self.session, 600)
+                    self._triage = triage
                 self._map = crash_map.build_model(triage, source_dirs=self.source_dirs)
         return self._map
 
@@ -372,13 +374,32 @@ class WindowsBackend(Backend):
             return f".thread /p /r {_addr(thread):x}; kn {MAX_FRAMES}"
         return f"~{int(thread)}kn {MAX_FRAMES}"
 
-    def stack(self, thread):
-        frames = tt.parse_frames(self.run(self._stack_command(thread)))
+    def _triage_stack(self, thread: str) -> Optional[List[Any]]:
+        """The stack the triage already read for this thread (``~N kn``), so a click on a
+        thread answers at once instead of waiting on the debugger again."""
+        if self.kernel or not isinstance(self._triage, tt.Triage):
+            return None
+        try:
+            index = int(thread)
+        except ValueError:
+            return None
+        for group in self._triage.groups:
+            for t in group.threads:
+                if t.index == index:
+                    return list(t.detail or group.detail) or None
+        return None
+
+    def stack(self, thread, full=False):
+        frames = None if full else self._triage_stack(thread)
+        partial = frames is not None and len(frames) >= tt.STACK_DEPTH
+        if frames is None:
+            frames = tt.parse_frames(self.run(self._stack_command(thread)))
         yours = {m["name"].lower() for m in self.crash_map().get("system", {}).get("modules", [])
                  if m["kind"] == "yours"}
         return [{"n": f.number, "name": f.site or f.name, "function": f.name, "source": f.source,
                  "module": f.name.split("!", 1)[0] if "!" in f.name else None,
-                 "user": "!" in f.name and f.name.split("!", 1)[0].lower() in yours} for f in frames]
+                 "user": "!" in f.name and f.name.split("!", 1)[0].lower() in yours,
+                 **({"more": True} if partial and f is frames[-1] else {})} for f in frames]
 
     def variables(self, thread, frame):
         return tt.parse_variables(self.run(f"{self._switch(thread)}.frame 0n{int(frame)}; dv /t /v"))
@@ -567,7 +588,7 @@ class GdbBackend(Backend):
                         "event": bool(tw and tw["event"])})
         return out
 
-    def stack(self, thread):
+    def stack(self, thread, full=False):
         lines = self.run(f"thread {int(thread)}") and self.run(f"bt {MAX_FRAMES}")
         frames = []
         for line in lines:
@@ -725,7 +746,7 @@ class DrgnBackend(Backend):
         out.sort(key=lambda t: (0 if t["id"] in {str(n) for n in label} else order.get(t["label"], 1), int(t["id"])))
         return out
 
-    def stack(self, thread):
+    def stack(self, thread, full=False):
         with self.lock:
             trace = self.prog.stack_trace(int(thread))
             out = []
@@ -1112,10 +1133,204 @@ def open_backend(dump: str, kind: Optional[str] = None, source_dirs: Sequence[st
     raise ValueError(f"unknown kind {kind}")
 
 
+# --- the workspace -----------------------------------------------------------------------
+
+DUMP_SUFFIXES = (".dmp", ".mdmp", ".hdmp", ".core")
+DUMP_PREFIXES = ("core", "vmcore")
+
+
+def _looks_like_dump(name: str) -> bool:
+    low = name.lower()
+    return low.endswith(DUMP_SUFFIXES) or low.startswith(DUMP_PREFIXES)
+
+
+def _recent_file() -> Path:
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(base) / "crashwhy" / "recent.json"
+
+
+class Workspace:
+    """What the page has open: no dump, or one :class:`Backend`. The page opens, closes and
+    swaps dumps through it (File > Open), so the viewer can start empty, as a debugger does.
+
+    A workspace made for a session the MCP server owns is ``fixed``: the page shows that
+    dump and cannot close it or open another one over it."""
+
+    KEEP_RECENT = 12
+
+    def __init__(self, backend: Optional[Backend] = None, fixed: bool = False, opener=None,
+                 recent_file: Optional[Path] = None, options: Optional[Dict[str, Any]] = None):
+        self.backend = backend
+        self.fixed = fixed
+        self.opener = opener or open_backend
+        self.recent_file = recent_file or _recent_file()
+        self.lock = threading.Lock()
+        self.opening: Optional[str] = None
+        self.generation = 0
+        if backend is not None and not fixed:
+            # What it was opened with (kind, source, symbols...), so Recent reopens it the same way.
+            self._remember(backend.dump, **(options or {}))
+
+    def require(self) -> Backend:
+        if self.backend is None:
+            raise LookupError("No dump is open. Use File > Open to pick one.")
+        return self.backend
+
+    def recent(self) -> List[Dict[str, Any]]:
+        try:
+            items = json.loads(self.recent_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        out = []
+        for item in items if isinstance(items, list) else []:
+            if isinstance(item, dict) and isinstance(item.get("path"), str):
+                out.append({**item, "exists": os.path.isfile(item["path"])})
+        return out
+
+    def _remember(self, path: str, **options: Any) -> None:
+        path = str(Path(path).resolve())
+        items = [r for r in self.recent() if r.get("path") != path]
+        items.insert(0, {"path": path, "opened": time.time(),
+                         **{k: v for k, v in options.items() if v}})
+        try:
+            self.recent_file.parent.mkdir(parents=True, exist_ok=True)
+            self.recent_file.write_text(json.dumps([{k: v for k, v in r.items() if k != "exists"}
+                                                    for r in items[:self.KEEP_RECENT]], indent=1), encoding="utf-8")
+        except OSError:
+            pass  # a read-only profile only loses the recent list
+
+    def open(self, path: str, kind: Optional[str] = None, source_dirs: Sequence[str] = (),
+             symbols: Optional[str] = None, executable: Optional[str] = None,
+             vmlinux: Optional[str] = None) -> Backend:
+        if self.fixed:
+            raise PermissionError("This page shows a session the assistant opened; open other dumps in a new viewer.")
+        path = str(path or "").strip().strip('"')
+        if not path or not os.path.isfile(path):
+            raise FileNotFoundError(f"No such file: {path or '(empty)'}")
+        source_dirs = [d for d in source_dirs if d]
+        with self.lock:
+            self.opening = path
+            try:
+                try:
+                    backend = self.opener(path, kind or None, source_dirs, symbols or None, executable or None,
+                                          vmlinux or None)
+                except Exception as e:
+                    if re.search(r"could not find (cdb|kd)", str(e), re.I):
+                        from .debugger_setup import INSTALL_HINT
+                        raise RuntimeError(f"{e}\n{INSTALL_HINT}") from e
+                    raise
+                try:
+                    backend.crash_map()  # the first read: symbols, the triage; fail here, not on the page
+                except Exception:
+                    backend.close()
+                    raise
+            finally:
+                self.opening = None
+            old, self.backend = self.backend, backend
+            self.generation += 1
+        if old is not None:
+            old.close()
+        self._remember(path, kind=kind, source_dirs=source_dirs, symbols=symbols, executable=executable,
+                       vmlinux=vmlinux)
+        return backend
+
+    def close(self) -> None:
+        if self.fixed:
+            raise PermissionError("This page shows a session the assistant opened; close it from the assistant.")
+        with self.lock:
+            old, self.backend = self.backend, None
+            self.generation += 1
+        if old is not None:
+            old.close()
+
+    def _notes_file(self) -> Path:
+        return self.recent_file.with_name("notes.json")
+
+    def _all_notes(self) -> Dict[str, str]:
+        try:
+            data = json.loads(self._notes_file().read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def user_notes(self) -> str:
+        """The person's own notes on the open dump (the Notes pane), kept across runs."""
+        b = self.require()
+        return str(self._all_notes().get(str(Path(b.dump).resolve()), ""))
+
+    def save_user_notes(self, text: str) -> None:
+        b = self.require()
+        notes = self._all_notes()
+        key = str(Path(b.dump).resolve())
+        if text.strip():
+            notes[key] = text[:200_000]
+        else:
+            notes.pop(key, None)
+        self._notes_file().parent.mkdir(parents=True, exist_ok=True)
+        self._notes_file().write_text(json.dumps(notes, indent=1), encoding="utf-8")
+
+    def prefs(self) -> Dict[str, Any]:
+        """The page's own settings (layout, theme), kept across runs: the page's port, and so
+        its browser storage, changes every run."""
+        try:
+            data = json.loads(self.recent_file.with_name("prefs.json").read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save_prefs(self, prefs: Dict[str, Any]) -> None:
+        text = json.dumps(prefs)
+        if len(text) > 100_000:
+            raise ValueError("settings too large")
+        try:
+            self.recent_file.parent.mkdir(parents=True, exist_ok=True)
+            self.recent_file.with_name("prefs.json").write_text(text, encoding="utf-8")
+        except OSError:
+            pass
+
+    def info(self) -> Dict[str, Any]:
+        base = {"open": self.backend is not None, "can_open": not self.fixed, "generation": self.generation,
+                "native_picker": os.name == "nt"}
+        if self.backend is None:
+            return {**base, "recent": self.recent(), "opening": self.opening}
+        return {**base, **self.backend.info()}
+
+    @staticmethod
+    def browse(folder: str = "") -> Dict[str, Any]:
+        """A folder's subfolders and files, for the page's own Open dialog: names and sizes
+        only, never contents. Dumps are flagged so the dialog can show them first."""
+        here = Path(folder).expanduser() if folder else Path.home()
+        here = here.resolve()
+        if not here.is_dir():
+            raise FileNotFoundError(f"No such folder: {here}")
+        entries = []
+        try:
+            children = list(here.iterdir())
+        except OSError as e:
+            raise PermissionError(f"Cannot read {here}: {e.strerror or e}") from None
+        for child in children:
+            if child.name.startswith("."):
+                continue
+            try:
+                is_dir = child.is_dir()
+                size = 0 if is_dir else child.stat().st_size
+            except OSError:
+                continue
+            entries.append({"name": child.name, "dir": is_dir, "size": size,
+                            "dump": not is_dir and _looks_like_dump(child.name)})
+        entries.sort(key=lambda e: (not e["dir"], not e["dump"], e["name"].lower()))
+        roots: List[str] = []
+        if os.name == "nt":
+            roots = [f"{d}:\\" for d in string.ascii_uppercase if os.path.isdir(f"{d}:\\")]
+        parent = str(here.parent) if here.parent != here else None
+        return {"dir": str(here), "parent": parent, "sep": os.sep, "entries": entries[:2000], "roots": roots,
+                "home": str(Path.home())}
+
+
 # --- HTTP -------------------------------------------------------------------------------
 
 class _Handler(http.server.BaseHTTPRequestHandler):
-    backend: Backend
+    workspace: Workspace
     token: str
     port: int
 
@@ -1161,21 +1376,51 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if not self._allowed(q):
             return self._send(403, b"forbidden", "text/plain")
         arg = lambda name, default="": (q.get(name) or [default])[0]  # noqa: E731
-        b = self.backend
+        ws = self.workspace
         try:
+            # What works with no dump open: the page, the workspace and File > Open.
             if url.path == "/":
                 html = PAGE.read_text(encoding="utf-8").replace("__TOKEN__", self.token)
                 return self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
+            if url.path == "/api/info":
+                return self._json(ws.info())
+            if url.path == "/api/prefs":
+                if body is not None:
+                    ws.save_prefs(body)
+                    return self._json({"ok": True})
+                return self._json(ws.prefs())
+            if url.path == "/api/recent":
+                return self._json(ws.recent())
+            if url.path == "/api/browse":
+                return self._json(ws.browse(arg("dir")))
+            if url.path == "/api/pick" and body is not None:
+                return self._json({"path": pick_dump(dialog_only=True)})
+            if url.path == "/api/open" and body is not None:
+                dirs = body.get("source_dirs") or []
+                if isinstance(dirs, str):
+                    dirs = [d.strip() for d in re.split(r"[;\n]", dirs)]
+                ws.open(str(body.get("path", "")), body.get("kind"), [str(d) for d in dirs], body.get("symbols"),
+                        body.get("executable"), body.get("vmlinux"))
+                return self._json(ws.info())
+            if url.path == "/api/close" and body is not None:
+                ws.close()
+                return self._json(ws.info())
+            if url.path == "/api/events" and ws.backend is None:
+                time.sleep(min(float(arg("wait", "0")), 25.0))
+                return self._json({"seq": 0, "events": [], "generation": ws.generation})
+            if url.path == "/api/notes" and ws.backend is None:
+                return self._json([])
+            b = ws.require()
             if url.path == "/map":
                 html = crash_map.render_html(b.crash_map())
                 return self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
-            if url.path == "/api/info":
-                return self._json(b.info())
             if url.path == "/api/map":
                 return self._json(b.crash_map())
             if url.path == "/api/threads":
                 return self._json(b.threads())
             if url.path == "/api/stack":
+                if arg("full"):
+                    return self._json(b.stack(arg("thread"), full=True))
                 return self._json(b.stack(arg("thread")))
             if url.path == "/api/vars":
                 return self._json(b.variables(arg("thread"), int(arg("frame", "0"))))
@@ -1198,15 +1443,22 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 return self._json({"output": b.report(arg("id"))})
             if url.path == "/api/events":
                 wait = min(float(arg("wait", "0")), 25.0)
-                return self._json(b.hub.since(int(arg("since", "0")), wait))
+                return self._json({**b.hub.since(int(arg("since", "0")), wait), "generation": ws.generation})
             if url.path == "/api/notes":
                 return self._json(b.hub.notes)
+            if url.path == "/api/usernotes":
+                if body is not None:
+                    ws.save_user_notes(str(body.get("text", "")))
+                    return self._json({"ok": True})
+                return self._json({"text": ws.user_notes()})
             if url.path == "/api/state" and body is not None:
                 b.hub.set_state(body)
                 return self._json({"ok": True})
             if url.path == "/api/command" and body is not None:
                 return self._json(b.console(str(body.get("command", ""))))
             return self._send(404, b"not found", "text/plain")
+        except LookupError as e:
+            return self._json({"error": str(e), "no_dump": True}, 409)
         except Exception as e:  # the page shows the error; the server keeps serving
             return self._json({"error": f"{type(e).__name__}: {e}"}, 500)
 
@@ -1220,18 +1472,25 @@ class _Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
         pass
 
 
-def start(backend: Backend, port: int = 0):
-    """Start serving in a background thread: (server, url)."""
+def start(backend: "Optional[Backend] | Workspace" = None, port: int = 0):
+    """Start serving in a background thread: (server, url).
+
+    A bare backend is a session someone else owns (the MCP server's), so its page cannot
+    swap it for another dump. Pass a :class:`Workspace` for a page that opens its own."""
+    ws = backend if isinstance(backend, Workspace) else Workspace(backend, fixed=backend is not None)
     token = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(32))
-    handler = type("Handler", (_Handler,), {"backend": backend, "token": token})
+    handler = type("Handler", (_Handler,), {"workspace": ws, "token": token})
     server = _Server(("127.0.0.1", port), handler)
+    server.workspace = ws
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, f"http://127.0.0.1:{server.server_address[1]}/?t={token}"
 
 
-def serve(backend: Backend, port: int = 0, open_browser: bool = True) -> None:
-    server, url = start(backend, port)
-    print(f"Dump viewer for {backend.dump}\nOpen {url}\nCtrl+C to stop.", flush=True)
+def serve(backend: "Optional[Backend] | Workspace" = None, port: int = 0, open_browser: bool = True) -> None:
+    ws = backend if isinstance(backend, Workspace) else Workspace(backend)
+    server, url = start(ws, port)
+    what = ws.backend.dump if ws.backend else "no dump yet (File > Open in the page)"
+    print(f"Dump viewer: {what}\nOpen {url}\nCtrl+C to stop.", flush=True)
     if open_browser:
         webbrowser.open(url)
     try:
@@ -1241,11 +1500,12 @@ def serve(backend: Backend, port: int = 0, open_browser: bool = True) -> None:
     finally:
         server.shutdown()
         server.server_close()
-        backend.close()
+        if ws.backend is not None:
+            ws.backend.close()
 
 
-def pick_dump() -> Optional[str]:
-    """A file dialog for a person who double-clicked the program (Windows), else a prompt."""
+def pick_dump(dialog_only: bool = False) -> Optional[str]:
+    """The system's Open dialog on Windows, else a prompt (``dialog_only``: else None, for the page)."""
     import sys
     if sys.platform == "win32":
         try:
@@ -1279,6 +1539,8 @@ def pick_dump() -> Optional[str]:
             return None
         except Exception:
             pass
+    if dialog_only:
+        return None
     try:
         path = input("Dump to open: ").strip().strip('"')
     except EOFError:
@@ -1289,7 +1551,8 @@ def pick_dump() -> Optional[str]:
 def main(argv: Optional[Sequence[str]] = None) -> None:
     import argparse
     p = argparse.ArgumentParser(prog="crashwhy view", description="Open a crash dump in the browser.")
-    p.add_argument("dump", help="A Windows .dmp (user or kernel), a Linux core, or a Linux vmcore")
+    p.add_argument("dump", nargs="?", help="A Windows .dmp (user or kernel), a Linux core, or a Linux vmcore. "
+                   "Leave it out to start with an empty workspace and use File > Open in the page.")
     p.add_argument("--kind", choices=["cdb", "kd", "gdb", "drgn"], help="Override what the file is")
     p.add_argument("--source-dir", action="append", default=[], help="Folder with the source (repeatable)")
     p.add_argument("--symbols", help="Symbol path (Windows) or library folders (Linux)")
@@ -1299,6 +1562,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     p.add_argument("--no-browser", action="store_true", help="Print the address instead of opening it")
     a = p.parse_args(argv)
     import sys
+    if not a.dump:
+        serve(Workspace(), a.port, not a.no_browser)
+        return
     kind = a.kind or (detect(a.dump) if os.path.isfile(a.dump) else "")
     if kind in ("cdb", "kd") and os.name == "nt" and sys.stdin is not None and sys.stdin.isatty():
         from .debugger_setup import debugger_path, install
@@ -1319,4 +1585,6 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         if sys.stdin is not None and sys.stdin.isatty():
             input("\nPress Enter to close.")
         raise SystemExit(1)
-    serve(backend, a.port, not a.no_browser)
+    options = {"kind": a.kind, "source_dirs": a.source_dir, "symbols": a.symbols, "executable": a.executable,
+               "vmlinux": a.vmlinux}
+    serve(Workspace(backend, options=options), a.port, not a.no_browser)

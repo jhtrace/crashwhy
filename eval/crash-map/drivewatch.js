@@ -13,7 +13,7 @@ const { chromium } = require('playwright');
   await p.screenshot({ path: prefix + '-1-thread.png' });
   await p.waitForTimeout(22000);
   await p.screenshot({ path: prefix + '-2-report.png' });
-  await p.click('nav button[data-v=claude]'); await p.waitForTimeout(800);
+  await p.evaluate(() => activate('claude')); await p.waitForTimeout(800);
   await p.screenshot({ path: prefix + '-3-claude.png' });
   const notes = await p.locator('#claude-notes .note').count();
   const commands = await p.locator('#claude-log .logrow').count();

@@ -29,14 +29,21 @@ threads, and keeping the picture in your head. This tool draws that picture for 
 
 ## What is on the page
 
-| Tab | What you get |
-| :-- | :----------- |
-| **Overview** | Crash map (2D, or 3D if you like), the cause in one paragraph, damaged memory drawn to scale |
-| **Threads** | Every thread with a one-line role ("waiting on a condition variable", "got SIGABRT"). Click a frame for variables, source, registers and disassembly |
+A debugger-style workspace: start it empty and pick a dump with **File > Open** (path, folder
+browser, or recent dumps), then read it in docked windows that are all on screen at once. Drag
+tabs to regroup or split windows, drag the gaps to resize, close and reopen them from the
+**View** ribbon; the layout is kept for the next run.
+
+| Window | What you get |
+| :----- | :----------- |
+| **Crash map** | Crash map (2D, or 3D if you like), the cause in one paragraph, damaged memory drawn to scale |
+| **Threads**, **Stack** | Every thread with a one-line role ("waiting on a condition variable", "got SIGABRT"), and the picked thread's stack |
+| **Locals**, **Registers**, **Disassembly**, **Source** | The selected frame, updated as you click frames |
 | **Memory** | Hex view of any address, what that address is (module, heap block, stack, pool), damaged ranges colored |
 | **Reports** | `!analyze -v` on Windows, plus locks, heaps, handles, processes, per-CPU state, kernel log, blocked tasks |
 | **Modules** | The loaded module list |
-| **Console** | Any debugger command; WinDbg syntax on Linux too |
+| **Command** | Any debugger command at a prompt; WinDbg syntax on Linux too |
+| **Notes** | Your own notes on the dump, kept across runs |
 | **Claude** | What the AI found and every command it ran, when an MCP client drives the session |
 
 | Windows user-mode | Windows kernel |
@@ -95,7 +102,7 @@ re-reading raw debugger output.
 ### Windows (one file)
 
 1. Download [`crashwhy.exe`](https://github.com/jhtrace/crashwhy/releases/latest/download/crashwhy.exe).
-2. Double-click it and pick a dump, or drop a dump on it. The viewer opens in your browser.
+2. Double-click it and open a dump from **File > Open**, or drop a dump on it. The viewer opens in your browser.
 
 Two things to know:
 

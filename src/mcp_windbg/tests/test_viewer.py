@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -51,6 +52,12 @@ class FakeBackend(viewer.Backend):
 
     def close(self):
         self.closed = True
+
+
+@pytest.fixture(autouse=True)
+def _own_state(tmp_path, monkeypatch):
+    # The recent list, notes and layout go to the person's profile; keep tests out of it.
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "state"))
 
 
 @pytest.fixture
@@ -280,8 +287,11 @@ def test_view_command_opens_and_serves(monkeypatch, capsys):
     served = {}
     monkeypatch.setattr(viewer, "open_backend", lambda *a: backend)
     monkeypatch.setattr(viewer, "serve", lambda b, port, browser: served.update(b=b, port=port, browser=browser))
-    viewer.main(["/tmp/core", "--kind", "gdb", "--port", "0", "--no-browser"])
-    assert served == {"b": backend, "port": 0, "browser": False}
+    viewer.main(["/tmp/core", "--kind", "gdb", "--source-dir", "/src", "--port", "0", "--no-browser"])
+    ws = served.pop("b")
+    assert ws.backend is backend and served == {"port": 0, "browser": False}
+    # Recent reopens it with what the command line gave.
+    assert ws.recent()[0]["kind"] == "gdb" and ws.recent()[0]["source_dirs"] == ["/src"]
     assert "Opening /tmp/core" in capsys.readouterr().out
 
 
@@ -304,7 +314,7 @@ def test_serve_prints_the_address_and_closes_on_ctrl_c(monkeypatch, capsys):
     import threading
     from types import SimpleNamespace
     # Only the viewer's own wait is interrupted; the HTTP server keeps real threading.
-    monkeypatch.setattr(viewer, "threading", SimpleNamespace(Thread=threading.Thread, Event=Interrupted))
+    monkeypatch.setattr(viewer, "threading", SimpleNamespace(Thread=threading.Thread, Event=Interrupted, Lock=threading.Lock))
     viewer.serve(backend, 0, open_browser=False)
     assert "/?t=" in capsys.readouterr().out and backend.closed
 
@@ -318,3 +328,157 @@ def test_pick_dump_asks_when_there_is_no_dialog(monkeypatch):
         raise EOFError
     monkeypatch.setattr("builtins.input", eof)
     assert viewer.pick_dump() is None
+
+
+# --- the workspace: start empty, File > Open, swap, close -------------------------------
+
+@pytest.fixture
+def empty(tmp_path):
+    opened = []
+
+    def opener(path, kind, source_dirs, symbols, executable, vmlinux):
+        b = FakeBackend(source_dirs)
+        b.dump = path
+        opened.append((b, kind, source_dirs, symbols))
+        return b
+    ws = viewer.Workspace(opener=opener, recent_file=tmp_path / "state" / "recent.json")
+    server, url = viewer.start(ws)
+    base, token = url.split("/?t=")
+    yield ws, opened, base, token, tmp_path
+    server.shutdown()
+    server.server_close()
+
+
+def _err(base, path, token, data=None):
+    with pytest.raises(urllib.error.HTTPError) as e:
+        _get(base, path, token, data)
+    return e.value.code, json.loads(e.value.read())
+
+
+def test_workspace_starts_with_no_dump(empty):
+    ws, opened, base, token, tmp = empty
+    info = _get(base, "/api/info", token)
+    assert info["open"] is False and info["can_open"] is True and info["recent"] == []
+    assert "crashwhy" in _get(base, "/", token)
+    code, body = _err(base, "/api/threads", token)
+    assert code == 409 and body["no_dump"] and "File > Open" in body["error"]
+    assert _get(base, "/api/events?since=0", token)["events"] == []
+    assert _get(base, "/api/notes", token) == []
+
+
+def test_open_swap_and_close_a_dump(empty):
+    ws, opened, base, token, tmp = empty
+    a, b = tmp / "a.dmp", tmp / "b.dmp"
+    a.write_bytes(b"MDMP")
+    b.write_bytes(b"MDMP")
+    info = _get(base, "/api/open", token, {"path": str(a), "kind": "gdb", "source_dirs": "C:/src; D:/lib"})
+    assert info["open"] and info["dump"] == str(a) and info["generation"] == 1
+    assert opened[0][1:] == ("gdb", ["C:/src", "D:/lib"], None)
+    assert _get(base, "/api/threads", token)[0]["id"] == "1"
+    _get(base, "/api/open", token, {"path": str(b)})
+    assert opened[0][0].closed and not opened[1][0].closed
+    recent = _get(base, "/api/recent", token)
+    assert [r["path"] for r in recent] == [str(b.resolve()), str(a.resolve())]
+    assert recent[1]["kind"] == "gdb" and recent[1]["source_dirs"] == ["C:/src", "D:/lib"] and recent[1]["exists"]
+    info = _get(base, "/api/close", token, {})
+    assert info["open"] is False and opened[1][0].closed and info["generation"] == 3
+
+
+def test_open_reports_what_went_wrong(empty):
+    ws, opened, base, token, tmp = empty
+    code, body = _err(base, "/api/open", token, {"path": str(tmp / "missing.dmp")})
+    assert code == 500 and "No such file" in body["error"]
+    bad = tmp / "bad.dmp"
+    bad.write_bytes(b"MDMP")
+
+    def fails(*a):
+        raise RuntimeError("Could not find cdb.exe")
+    ws.opener = fails
+    code, body = _err(base, "/api/open", token, {"path": str(bad)})
+    assert "Could not find cdb.exe" in body["error"] and "winget" in body["error"]
+    assert _get(base, "/api/info", token)["open"] is False
+
+
+def test_a_failed_first_read_closes_the_debugger(empty, tmp_path):
+    ws, opened, base, token, tmp = empty
+    dump = tmp / "c.dmp"
+    dump.write_bytes(b"MDMP")
+
+    class Broken(FakeBackend):
+        def crash_map(self):
+            raise RuntimeError("triage failed")
+    made = []
+    ws.opener = lambda *a: made.append(Broken()) or made[-1]
+    _err(base, "/api/open", token, {"path": str(dump)})
+    assert made[0].closed and ws.backend is None
+
+
+def test_browse_lists_folders_and_dumps_first(empty):
+    ws, opened, base, token, tmp = empty
+    (tmp / "sub").mkdir()
+    (tmp / "zz.dmp").write_bytes(b"x" * 10)
+    (tmp / "notes.txt").write_text("hi")
+    (tmp / ".hidden").write_text("no")
+    listing = _get(base, f"/api/browse?dir={urllib.parse.quote(str(tmp))}", token)
+    names = [e["name"] for e in listing["entries"]]
+    assert names.index("sub") < names.index("zz.dmp") < names.index("notes.txt")
+    assert ".hidden" not in names
+    assert next(e for e in listing["entries"] if e["name"] == "zz.dmp") == {"name": "zz.dmp", "dir": False, "size": 10, "dump": True}
+    assert listing["parent"] == str(tmp.resolve().parent)
+    code, body = _err(base, "/api/browse?dir=" + urllib.parse.quote(str(tmp / "nope")), token)
+    assert "No such folder" in body["error"]
+
+
+def test_prefs_and_user_notes_are_kept(empty):
+    ws, opened, base, token, tmp = empty
+    _get(base, "/api/prefs", token, {"theme": "dark", "layout": {"t": "g", "tabs": ["command"]}})
+    assert _get(base, "/api/prefs", token)["theme"] == "dark"
+    code, _ = _err(base, "/api/usernotes", token)
+    assert code == 409
+    dump = tmp / "n.dmp"
+    dump.write_bytes(b"MDMP")
+    _get(base, "/api/open", token, {"path": str(dump)})
+    _get(base, "/api/usernotes", token, {"text": "freed twice?"})
+    assert _get(base, "/api/usernotes", token)["text"] == "freed twice?"
+    again = viewer.Workspace(FakeBackend(), recent_file=ws.recent_file)
+    again.backend.dump = str(dump)
+    assert again.user_notes() == "freed twice?"
+
+
+def test_a_shared_session_cannot_be_swapped(running):
+    backend, base, token, _ = running
+    info = _get(base, "/api/info", token)
+    assert info["open"] and info["can_open"] is False
+    code, body = _err(base, "/api/close", token, {})
+    assert "assistant opened" in body["error"] and not backend.closed
+
+
+def test_view_with_no_dump_serves_an_empty_workspace(monkeypatch):
+    served = {}
+    monkeypatch.setattr(viewer, "serve", lambda ws, port, browser: served.update(ws=ws, browser=browser))
+    viewer.main(["--no-browser"])
+    assert isinstance(served["ws"], viewer.Workspace) and served["ws"].backend is None and not served["browser"]
+
+
+def test_windows_stack_comes_from_the_triage_at_once():
+    from mcp_windbg import thread_triage as tt
+
+    class Session:
+        def __init__(self):
+            self.sent = []
+
+        def send_command(self, command, timeout=None):
+            self.sent.append(command)
+            return ["00 0000002a`1bcff6e8 00007ffa`11111111 app!Crash+0x10 [C:\\src\\app.cpp @ 12]"]
+
+    frame = tt.Frame(number=0, name="app!Crash", site="app!Crash+0x10", source="C:\\src\\app.cpp:12")
+    thread = tt.ThreadInfo(index=3, pid="10", tid="1a2b", detail=[frame])
+    triage = tt.Triage.__new__(tt.Triage)
+    triage.groups = [tt.Group(state="running", label="crashed", score=1, threads=[thread], frames=["app!Crash"], detail=[frame])]
+    session = Session()
+    b = viewer.WindowsBackend("x.dmp", session=session, triage=triage)
+    b._map = {"system": {"modules": [{"name": "app", "kind": "yours"}]}}
+    stack = b.stack("3")
+    assert stack[0]["function"] == "app!Crash" and stack[0]["user"] and session.sent == []
+    b.stack("3", full=True)
+    assert any("~3kn" in c for c in session.sent)
