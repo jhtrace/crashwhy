@@ -39,7 +39,9 @@ tabs to regroup or split windows, drag the gaps to resize, close and reopen them
 | **Crash map** | Crash map (2D, or 3D if you like), the cause in one paragraph, damaged memory drawn to scale |
 | **Threads**, **Stack** | Every thread with a one-line role ("waiting on a condition variable", "got SIGABRT"), and the picked thread's stack |
 | **Locals**, **Registers**, **Disassembly**, **Source** | The selected frame, updated as you click frames |
-| **Memory** | Hex view of any address, what that address is (module, heap block, stack, pool), damaged ranges colored |
+| **Watch** | Expressions you add, read again in every frame you select |
+| **Memory** | Hex view of any address or expression (`@rsp`, a symbol), what that address is (module, heap block, stack, pool), damaged ranges colored, or pointers with their symbols |
+| **Script** | Debugger commands, one per line, run in order |
 | **Reports** | `!analyze -v` on Windows, plus locks, heaps, handles, processes, per-CPU state, kernel log, blocked tasks |
 | **Modules** | The loaded module list |
 | **Command** | Any debugger command at a prompt; WinDbg syntax on Linux too |

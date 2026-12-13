@@ -148,6 +148,24 @@ class Backend:
         """{"lines": [...], "current": index of the frame's instruction or None, "note": ...}"""
         raise NotImplementedError
 
+    # Expressions, for the Watch window and the address boxes.
+    def watch(self, thread: str, frame: int, exprs: Sequence[str]) -> List[Dict[str, str]]:
+        """Each expression's value in this frame: [{"expr", "value"} or {"expr", "error"}]."""
+        return [{"expr": e, "error": "Watch is not available for this kind of dump."} for e in exprs]
+
+    def address_of(self, text: str, thread: str = "", frame: int = 0) -> int:
+        """An address box's text as an address: hex, or (where the debugger can) a register,
+        a symbol or an expression in the selected frame."""
+        return _addr(text)
+
+    def code_at(self, address: int, count: int = 32) -> List[str]:
+        """Disassembly at any address (the Disassembly window's address box)."""
+        return self.console(f"u {address:x} L{max(1, min(int(count), 200)):x}").get("output", "").splitlines()
+
+    def pointers_at(self, address: int, count: int = 32) -> List[str]:
+        """Pointer-sized values with the symbol each points at, as WinDbg's dps."""
+        return self.console(f"dps {address:x} L{max(1, min(int(count), 512)):x}").get("output", "").splitlines()
+
     # Ready-made reports: {"id", "title", "about", "run": [debugger commands]}.
     REPORTS: List[Dict[str, Any]] = []
 
@@ -409,6 +427,46 @@ class WindowsBackend(Backend):
             return ".cxr; " if thread == "fault" else f".thread /p /r {_addr(thread):x}; "
         return f"~{int(thread)}s; "
 
+    def _scope(self, thread: str, frame: int) -> str:
+        return f"{self._switch(thread)}.frame 0n{int(frame)}; " if thread != "" else ""
+
+    def watch(self, thread, frame, exprs):
+        out = []
+        with self.lock:
+            for e in exprs:
+                e = str(e).strip()
+                if not e or ";" in e:
+                    out.append({"expr": e, "error": "One expression, without ;"})
+                    continue
+                if thread != "":
+                    self.run(self._scope(thread, frame).rstrip("; "))  # select the frame, then ask
+                text = "\n".join(self.run(f"dx -r1 {e}")).strip()
+                bad = re.search(r"^Error:\s*(.*)$", text, re.M)
+                out.append({"expr": e, "error": bad.group(1)} if bad else {"expr": e, "value": text})
+        return out
+
+    def address_of(self, text, thread="", frame=0):
+        text = str(text).strip()
+        if _HEX.match(text):
+            return _addr(text)
+        if ";" in text:
+            raise ValueError(f"not an address: {text!r}")
+        with self.lock:
+            if thread != "":
+                self.run(self._scope(thread, frame).rstrip("; "))
+            lines = self.run(f"? {text}")
+        m = next((re.match(r"^Evaluate expression: -?\d+ = ([0-9a-f`]+)", line) for line in lines
+                  if line.startswith("Evaluate expression")), None)
+        if not m:
+            raise ValueError(f"{text}: " + (" ".join(lines).strip() or "the debugger could not evaluate it"))
+        return _addr(m.group(1))
+
+    def code_at(self, address, count=32):
+        return [line for line in self.run(f"u {address:x} L{max(1, min(int(count), 200)):x}") if line.strip()]
+
+    def pointers_at(self, address, count=32):
+        return [line for line in self.run(f"dps {address:x} L{max(1, min(int(count), 512)):x}") if line.strip()]
+
     def registers(self, thread, frame):
         lines = self.run(f"{self._switch(thread)}.frame /r 0n{int(frame)}")
         # .frame prints the frame line first, then the registers as WinDbg's `r` does.
@@ -518,6 +576,39 @@ class GdbBackend(Backend):
     def _select(self, thread, frame):
         self.run(f"thread {int(thread)}")
         self.run(f"frame {int(frame)}")
+
+    def watch(self, thread, frame, exprs):
+        out = []
+        with self.lock:
+            if thread != "":
+                self._select(thread, frame)
+            for e in exprs:
+                e = re.sub(r"@\$?(\w+)", r"$\1", str(e).strip())  # WinDbg's @rsp is gdb's $rsp
+                if not e or re.search(r"[;\n]|\b(call|set|shell)\b|(?<![=!<>])=(?!=)", e):
+                    out.append({"expr": e, "error": "Only an expression to read: no calls or assignments."})
+                    continue
+                text = "\n".join(self.run(f"print {e}")).strip()
+                if re.match(r"^(No symbol|Cannot access|A syntax error|There is no member)", text):
+                    out.append({"expr": e, "error": text})
+                else:
+                    out.append({"expr": e, "value": re.sub(r"^\$\d+ = ", "", text)})
+        return out
+
+    def address_of(self, text, thread="", frame=0):
+        text = str(text).strip()
+        if _HEX.match(text):
+            return _addr(text)
+        e = re.sub(r"@\$?(\w+)", r"$\1", text)
+        if re.search(r"[;\n]|\b(call|set|shell)\b|(?<![=!<>])=(?!=)", e):
+            raise ValueError(f"not an address: {text!r}")
+        with self.lock:
+            if thread != "":
+                self._select(thread, frame)
+            got = " ".join(self.run(f"p/x (unsigned long)({e})"))
+        m = re.search(r"= (0x[0-9a-f]+)", got)
+        if not m:
+            raise ValueError(f"{text}: {got.strip() or 'gdb could not evaluate it'}")
+        return int(m.group(1), 16)
 
     def registers(self, thread, frame):
         with self.lock:
@@ -867,6 +958,39 @@ class DrgnBackend(Backend):
 
     def _frame_of(self, thread, frame):
         return self.prog.stack_trace(int(thread))[int(frame)]
+
+    def watch(self, thread, frame, exprs):
+        out = []
+        with self.lock:
+            f = self._frame_of(thread, frame) if thread != "" else None
+            for e in exprs:
+                e = str(e).strip()
+                try:
+                    if not re.match(r"^[A-Za-z_]\w*$", e):
+                        raise ValueError("a local or global variable name")
+                    try:
+                        value = f[e] if f is not None else self.prog[e]
+                    except (KeyError, LookupError):
+                        value = self.prog[e]
+                    out.append({"expr": e, "value": value.format_(dereference=False, symbolize=True)[:4000]})
+                except Exception as err:
+                    out.append({"expr": e, "error": f"{type(err).__name__}: {err}"})
+        return out
+
+    def address_of(self, text, thread="", frame=0):
+        text = str(text).strip()
+        if _HEX.match(text):
+            return _addr(text)
+        with self.lock:
+            m = re.match(r"^@?\$?(\w+)$", text)
+            if m and thread != "":
+                regs = self._frame_of(thread, frame).registers()
+                if m.group(1) in regs:
+                    return int(regs[m.group(1)])
+            try:
+                return int(self.prog.symbol(text).address)
+            except Exception:
+                raise ValueError(f"{text}: not an address, register or symbol") from None
 
     def registers(self, thread, frame):
         with self.lock:
@@ -1424,8 +1548,19 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 return self._json(b.stack(arg("thread")))
             if url.path == "/api/vars":
                 return self._json(b.variables(arg("thread"), int(arg("frame", "0"))))
+            if url.path == "/api/address":
+                return self._json({"address": f"0x{b.address_of(arg('expr'), arg('thread'), int(arg('frame', '0'))):x}"})
+            if url.path == "/api/watch" and body is not None:
+                exprs = [str(e) for e in (body.get("exprs") or [])][:40]
+                return self._json(b.watch(str(body.get("thread", "")), int(body.get("frame") or 0), exprs))
+            if url.path == "/api/code":
+                address = b.address_of(arg("address"), arg("thread"), int(arg("frame", "0")))
+                return self._json({"address": f"0x{address:x}", "lines": b.code_at(address, int(arg("count", "32")))})
+            if url.path == "/api/pointers":
+                address = b.address_of(arg("address"), arg("thread"), int(arg("frame", "0")))
+                return self._json({"address": f"0x{address:x}", "lines": b.pointers_at(address, int(arg("count", "32")))})
             if url.path == "/api/memory":
-                address = _addr(arg("address"))
+                address = b.address_of(arg("address"), arg("thread"), int(arg("frame", "0")))
                 length = int(arg("length", "256"))
                 return self._json({**b.memory(address, length), "about": b.describe(address),
                                    "marks": marks(b.crash_map().get("memory"), address, length)})

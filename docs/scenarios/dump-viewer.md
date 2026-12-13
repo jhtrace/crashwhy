@@ -30,11 +30,24 @@ visible at once:
 
 - **Crash map**: the [crash map](../reference/tools.md#draw_crash_map), with the module and threads the cause points at in red. Click a thread or an address to open it in the other windows.
 - **Threads** and **Stack**: every thread, and the stack of the one you pick. The stack comes from the triage's own read, so it shows at once; **Read the whole stack** asks the debugger for every frame.
-- **Locals**, **Registers**, **Disassembly** and **Source**: the selected frame, updated as you click frames.
-- **Memory**: bytes at any address, what that address is (module, heap, stack, pool), and the damaged parts the triage found, colored.
+- **Locals**, **Registers**, **Disassembly** and **Source**: the selected frame, updated as you click frames. Registers show as a grid; each value opens in Memory. Disassembly also takes an address of its own (untick **Follow the selected frame**).
+- **Watch**: expressions you add (`this->m_count`, `@rsp`, a global), read again in every frame you select.
+- **Memory**: bytes at any address, what that address is (module, heap, stack, pool), and the damaged parts the triage found, colored. **Pointers + symbols** shows the range as pointer-sized values with what each points at, as `dps` does.
+- **Script**: debugger commands, one per line, run in order into Command, and kept for the next run.
 - **Reports**: the debugger's automatic analysis (`!analyze -v` on Windows) and common reports: locks, heaps, handles, processes, what each CPU was running, the kernel log, blocked tasks.
 - **Modules** and **Command**: the module list, and any debugger command at a prompt.
 - **Notes**: your own notes on the dump, kept across runs.
+
+The address boxes (Memory, Disassembly, and the Memory ribbon) take more than hex: a register
+(`@rsp`), a symbol (`app!g_cache`), or on Windows any expression `?` reads, such as
+`poi(@rsp+8)`. They are worked out in the frame selected in Stack.
+
+Windows read only while they are on screen, and a frame's answers are kept, so a hidden window
+costs the debugger nothing and going back to a frame is instant. **Quick commands** on the Home
+ribbon run `k`, `r`, `~`, `lm`, `.lastevent` and `!analyze -v` in Command.
+
+Going, stepping, breakpoints and time travel are for a live target; a dump is a snapshot, so the
+ribbon leaves them out.
 
 Arrange the windows the way you like:
 
