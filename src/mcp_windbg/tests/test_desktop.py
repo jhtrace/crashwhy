@@ -277,3 +277,34 @@ def test_nothing_is_asked_of_a_dump_while_it_is_being_replaced(make, tmp_path):
     w.run_command("k")                       # clicked while the new dump is opening
     settle(w, lambda: w.backend is not first and w.frame is not None)
     assert "k" not in first.commands
+
+
+def test_the_dump_opens_before_the_analysis_and_the_analysis_follows(make, tmp_path):
+    build, opened, _ = make
+    w = build()
+    (tmp_path / "core").write_bytes(b"x")
+    order = []
+    import threading
+    gate = threading.Event()
+
+    def opener(path, *a):
+        b = Backend([str(tmp_path)])
+        real = b.crash_map
+
+        def slow_map():
+            order.append("analysis started")
+            gate.wait(5)
+            return real()
+        b.crash_map = slow_map
+        return b
+    w.ws.opener = opener
+    w.open_dump(str(tmp_path / "core"))
+    end = time.time() + 5
+    while w.frame is None and time.time() < end:    # the stack shows while the analysis runs
+        QApplication.processEvents()
+        time.sleep(0.01)
+    assert w.frame is not None and w.analysing
+    assert "Analyzing in the background" in w.analysis.toPlainText()
+    gate.set()
+    settle(w, lambda: not w.analysing)
+    assert "Analyzing" not in w.analysis.toPlainText() and w.model.get("title")

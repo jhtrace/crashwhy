@@ -132,6 +132,16 @@ class Backend:
     def crash_map(self) -> Dict[str, Any]:
         raise NotImplementedError
 
+    def known_map(self) -> Dict[str, Any]:
+        """The crash map if the triage has run, else an empty one. For answers that only
+        decorate with it (thread labels, which modules are yours), so they never wait on it."""
+        return self._map or {"towers": [], "system": {"modules": []}}
+
+    def crash_map_aside(self) -> Dict[str, Any]:
+        """Run the triage without holding up other questions where the backend can, for a
+        window that opens the dump first and reads the triage in the background."""
+        return self.crash_map()
+
     def threads(self) -> List[Dict[str, Any]]:
         raise NotImplementedError
 
@@ -321,6 +331,7 @@ class WindowsBackend(Backend):
         self.session = session if session is not None else self._open()
         self._triage = triage
         self._picture: Optional[Dict[str, Any]] = None
+        self._aside = None  # the triage's own debugger while it runs (crash_map_aside)
         self._lines_on = False
         self.REPORTS = _KD_REPORTS if kernel else _CDB_REPORTS
 
@@ -361,19 +372,43 @@ class WindowsBackend(Backend):
 
     def crash_map(self):
         if self._map is None:
-            if self.kernel:
-                from . import kernel_triage
-                with self.lock:
-                    k, report = kernel_triage.run_kernel_triage(self.session, 600)
-                self._picture = kernel_triage.picture(k, report)
-                self._map = crash_map.build_picture_model(self._picture, source_dirs=self.source_dirs)
-            else:
-                triage = self._triage
-                if triage is None:
-                    with self.lock:
-                        triage = tt.run_triage(self.session, 600)
-                    self._triage = triage
-                self._map = crash_map.build_model(triage, source_dirs=self.source_dirs)
+            with self.lock:
+                self._triage_on(self.session)
+        return self._map
+
+    def _triage_on(self, session) -> None:
+        if self._map is not None:
+            return
+        if self.kernel:
+            from . import kernel_triage
+            k, report = kernel_triage.run_kernel_triage(session, 600)
+            picture = kernel_triage.picture(k, report)
+            model = crash_map.build_picture_model(picture, source_dirs=self.source_dirs)
+            self._picture = picture
+        else:
+            triage = self._triage
+            if triage is None:
+                triage = tt.run_triage(session, 600)
+            model = crash_map.build_model(triage, source_dirs=self.source_dirs)
+            self._triage = triage
+        self._map = model
+
+    def crash_map_aside(self):
+        """The triage on a second debugger of its own over the same dump. It reads every
+        thread's stack and runs the analysis, which on a full dump takes minutes while symbols
+        download; on the main debugger that would hold every click until it finished. The
+        main debugger stays free for what the person asks, as WinDbg is right after opening."""
+        if self._map is not None or self.shared or self._triage is not None:
+            return self.crash_map()
+        session = self._aside = self._open()
+        try:
+            self._triage_on(session)
+        finally:
+            self._aside = None
+            try:
+                session.shutdown()
+            except Exception:
+                pass
         return self._map
 
     def threads(self):
@@ -381,12 +416,15 @@ class WindowsBackend(Backend):
             # A kernel dump has thousands of threads; the ones the triage read, then any
             # thread the person types an address for.
             out = [{"id": "fault", "title": "faulting stack (kn)", "label": "the CPU that stopped"}]
-            for tw in self.crash_map()["towers"]:
+            for tw in self.known_map()["towers"]:
                 m = re.search(r"thread ([0-9a-f`]+)", tw["title"], re.I)
                 if m:
                     out.append({"id": m.group(1), "title": tw["title"], "label": tw["label"]})
             return out
-        model = self.crash_map()
+        # Labels from the triage once it has run; before that the plain thread list, with the
+        # debugger's current thread (the one the dump stopped on) as the event.
+        model = self.known_map()
+        triaged = self._map is not None
         label = {n: tw for tw in model["towers"] for n in tw["threads"]}
         out = []
         for t in tt.parse_threads(self.run("~")):
@@ -395,7 +433,8 @@ class WindowsBackend(Backend):
                         "label": tw["label"] if tw else "", "tid": t.tid,
                         "top": next((f["short"] for f in tw["frames"] if f.get("user")), tw["frames"][0]["short"]
                                     if tw and tw["frames"] else "") if tw else "",
-                        "event": bool(tw and tw["event"] and t.index in tw["threads"][:1])})
+                        "event": bool(tw and tw["event"] and t.index in tw["threads"][:1]) if triaged
+                        else t.current})
         return out
 
     def _stack_command(self, thread: str) -> str:
@@ -425,7 +464,7 @@ class WindowsBackend(Backend):
         partial = frames is not None and len(frames) >= tt.STACK_DEPTH
         if frames is None:
             frames = tt.parse_frames(self.run(self._stack_command(thread)))
-        yours = {m["name"].lower() for m in self.crash_map().get("system", {}).get("modules", [])
+        yours = {m["name"].lower() for m in self.known_map().get("system", {}).get("modules", [])
                  if m["kind"] == "yours"}
         return [{"n": f.number, "name": f.site or f.name, "function": f.name, "source": f.source,
                  "module": f.name.split("!", 1)[0] if "!" in f.name else None,
@@ -525,7 +564,7 @@ class WindowsBackend(Backend):
             if m:
                 out.append({"name": m.group(3), "start": "0x" + m.group(1).replace("`", ""),
                             "end": "0x" + m.group(2).replace("`", ""), "symbols": m.group(4).strip()})
-        kinds = {m["name"].lower(): m["kind"] for m in self.crash_map().get("system", {}).get("modules", [])}
+        kinds = {m["name"].lower(): m["kind"] for m in self.known_map().get("system", {}).get("modules", [])}
         for m in out:
             m["kind"] = kinds.get(m["name"].lower(), "yours" if "private" in m["symbols"].lower() else "system")
         return out
@@ -536,10 +575,12 @@ class WindowsBackend(Backend):
     def close(self):
         if self.shared:
             return
-        try:
-            self.session.shutdown()
-        except Exception:
-            pass
+        for session in (self._aside, self.session):  # a triage still running stops with the dump
+            if session is not None:
+                try:
+                    session.shutdown()
+                except Exception:
+                    pass
 
 
 class GdbBackend(Backend):
@@ -677,7 +718,10 @@ class GdbBackend(Backend):
         return self._map
 
     def threads(self):
-        model = self.crash_map()
+        # Labels from the triage once it has run; before that the plain thread list, with the
+        # debugger's current thread (the one the dump stopped on) as the event.
+        model = self.known_map()
+        triaged = self._map is not None
         label = {n: tw for tw in model["towers"] for n in tw["threads"]}
         out = []
         for line in self.run("info threads"):
@@ -689,7 +733,7 @@ class GdbBackend(Backend):
             out.append({"id": str(n), "title": f"thread {n}" + (f" (LWP {m.group(4) or m.group(5)})"
                                                                  if (m.group(4) or m.group(5)) else ""),
                         "label": tw["label"] if tw else "", "top": re.sub(r"^0x[0-9a-f]+ in ", "", m.group(6))[:120],
-                        "event": bool(tw and tw["event"])})
+                        "event": bool(tw and tw["event"]) if triaged else m.group(1) == "*"})
         return out
 
     def stack(self, thread, full=False):
@@ -830,7 +874,7 @@ class DrgnBackend(Backend):
 
     def threads(self):
         from drgn.helpers.linux.pid import for_each_task
-        model = self.crash_map()
+        model = self.known_map()  # labels once the triage has run
         label = {n: tw for tw in model["towers"] for n in tw["threads"]}
         out = []
         with self.lock:
@@ -1338,7 +1382,9 @@ class Workspace:
 
     def open(self, path: str, kind: Optional[str] = None, source_dirs: Sequence[str] = (),
              symbols: Optional[str] = None, executable: Optional[str] = None,
-             vmlinux: Optional[str] = None) -> Backend:
+             vmlinux: Optional[str] = None, triage: bool = True) -> Backend:
+        """Open a dump. ``triage=False`` returns once the debugger has the dump loaded, as
+        WinDbg does; the caller reads the triage later (``crash_map_aside``)."""
         if self.fixed:
             raise PermissionError("This page shows a session the assistant opened; open other dumps in a new viewer.")
         path = str(path or "").strip().strip('"')
@@ -1356,11 +1402,12 @@ class Workspace:
                         from .debugger_setup import INSTALL_HINT
                         raise RuntimeError(f"{e}\n{INSTALL_HINT}") from e
                     raise
-                try:
-                    backend.crash_map()  # the first read: symbols, the triage; fail here, not on the page
-                except Exception:
-                    backend.close()
-                    raise
+                if triage:
+                    try:
+                        backend.crash_map()  # the first read: symbols, the triage; fail here, not on the page
+                    except Exception:
+                        backend.close()
+                        raise
             finally:
                 self.opening = None
             old, self.backend = self.backend, backend

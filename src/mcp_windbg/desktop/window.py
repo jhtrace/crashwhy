@@ -173,6 +173,7 @@ class MainWindow(QMainWindow):
         self.history: List[str] = []
         self.hpos = 0
         self.opening = False
+        self.analysing = False
 
         self.setWindowTitle("crashwhy")
         self.setWindowIcon(icon("bolt", ACCENT))
@@ -654,7 +655,7 @@ class MainWindow(QMainWindow):
     # ---- running things --------------------------------------------------------------------
 
     def run(self, fn: Callable[[], Any], done: Callable[[Any], None],
-            error: Optional[Callable[[Exception], None]] = None) -> None:
+            error: Optional[Callable[[Exception], None]] = None, aside: bool = False) -> None:
         """Ask the open dump something; drop the answer if the dump changed meanwhile.
 
         While a dump is being opened or closed nothing new is asked: it would queue behind the
@@ -664,7 +665,7 @@ class MainWindow(QMainWindow):
             return
         gen = self.gen
         self.jobs.submit(lambda: fn() if gen == self.gen else None, lambda r: gen == self.gen and done(r),
-                         lambda e: gen == self.gen and (error or self._error)(e))
+                         lambda e: gen == self.gen and (error or self._error)(e), aside=aside)
 
     def _error(self, e: Exception) -> None:
         self.statusBar().showMessage(f"{type(e).__name__}: {e}", 8000)
@@ -673,15 +674,17 @@ class MainWindow(QMainWindow):
         self._tick()
 
     def _tick(self) -> None:
-        n = len(self.jobs.pending)
-        if not n:
-            self.st_busy.setText("")
-            return
-        secs = self.jobs.oldest()
-        text = f"Debugger working ({n})" + (f", {secs:.0f} s" if secs >= 2 else "")
-        if secs >= 10:
-            text += ": loading symbols, or a long command"
-        self.st_busy.setText(text)
+        parts = []
+        n = self.jobs.waiting()
+        if n:
+            secs = self.jobs.oldest()
+            text = f"Debugger working ({n})" + (f", {secs:.0f} s" if secs >= 2 else "")
+            if secs >= 10:
+                text += ": loading symbols, or a long command"
+            parts.append(text)
+        if self.jobs.waiting(aside=True):
+            parts.append(f"Analyzing in the background, {self.jobs.oldest(aside=True):.0f} s")
+        self.st_busy.setText("    ".join(parts))
 
     # ---- opening -----------------------------------------------------------------------------
 
@@ -716,8 +719,8 @@ class MainWindow(QMainWindow):
         self.st_dump.setText(f"Opening {name}...")
         box = QMessageBox(QMessageBox.Information, "Opening", f"Opening {name}...", QMessageBox.NoButton, self)
         box.setStandardButtons(QMessageBox.NoButton)
-        box.setInformativeText("The debugger reads the dump and runs the triage. The first time on Windows, "
-                               "symbols download from Microsoft and this can take a few minutes.")
+        box.setInformativeText("The debugger loads the dump. The analysis runs afterwards, in the background, "
+                               "while you look around.")
         timer = QTimer(self, interval=1000)
         timer.timeout.connect(lambda: box.setText(f"Opening {name}... {time.monotonic() - started:.0f} s"))
         timer.start()
@@ -745,8 +748,11 @@ class MainWindow(QMainWindow):
                 return
             QMessageBox.warning(self, "Could not open the dump", text)
 
-        self.jobs.submit(lambda: self.ws.open(path, kind, list(source_dirs or []), symbols, executable, vmlinux),
-                         done, failed)
+        # Like WinDbg: open the dump and show it. The triage (every thread's stack, the
+        # analysis, symbol downloads) is what used to make opening take minutes; it now runs
+        # after the window is filled, on a debugger of its own (_opened).
+        self.jobs.submit(lambda: self.ws.open(path, kind, list(source_dirs or []), symbols, executable, vmlinux,
+                                              triage=False), done, failed)
 
     def install_debugger(self) -> None:
         from .. import debugger_setup
@@ -816,16 +822,43 @@ class MainWindow(QMainWindow):
             self.notes.setPlainText(self.ws.user_notes())
         finally:
             self.notes.blockSignals(False)
-        self.model = b.crash_map()  # read while opening: no debugger call
+        self.model = b.known_map()  # the triage's, if it has already run (a shared session)
+        self.analysing = self.model.get("title") is None
         self._draw_analysis()
         self.run(b.reports, self._got_reports)
         self.run(b.threads, self._got_threads)
+        if self.analysing:
+            self.run(b.crash_map_aside, self._analysed, self._analysis_failed, aside=True)
         self._fill_recent_menu()
+
+    def _analysed(self, model: Dict[str, Any]) -> None:
+        """The triage finished: the Analysis pane, and thread labels from it."""
+        self.analysing = False
+        self.model = model or {}
+        self._draw_analysis()
+        b = self.backend
+        self.run(b.threads, self._relabel_threads)
+
+    def _relabel_threads(self, threads: List[Dict[str, Any]]) -> None:
+        self.threads = threads
+        self._fill_threads()
+        if self.thread is None:
+            self.faulting_thread()
+
+    def _analysis_failed(self, e: Exception) -> None:
+        self.analysing = False
+        self.analysis.note(f"The analysis failed: {e}. Threads, stacks, memory and commands still work.", True)
 
     # ---- analysis ------------------------------------------------------------------------------
 
     def _draw_analysis(self) -> None:
         m = self.model
+        if getattr(self, "analysing", False):
+            self.analysis.show_html(
+                "<h3>Analyzing in the background...</h3><p style='color:gray'>The dump is open: threads, stacks, "
+                "memory and commands work now. This pane fills in when the analysis has read every thread "
+                "(on a large dump, minutes the first time, while symbols download).</p>")
+            return
         parts = [f"<h2 style='margin:4px 0'>{esc(m.get('title', ''))}</h2>",
                  f"<div style='color:gray'>{m.get('thread_count', '?')} threads in {m.get('group_count', '?')} "
                  f"groups. Your code: {esc(', '.join(m.get('user_modules') or []) or 'none found')}</div>",

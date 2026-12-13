@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   frame panes read only while on screen. The installer is per user (no admin
   prompt), adds a Start menu entry, can make crashwhy open `.dmp` files, and
   also installs `crashwhy.exe`. Install from source with the `gui` extra.
+  A dump opens as fast as in WinDbg: the analysis runs afterwards on a second
+  debugger, so threads, stacks and commands work while it runs.
 - The viewer is now a debugger-style workspace. It starts without a dump
   (`crashwhy view` with no file, or double-clicking the exe) and opens one from
   **File > Open**: a path, a folder browser, or the recent list, with source and

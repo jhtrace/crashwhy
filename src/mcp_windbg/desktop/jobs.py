@@ -43,33 +43,47 @@ class Jobs(QObject):
         super().__init__(parent)
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(threads)
+        # Long work that must not hold up the questions behind it (the triage, on a debugger
+        # of its own) runs here instead.
+        self.aside = QThreadPool(self)
+        self.aside.setMaxThreadCount(1)
         self.relay = _Relay()
         self.relay.finished.connect(self._finished)
         self.ids = itertools.count(1)
         self.pending: Dict[int, Tuple[Callable, Optional[Callable], float]] = {}
+        self.aside_ids: set = set()
 
     def submit(self, fn: Callable[[], Any], on_done: Callable[[Any], None],
-               on_error: Optional[Callable[[Exception], None]] = None) -> int:
+               on_error: Optional[Callable[[Exception], None]] = None, aside: bool = False) -> int:
         job_id = next(self.ids)
         self.pending[job_id] = (on_done, on_error, time.monotonic())
-        self.pool.start(_Task(job_id, fn, self.relay))
+        if aside:
+            self.aside_ids.add(job_id)
+        (self.aside if aside else self.pool).start(_Task(job_id, fn, self.relay))
         self._report()
         return job_id
 
     def _finished(self, job_id: int, ok: bool, result: Any) -> None:
         on_done, on_error, _ = self.pending.pop(job_id, (None, None, 0))
+        self.aside_ids.discard(job_id)
         self._report()
         if ok and on_done:
             on_done(result)
         elif not ok and on_error:
             on_error(result)
 
-    def oldest(self) -> float:
-        return time.monotonic() - min((t for _, _, t in self.pending.values()), default=time.monotonic())
+    def oldest(self, aside: bool = False) -> float:
+        """Seconds the oldest job has taken: of the main queue, or of the aside one."""
+        now = time.monotonic()
+        return now - min((t for i, (_, _, t) in self.pending.items() if (i in self.aside_ids) == aside),
+                         default=now)
+
+    def waiting(self, aside: bool = False) -> int:
+        return sum(1 for i in self.pending if (i in self.aside_ids) == aside)
 
     def _report(self) -> None:
         self.busy_changed.emit(len(self.pending), self.oldest())
 
     def wait(self, msecs: int = -1) -> bool:
         """For tests and shutdown: let the worker finish what it has."""
-        return self.pool.waitForDone(msecs)
+        return self.pool.waitForDone(msecs) and self.aside.waitForDone(msecs)

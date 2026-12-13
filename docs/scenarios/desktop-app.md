@@ -29,9 +29,15 @@ crashwhy gui ./core --executable ./myapp      # open this dump straight away
 ## Open a dump
 
 Use **File > Open** (Ctrl+O), **File > Open with options** (Ctrl+Shift+O) to give source folders
-and symbols, a dump from the recent list, or drop a dump on the window. While the debugger reads
-the dump a box shows how long it has been working; the first Windows dump can take minutes while
-symbols download. If Microsoft's debugger is missing, the app offers to install WinDbg.
+and symbols, a dump from the recent list, or drop a dump on the window. If Microsoft's debugger is
+missing, the app offers to install WinDbg.
+
+Opening takes as long as it does in WinDbg: the debugger loads the dump and the windows fill.
+The analysis (every thread's stack, grouped, and how the crash happened) then runs in the
+background on a second debugger of its own, so threads, stacks, memory and commands work while it
+runs; the status bar shows how long it has taken. On a large full dump it can take minutes the
+first time, while symbols download. When it finishes, the Analysis pane fills in and the threads
+get their labels.
 
 ## The windows
 

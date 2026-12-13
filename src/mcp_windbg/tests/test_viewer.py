@@ -568,3 +568,36 @@ def test_the_page_is_built_from_every_ui_file():
     assert names == set(viewer.UI_SCRIPTS), "a script in viewer_ui/js is missing from UI_SCRIPTS, or the reverse"
     html = viewer.page_html()
     assert "/*@css*/" not in html and "/*@js*/" not in html and html.count("<script>") == 1
+
+
+def test_opening_without_the_triage_returns_at_once(tmp_path):
+    dump = tmp_path / "core"
+    dump.write_bytes(b"x")
+    backend = FakeBackend()
+    asked = []
+    backend.crash_map = lambda: asked.append(1)
+    ws = viewer.Workspace(opener=lambda *a: backend, recent_file=tmp_path / "recent.json")
+    assert ws.open(str(dump), triage=False) is backend and not asked
+    assert ws.recent()[0]["path"] == str(dump)
+
+
+def test_windows_triage_aside_runs_on_a_debugger_of_its_own(monkeypatch):
+    from mcp_windbg import thread_triage as tt
+    main = _CdbSession({"~": ["#  0  Id: 10.1a2b Suspend: 0 Teb: 00000000`00000000 Unfrozen",
+                              ".  1  Id: 10.1a2c Suspend: 0 Teb: 00000000`00000000 Unfrozen"]})
+    aside = _CdbSession({})
+    aside.closed = False
+    aside.shutdown = lambda: setattr(aside, "closed", True)
+    b = viewer.WindowsBackend("x.dmp", session=main)
+    b.shared = False
+    # Before the triage: the plain thread list, the debugger's current thread as the event.
+    threads = b.threads()
+    assert [t["id"] for t in threads] == ["0", "1"] and [t["event"] for t in threads] == [False, True]
+    assert b.known_map()["towers"] == []
+    seen = []
+    monkeypatch.setattr(viewer.WindowsBackend, "_open", lambda self: aside)
+    monkeypatch.setattr(tt, "run_triage", lambda session, timeout: seen.append(session) or "TRIAGE")
+    monkeypatch.setattr(viewer.crash_map, "build_model", lambda triage, source_dirs: {"title": triage, "towers": []})
+    assert b.crash_map_aside()["title"] == "TRIAGE"
+    assert seen == [aside] and aside.closed and b.crash_map()["title"] == "TRIAGE"
+    assert not any("kn" in c for c in main.sent)   # the main debugger was never asked
