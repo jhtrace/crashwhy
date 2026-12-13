@@ -158,6 +158,10 @@ server keeps the debugger tools: `open_cdb_dump`, `open_kd_dump`, `open_core_dum
   session from VS Code / Copilot. Use it if you want AI inside WinDbg itself; use this if you
   want a visual view, Linux dumps, or another MCP client.
 
+## Other tools
+
+By the same author: [buildwhy](https://github.com/jhtrace/buildwhy) tells you why the clean build of a CMake project is slow and what to fix first, and [pdbtop](https://github.com/jhtrace/pdbtop) shows where a running Windows program spends CPU and memory, by function and source line.
+
 ## License
 
 MIT. Copyright (c) 2025 Sven Scharmentke, 2026 jhtrace; see [LICENSE](LICENSE).
